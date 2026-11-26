@@ -852,6 +852,16 @@ model WhatsAppConversationSuccessorPreparation {
   @@map("whatsapp_conversation_successor_preparations")
 }
 
+model WhatsAppRecoveryDiagnosticThrottle {
+  adminKey          Bytes      @id
+  attemptTimestamps DateTime[] @db.Timestamptz(6)
+  expiresAt         DateTime   @db.Timestamptz(6)
+  updatedAt         DateTime   @default(now()) @db.Timestamptz(6)
+
+  @@index([expiresAt])
+  @@map("whatsapp_recovery_diagnostic_throttles")
+}
+
 model WhatsAppAttendanceCategory {
   id                   String                         @id @default(uuid()) @db.Uuid
   whatsAppConnectionId String                         @db.Uuid

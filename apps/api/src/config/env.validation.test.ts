@@ -41,6 +41,50 @@ describe('validateEnv', () => {
     });
   });
 
+  it('keeps recovery diagnostics disabled by default and requires a dedicated key when enabled', () => {
+    expect(
+      validateEnv({ NODE_ENV: 'test' }).WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED,
+    ).toBeUndefined();
+    expect(() =>
+      validateEnv({ WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED: 'true' }),
+    ).toThrow('WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY deve ter ao menos 32 caracteres');
+    expect(
+      validateEnv({
+        WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED: 'true',
+        WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY: strongSecret,
+      }),
+    ).toMatchObject({ WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED: 'true' });
+    expect(() =>
+      validateEnv({
+        WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED: 'true',
+        WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY: strongSecret,
+        JWT_SECRET: strongSecret,
+      }),
+    ).toThrow('deve ser exclusiva do diagnostico');
+  });
+
+  it('validates diagnostic flags and bounded timeout ordering', () => {
+    expect(() =>
+      validateEnv({ WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED: 'yes' }),
+    ).toThrow('WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED deve ser true ou false.');
+    expect(() =>
+      validateEnv({
+        WHATSAPP_RECOVERY_DIAGNOSTIC_STATEMENT_TIMEOUT_MS: '99',
+      }),
+    ).toThrow('deve ser inteiro entre 100 e 10000');
+    expect(() =>
+      validateEnv({
+        WHATSAPP_RECOVERY_DIAGNOSTIC_TRANSACTION_TIMEOUT_MS: '16000',
+      }),
+    ).toThrow('deve ser inteiro entre 500 e 15000');
+    expect(() =>
+      validateEnv({
+        WHATSAPP_RECOVERY_DIAGNOSTIC_STATEMENT_TIMEOUT_MS: '5000',
+        WHATSAPP_RECOVERY_DIAGNOSTIC_TRANSACTION_TIMEOUT_MS: '5000',
+      }),
+    ).toThrow('deve ser maior que');
+  });
+
   it.each(['TRUE', '1', 'yes', ''])(
     'rejects invalid WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED=%j',
     (value) => {

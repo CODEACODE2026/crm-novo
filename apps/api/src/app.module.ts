@@ -18,6 +18,7 @@ import { ReportsModule } from './reports/reports.module';
 import { RenewalsModule } from './renewals/renewals.module';
 import { UsersModule } from './users/users.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
+import { WhatsAppRecoveryDiagnosticModule } from './whatsapp/whatsapp-recovery-diagnostic.module';
 import { validateEnv } from './config/env.validation';
 import { rateLimitThrottlers } from './config/rate-limit';
 
@@ -35,6 +36,7 @@ import { rateLimitThrottlers } from './config/rate-limit';
     FinanceModule,
     DashboardModule,
     WhatsAppModule,
+    WhatsAppRecoveryDiagnosticModule,
     BillingModule,
     RecoveryModule,
     ReferralsModule,

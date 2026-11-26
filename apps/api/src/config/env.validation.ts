@@ -34,6 +34,19 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalCountryAllowlist(config, 'PHONE_INTERNATIONAL_PIX_BUTTONS_COUNTRIES');
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_BILLING_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED');
+  validateOptionalIntegerRange(
+    config,
+    'WHATSAPP_RECOVERY_DIAGNOSTIC_STATEMENT_TIMEOUT_MS',
+    100,
+    10_000,
+  );
+  validateOptionalIntegerRange(
+    config,
+    'WHATSAPP_RECOVERY_DIAGNOSTIC_TRANSACTION_TIMEOUT_MS',
+    500,
+    15_000,
+  );
   validateOptionalUuidAllowlist(
     config,
     'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST',
@@ -51,6 +64,36 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalPositiveInteger(config, 'MERCADO_PAGO_WEBHOOK_MAX_AGE_MS');
   validateOptionalPositiveInteger(config, 'MERCADO_PAGO_WEBHOOK_FUTURE_TOLERANCE_MS');
   validateOptionalPositiveInteger(config, 'MERCADO_PAGO_WEBHOOK_LEASE_MS');
+
+  const diagnosticStatementTimeout = Number(
+    config.WHATSAPP_RECOVERY_DIAGNOSTIC_STATEMENT_TIMEOUT_MS || '5000',
+  );
+  const diagnosticTransactionTimeout = Number(
+    config.WHATSAPP_RECOVERY_DIAGNOSTIC_TRANSACTION_TIMEOUT_MS || '8000',
+  );
+  if (diagnosticTransactionTimeout <= diagnosticStatementTimeout) {
+    throw new Error(
+      'WHATSAPP_RECOVERY_DIAGNOSTIC_TRANSACTION_TIMEOUT_MS deve ser maior que WHATSAPP_RECOVERY_DIAGNOSTIC_STATEMENT_TIMEOUT_MS.',
+    );
+  }
+  if (config.WHATSAPP_RECOVERY_DIAGNOSTIC_ENABLED === 'true') {
+    const diagnosticKey = config.WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY;
+    requireStrongSecret(
+      diagnosticKey,
+      'WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY',
+    );
+    const reusedSecrets = [
+      config.JWT_SECRET,
+      config.WHATSAPP_TOKEN_ENCRYPTION_KEY,
+      config.PAYMENT_TOKEN_ENCRYPTION_KEY,
+      config.KIRAGO_WEBHOOK_TOKEN,
+    ].filter((value): value is string => Boolean(value));
+    if (reusedSecrets.includes(diagnosticKey!)) {
+      throw new Error(
+        'WHATSAPP_RECOVERY_DIAGNOSTIC_REFERENCE_KEY deve ser exclusiva do diagnostico.',
+      );
+    }
+  }
 
   if (config.MERCADO_PAGO_ENABLED === 'true') {
     requireValue(config, 'MERCADO_PAGO_ENVIRONMENT');
@@ -141,6 +184,23 @@ function validateOptionalPositiveInteger(config: EnvConfig, key: string) {
   if (value === undefined || value === '') return;
   if (!/^\d+$/.test(value) || Number(value) < 1_000) {
     throw new Error(`${key} deve ser inteiro maior ou igual a 1000.`);
+  }
+}
+
+function validateOptionalIntegerRange(
+  config: EnvConfig,
+  key: string,
+  minimum: number,
+  maximum: number,
+) {
+  const value = config[key];
+  if (value === undefined || value === '') return;
+  if (!/^\d+$/.test(value)) {
+    throw new Error(`${key} deve ser inteiro entre ${minimum} e ${maximum}.`);
+  }
+  const parsed = Number(value);
+  if (parsed < minimum || parsed > maximum) {
+    throw new Error(`${key} deve ser inteiro entre ${minimum} e ${maximum}.`);
   }
 }
 

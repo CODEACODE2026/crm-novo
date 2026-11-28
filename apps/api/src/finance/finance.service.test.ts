@@ -14,7 +14,7 @@ import { parseBusinessDate } from '../clients/utils/business-date';
 import { CreateFinancialCategoryDto } from './dto/create-financial-category.dto';
 import { ManualChargePayerType } from './dto/create-manual-charge.dto';
 import { FinanceService } from './finance.service';
-import type { PaymentProviderPix } from './payments/payment-provider';
+import type { PaymentProviderPix, PaymentProviderTransaction } from './payments/payment-provider';
 
 const actorUserId = '22222222-2222-4222-8222-222222222222';
 
@@ -242,6 +242,15 @@ function createFinancePrisma() {
     cancelPix: vi.fn(),
     markPixPaid: vi.fn(),
   };
+
+  const activeProviderCredential = (providerCode: PaymentProviderCode) => ({
+    id: `credential-${providerCode.toLowerCase()}`,
+    provider: providerCode,
+    environment: providerCode === 'MERCADO_PAGO' ? ('TEST' as const) : ('PRODUCTION' as const),
+    active: true,
+    companyId: null,
+    createdAt: new Date('2026-10-01T00:00:00.000Z'),
+  });
 
   const tx = {
     $executeRawUnsafe: executeRawUnsafe,
@@ -487,6 +496,7 @@ function createFinancePrisma() {
           OR?: Array<{ receivableId?: { in: string[] } }>;
           provider?: string;
           providerTransactionId?: string;
+          providerExternalReference?: string;
           receivableId?: string;
           status?: { in: string[] };
         };
@@ -500,7 +510,9 @@ function createFinancePrisma() {
               (where.receivableId === undefined || intent.receivableId === where.receivableId) &&
               (where.provider === undefined || intent.provider === where.provider) &&
               (where.providerTransactionId === undefined ||
-                intent.providerTransactionId === where.providerTransactionId)
+                intent.providerTransactionId === where.providerTransactionId) &&
+              (where.providerExternalReference === undefined ||
+                intent.providerExternalReference === where.providerExternalReference)
             );
           }) ?? null,
         ),
@@ -553,6 +565,10 @@ function createFinancePrisma() {
         });
         return Promise.resolve({ count: matches.length });
       },
+    },
+    paymentProviderCredential: {
+      findFirst: ({ where }: { where: { provider: PaymentProviderCode } }) =>
+        Promise.resolve(activeProviderCredential(where.provider)),
     },
     client: {
       findUnique: ({ where }: { where: { id: string } }) =>
@@ -800,6 +816,7 @@ function createFinancePrisma() {
       messageDispatch: tx.messageDispatch,
       receivable: tx.receivable,
       paymentIntent: tx.paymentIntent,
+      paymentProviderCredential: tx.paymentProviderCredential,
       paymentWebhookEvent: tx.paymentWebhookEvent,
       paymentWebhookDelivery: tx.paymentWebhookDelivery,
       receivableAuditEvent: tx.receivableAuditEvent,
@@ -998,7 +1015,7 @@ function seedMercadoPagoIntent(
 
 function reconciliationTransaction(
   overrides: Partial<{
-    provider: 'FASTFLOW' | 'FASTPIX' | 'FASTPAY' | 'MOCK';
+    provider: PaymentProviderCode;
     providerTransactionId: string;
     externalStatus: string | null;
     status: 'WAITING_PAYMENT' | 'PAID' | 'EXPIRED' | 'CANCELED' | 'FAILED' | 'REFUNDED';
@@ -1029,6 +1046,46 @@ function reconciliationTransaction(
   };
 }
 
+function mercadoPagoReconciliationTransaction(
+  overrides: Partial<PaymentProviderTransaction> = {},
+): PaymentProviderTransaction {
+  return {
+    provider: 'MERCADO_PAGO',
+    providerTransactionId: 'MP-ORDER-RECOVERY-1',
+    externalStatus: 'action_required:waiting_transfer',
+    externalDepixId: 'MP-PAYMENT-RECOVERY-1',
+    blockchainTxId: null,
+    status: 'WAITING_PAYMENT',
+    amount: new Prisma.Decimal('30.00'),
+    pixCopyPaste: 'mercado-pago-recovered-copy-paste',
+    qrCodeData: 'mercado-pago-recovered-qr-code',
+    expiresAt: new Date('2026-12-01T01:00:00.000Z'),
+    paidAt: null,
+    failureCode: null,
+    failureMessage: null,
+    externalReference: 'pix-replace-mp-reservation',
+    currency: 'BRL',
+    environment: 'TEST',
+    paymentMethodId: 'pix',
+    paymentMethodType: 'bank_transfer',
+    liveMode: false,
+    paymentCount: 1,
+    orderTotalAmount: new Prisma.Decimal('30.00'),
+    orderTotalPaidAmount: new Prisma.Decimal('0.00'),
+    countryCode: 'BRA',
+    orderStatus: 'action_required',
+    orderStatusDetail: 'waiting_transfer',
+    paymentStatus: 'action_required',
+    paymentStatusDetail: 'waiting_transfer',
+    providerCredentialId: '11111111-1111-4111-8111-111111111111',
+    providerCredentialFingerprint: 'sha256:credential',
+    providerAccountIdHash: 'sha256:account',
+    providerApplicationId: 'sandbox-application-1',
+    environmentProofExpiresAt: new Date('2099-01-01T00:00:00.000Z'),
+    ...overrides,
+  };
+}
+
 async function createFastFlowWaitingPix(
   service: FinanceService,
   fake: ReturnType<typeof createFinancePrisma>,
@@ -1038,6 +1095,8 @@ async function createFastFlowWaitingPix(
   const intent = await service.createReceivablePix(fake.receivable.id, actorUserId);
   Object.assign(fake.paymentIntents[0]!, {
     provider: 'FASTFLOW',
+    providerEnvironment: 'PRODUCTION',
+    providerCredentialId: 'credential-fastflow',
     providerTransactionId: '75148',
     externalStatus: 'pending',
     amount: new Prisma.Decimal('30.00'),
@@ -6122,6 +6181,53 @@ describe('FinanceService', () => {
     expect(fake.transactions).toHaveLength(0);
   });
 
+  it('creates a replacement with the corrected receivable amount and a new PIX identity', async () => {
+    const fake = createFinancePrisma();
+    const service = createFinanceService(fake);
+    const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
+    const previousCopyPaste = previous.pixCopyPaste;
+    fake.receivable.amount = new Prisma.Decimal('75.00');
+    fake.provider.createPix.mockClear();
+    fake.provider.createPix.mockResolvedValueOnce({
+      provider: previous.provider,
+      providerTransactionId: 'corrected-amount-transaction',
+      externalStatus: 'pending',
+      externalDepixId: null,
+      blockchainTxId: null,
+      status: 'WAITING_PAYMENT',
+      amount: new Prisma.Decimal('75.00'),
+      pixCopyPaste: 'corrected-amount-copy-paste',
+      qrCodeData: 'corrected-amount-qr-code',
+      expiresAt: new Date('2026-10-10T00:30:00.000Z'),
+    });
+
+    const replacement = await service.replaceReceivablePix(
+      fake.receivable.id,
+      {
+        provider: previous.provider,
+        expectedCurrentIntentId: previous.id,
+        idempotencyKey: `pix-replace:${fake.receivable.id}:${previous.id}:75.00`,
+      },
+      actorUserId,
+    );
+
+    expect(fake.provider.createPix).toHaveBeenCalledWith(
+      expect.objectContaining({ amount: new Prisma.Decimal('75.00') }),
+    );
+    expect(replacement).toMatchObject({
+      providerTransactionId: 'corrected-amount-transaction',
+      amount: '75.00',
+      pixCopyPaste: 'corrected-amount-copy-paste',
+    });
+    expect(replacement.id).not.toBe(previous.id);
+    expect(replacement.pixCopyPaste).not.toBe(previousCopyPaste);
+    expect(fake.paymentIntents.map((intent) => intent.status)).toEqual([
+      'SUPERSEDED',
+      'WAITING_PAYMENT',
+    ]);
+    expect(fake.transactions).toHaveLength(0);
+  });
+
   it('replaces a gated international PIX without changing its canonical payer', async () => {
     const fake = createFinancePrisma();
     Object.assign(fake.client, {
@@ -6690,7 +6796,7 @@ describe('FinanceService', () => {
     expect(cycle.ensureCurrentCycleReceivable).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the previous PIX intact when replacement provider creation fails', async () => {
+  it('keeps a durable unknown-result reservation when replacement provider creation fails', async () => {
     const fake = createFinancePrisma();
     const service = new FinanceService(
       fake.prisma as never,
@@ -6700,7 +6806,6 @@ describe('FinanceService', () => {
     );
 
     const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
-    const previousStored = { ...fake.paymentIntents[0] };
     fake.provider.createPix.mockRejectedValueOnce(new Error('provider unavailable'));
 
     await expect(
@@ -6715,13 +6820,19 @@ describe('FinanceService', () => {
       ),
     ).rejects.toThrow('provider unavailable');
 
-    expect(fake.paymentIntents).toHaveLength(1);
-    expect(fake.paymentIntents[0]).toMatchObject(previousStored);
+    expect(fake.paymentIntents).toHaveLength(2);
+    expect(fake.paymentIntents[0]).toMatchObject({ id: previous.id, status: 'SUPERSEDED' });
+    expect(fake.paymentIntents[1]).toMatchObject({
+      provider: previous.provider,
+      status: 'CREATED',
+    });
+    expect(fake.paymentIntents[1]!.providerTransactionId).toBeUndefined();
+    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeUndefined();
     expect(fake.receivable.status).toBe('PENDENTE');
     expect(fake.transactions).toHaveLength(0);
   });
 
-  it('rolls back local replacement state when persistence fails after provider success', async () => {
+  it('does not recreate an uncertain replacement and reconciles the reserved intent in place', async () => {
     const fake = createFinancePrisma();
     const service = new FinanceService(
       fake.prisma as never,
@@ -6731,9 +6842,78 @@ describe('FinanceService', () => {
     );
 
     const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
-    fake.prisma.paymentIntent.create = vi.fn(() => {
-      throw new Error('forced local persistence failure');
+    fake.provider.createPix.mockClear();
+    const idempotencyKey = `pix-replace:${fake.receivable.id}:${previous.id}:timeout`;
+    fake.provider.createPix.mockRejectedValueOnce(
+      new Error('network timeout after provider accepted the charge'),
+    );
+
+    await expect(
+      service.replaceReceivablePix(
+        fake.receivable.id,
+        { provider: previous.provider, expectedCurrentIntentId: previous.id, idempotencyKey },
+        actorUserId,
+      ),
+    ).rejects.toThrow('network timeout');
+
+    await expect(
+      service.replaceReceivablePix(
+        fake.receivable.id,
+        { provider: previous.provider, expectedCurrentIntentId: previous.id, idempotencyKey },
+        actorUserId,
+      ),
+    ).rejects.toThrow('resultado remoto desconhecido');
+    expect(fake.provider.createPix).toHaveBeenCalledTimes(1);
+
+    fake.provider.getPixTransaction.mockResolvedValue(
+      reconciliationTransaction({
+        provider: previous.provider,
+        providerTransactionId: 'provider-created-during-timeout',
+        amount: fake.receivable.amount,
+        pixCopyPaste: 'new-copy-paste-from-provider',
+      }),
+    );
+    const reconciled = await service.reconcileReceivablePix(
+      fake.receivable.id,
+      {
+        provider: previous.provider,
+        providerTransactionId: 'provider-created-during-timeout',
+        reason: 'Provider confirmou a cobranca criada durante timeout.',
+      },
+      actorUserId,
+    );
+
+    expect(reconciled).toMatchObject({
+      id: fake.paymentIntents[1]!.id,
+      providerTransactionId: 'provider-created-during-timeout',
+      pixCopyPaste: 'new-copy-paste-from-provider',
+      status: 'WAITING_PAYMENT',
     });
+    expect(reconciled.pixCopyPaste).not.toBe(previous.pixCopyPaste);
+    expect(fake.paymentIntents).toHaveLength(2);
+    expect(fake.provider.createPix).toHaveBeenCalledTimes(1);
+    expect(fake.transactions).toHaveLength(0);
+  });
+
+  it('preserves the reservation when final persistence fails after provider success', async () => {
+    const fake = createFinancePrisma();
+    const service = new FinanceService(
+      fake.prisma as never,
+      fake.provider,
+      {} as never,
+      fake.config as never,
+    );
+
+    const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
+    const originalUpdate = fake.prisma.paymentIntent.update;
+    let updateCalls = 0;
+    fake.prisma.paymentIntent.update = vi.fn(
+      (args: { where: { id: string }; data: Record<string, unknown> }) => {
+        updateCalls += 1;
+        if (updateCalls === 2) throw new Error('forced local persistence failure');
+        return originalUpdate(args);
+      },
+    );
 
     await expect(
       service.replaceReceivablePix(
@@ -6748,8 +6928,14 @@ describe('FinanceService', () => {
     ).rejects.toThrow('forced local persistence failure');
 
     expect(fake.provider.createPix).toHaveBeenCalledTimes(2);
-    expect(fake.paymentIntents).toHaveLength(1);
-    expect(fake.paymentIntents[0]).toMatchObject({ id: previous.id, status: 'WAITING_PAYMENT' });
+    expect(fake.paymentIntents).toHaveLength(2);
+    expect(fake.paymentIntents[0]).toMatchObject({ id: previous.id, status: 'SUPERSEDED' });
+    expect(fake.paymentIntents[1]).toMatchObject({
+      provider: previous.provider,
+      status: 'CREATED',
+    });
+    expect(fake.paymentIntents[1]!.providerTransactionId).toBeUndefined();
+    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeUndefined();
     expect(fake.receivable.status).toBe('PENDENTE');
     expect(fake.transactions).toHaveLength(0);
   });
@@ -6829,7 +7015,7 @@ describe('FinanceService', () => {
     expect(fake.paymentIntents).toHaveLength(2);
   });
 
-  it('blocks repeated replacement without idempotency before creating another provider PIX', async () => {
+  it('replays repeated replacement without an explicit idempotency key safely', async () => {
     const fake = createFinancePrisma();
     const service = new FinanceService(
       fake.prisma as never,
@@ -6841,22 +7027,18 @@ describe('FinanceService', () => {
     const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
     fake.provider.createPix.mockClear();
 
-    await expect(
-      service.replaceReceivablePix(
-        fake.receivable.id,
-        { provider: previous.provider, expectedCurrentIntentId: previous.id },
-        actorUserId,
-      ),
-    ).resolves.toMatchObject({ status: 'WAITING_PAYMENT' });
+    const first = await service.replaceReceivablePix(
+      fake.receivable.id,
+      { provider: previous.provider, expectedCurrentIntentId: previous.id },
+      actorUserId,
+    );
+    const replay = await service.replaceReceivablePix(
+      fake.receivable.id,
+      { provider: previous.provider, expectedCurrentIntentId: previous.id },
+      actorUserId,
+    );
 
-    await expect(
-      service.replaceReceivablePix(
-        fake.receivable.id,
-        { provider: previous.provider, expectedCurrentIntentId: previous.id },
-        actorUserId,
-      ),
-    ).rejects.toThrow('PIX atual mudou');
-
+    expect(replay.id).toBe(first.id);
     expect(fake.provider.createPix).toHaveBeenCalledTimes(1);
     expect(fake.paymentIntents.filter((intent) => intent.status === 'SUPERSEDED')).toHaveLength(1);
     expect(
@@ -8463,6 +8645,8 @@ describe('FinanceService', () => {
       receivableId: fake.receivable.id,
       paymentGroupId: null,
       provider: 'FASTFLOW',
+      providerEnvironment: 'PRODUCTION',
+      providerCredentialId: 'credential-fastflow',
       providerTransactionId: null,
       externalStatus: null,
       externalDepixId: null,
@@ -8512,6 +8696,176 @@ describe('FinanceService', () => {
       paymentIntentId: 'intent-unknown-reservation',
       reconciliation: true,
     });
+  });
+
+  it('blocks an unknown reservation when the operator selects another provider', async () => {
+    const fake = createFinancePrisma();
+    fake.receivable.amount = new Prisma.Decimal('30.00');
+    fake.paymentIntents.push({
+      id: 'intent-fastflow-unknown',
+      receivableId: fake.receivable.id,
+      paymentGroupId: null,
+      provider: 'FASTFLOW',
+      providerEnvironment: 'PRODUCTION',
+      providerCredentialId: 'credential-fastflow',
+      providerTransactionId: null,
+      status: 'CREATED',
+      amount: fake.receivable.amount,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const service = createFinanceService(fake);
+
+    const preview = await service.previewReceivablePixReconciliation(fake.receivable.id, {
+      provider: 'FASTPAY',
+      providerTransactionId: 'fastpay-other-provider',
+    });
+
+    expect(preview.adoptable).toBe(false);
+    expect(preview.blockers).toContainEqual(
+      expect.objectContaining({ code: 'RESERVATION_PROVIDER_MISMATCH' }),
+    );
+    expect(fake.provider.getPixTransaction).not.toHaveBeenCalled();
+    expect(fake.paymentIntents).toHaveLength(1);
+  });
+
+  it('blocks reconciliation when the active Fast provider credential changed', async () => {
+    const fake = createFinancePrisma();
+    fake.receivable.amount = new Prisma.Decimal('30.00');
+    fake.paymentIntents.push({
+      id: 'intent-fastflow-old-credential',
+      receivableId: fake.receivable.id,
+      paymentGroupId: null,
+      provider: 'FASTFLOW',
+      providerEnvironment: 'PRODUCTION',
+      providerCredentialId: 'credential-fastflow-before-rotation',
+      providerTransactionId: null,
+      status: 'CREATED',
+      amount: fake.receivable.amount,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    fake.provider.getPixTransaction.mockResolvedValue(
+      reconciliationTransaction({ amount: fake.receivable.amount }),
+    );
+    const service = createFinanceService(fake);
+
+    const preview = await service.previewReceivablePixReconciliation(fake.receivable.id, {
+      provider: 'FASTFLOW',
+      providerTransactionId: '75148',
+    });
+
+    expect(preview.adoptable).toBe(false);
+    expect(preview.blockers).toContainEqual(
+      expect.objectContaining({ code: 'PROVIDER_CREDENTIAL_MISMATCH' }),
+    );
+    await expect(
+      service.reconcileReceivablePix(
+        fake.receivable.id,
+        { provider: 'FASTFLOW', providerTransactionId: '75148' },
+        actorUserId,
+      ),
+    ).rejects.toThrow('Credencial ou ambiente ativo diverge');
+    expect(fake.paymentIntents).toHaveLength(1);
+    expect(fake.paymentIntents[0]).toMatchObject({ status: 'CREATED' });
+    expect(fake.provider.createPix).not.toHaveBeenCalled();
+  });
+
+  it('reconciles a Mercado Pago CREATED reservation in place with strict TEST identity proof', async () => {
+    const fake = createFinancePrisma();
+    fake.receivable.amount = new Prisma.Decimal('30.00');
+    fake.paymentIntents.push({
+      id: 'intent-mp-unknown',
+      receivableId: fake.receivable.id,
+      paymentGroupId: null,
+      provider: 'MERCADO_PAGO',
+      providerEnvironment: 'TEST',
+      providerCredentialId: '11111111-1111-4111-8111-111111111111',
+      providerCredentialFingerprint: 'sha256:credential',
+      providerAccountIdHash: 'sha256:account',
+      providerApplicationId: null,
+      providerExternalReference: 'pix-replace-mp-reservation',
+      providerTransactionId: null,
+      externalDepixId: null,
+      status: 'CREATED',
+      amount: fake.receivable.amount,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    fake.provider.getPixTransaction.mockResolvedValue(mercadoPagoReconciliationTransaction());
+    const service = createFinanceService(fake);
+
+    const preview = await service.previewReceivablePixReconciliation(fake.receivable.id, {
+      provider: 'MERCADO_PAGO',
+      providerTransactionId: 'MP-ORDER-RECOVERY-1',
+    });
+    expect(preview.blockers).toEqual([]);
+    expect(preview.adoptable).toBe(true);
+
+    const reconciled = await service.reconcileReceivablePix(
+      fake.receivable.id,
+      { provider: 'MERCADO_PAGO', providerTransactionId: 'MP-ORDER-RECOVERY-1' },
+      actorUserId,
+    );
+
+    expect(reconciled).toMatchObject({
+      id: 'intent-mp-unknown',
+      provider: 'MERCADO_PAGO',
+      providerTransactionId: 'MP-ORDER-RECOVERY-1',
+      status: 'WAITING_PAYMENT',
+    });
+    expect(fake.paymentIntents).toHaveLength(1);
+    expect(fake.paymentIntents[0]).toMatchObject({ providerEnvironment: 'TEST' });
+    expect(fake.provider.createPix).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['environment', { environment: 'PRODUCTION' as const }],
+    ['account', { providerAccountIdHash: 'sha256:other-account' }],
+  ])('blocks Mercado Pago reconciliation on divergent %s identity', async (_label, overrides) => {
+    const fake = createFinancePrisma();
+    fake.receivable.amount = new Prisma.Decimal('30.00');
+    fake.paymentIntents.push({
+      id: 'intent-mp-divergent',
+      receivableId: fake.receivable.id,
+      paymentGroupId: null,
+      provider: 'MERCADO_PAGO',
+      providerEnvironment: 'TEST',
+      providerCredentialId: '11111111-1111-4111-8111-111111111111',
+      providerCredentialFingerprint: 'sha256:credential',
+      providerAccountIdHash: 'sha256:account',
+      providerApplicationId: null,
+      providerExternalReference: 'pix-replace-mp-reservation',
+      providerTransactionId: null,
+      externalDepixId: null,
+      status: 'CREATED',
+      amount: fake.receivable.amount,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    fake.provider.getPixTransaction.mockResolvedValue(
+      mercadoPagoReconciliationTransaction(overrides),
+    );
+    const service = createFinanceService(fake);
+
+    const preview = await service.previewReceivablePixReconciliation(fake.receivable.id, {
+      provider: 'MERCADO_PAGO',
+      providerTransactionId: 'MP-ORDER-RECOVERY-1',
+    });
+
+    expect(preview.adoptable).toBe(false);
+    expect(preview.blockers).toContainEqual(
+      expect.objectContaining({ code: 'MERCADO_PAGO_IDENTITY_MISMATCH' }),
+    );
+    await expect(
+      service.reconcileReceivablePix(
+        fake.receivable.id,
+        { provider: 'MERCADO_PAGO', providerTransactionId: 'MP-ORDER-RECOVERY-1' },
+        actorUserId,
+      ),
+    ).rejects.toThrow(ConflictException);
+    expect(fake.paymentIntents).toHaveLength(1);
+    expect(fake.paymentIntents[0]).toMatchObject({ status: 'CREATED' });
   });
 
   it.each([

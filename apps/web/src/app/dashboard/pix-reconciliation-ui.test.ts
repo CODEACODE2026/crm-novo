@@ -21,7 +21,7 @@ const groupedPixModalSource = dashboardSource.slice(
 
 describe('PIX reconciliation UI contract', () => {
   it('keeps reconciliation behind the PIX action menu and starts with empty operator inputs', () => {
-    expect(pixModalSource).toContain("label: 'Reconciliar PIX externo'");
+    expect(pixModalSource).toContain("'Reconciliar PIX externo'");
     expect(pixModalSource).toContain("useState<ConfigurablePaymentProvider>('FASTFLOW')");
     expect(pixModalSource).toContain(
       "const [reconcileTransactionId, setReconcileTransactionId] = useState('');",
@@ -108,6 +108,25 @@ describe('PIX reconciliation UI contract', () => {
     );
     expect(pixModalSource).toContain('Nenhum novo PIX será criado.');
     expect(pixModalSource).toContain('disabled={busy || !canConfirmReplacementRecovery}');
+  });
+
+  it('exposes in-place reconciliation for a CREATED reservation with uncertain remote result', () => {
+    expect(pixModalSource).toContain('const isUnknownPixReservation = Boolean(');
+    expect(pixModalSource).toContain("activeIntent?.status === 'CREATED'");
+    expect(pixModalSource).toContain('!activeIntent.providerTransactionId');
+    expect(pixModalSource).toContain(
+      'const canReconcilePix = canReplacePix || isUnknownPixReservation;',
+    );
+    expect(pixModalSource).toContain("? 'Recuperar resultado PIX incerto'");
+    expect(pixModalSource).toContain('disabled={isUnknownPixReservation}');
+    expect(pixModalSource).toContain('atualizar a reserva existente');
+    expect(pixModalSource).toContain(
+      'Nenhum novo PaymentIntent, PIX ou envio WhatsApp será criado.',
+    );
+    expect(pixModalSource).toContain('reconcileReceivablePix(receivable.id');
+    expect(pixModalSource).not.toContain(
+      'isUnknownPixReservation ? recoverReceivablePixReplacement',
+    );
   });
 
   it('labels superseded PIX attempts as historical replacements', () => {

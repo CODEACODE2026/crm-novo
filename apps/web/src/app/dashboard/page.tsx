@@ -19757,8 +19757,18 @@ function PixReceivableModal({
       setCreationProvider(preferredCreationProvider ?? defaultReplacementProvider);
       setReplacementPreview(null);
     }
+    if (
+      activeIntent?.status === 'CREATED' &&
+      !activeIntent.providerTransactionId &&
+      isConfigurablePixProvider(activeIntent.provider)
+    ) {
+      setReconcileProvider(activeIntent.provider);
+      setReconcilePreview(null);
+    }
   }, [
     activeIntent?.id,
+    activeIntent?.provider,
+    activeIntent?.providerTransactionId,
     activeIntent?.status,
     defaultReplacementProvider,
     preferredCreationProvider,
@@ -20037,6 +20047,13 @@ function PixReceivableModal({
     receivable.status !== 'PAGO' &&
     activeIntent?.status === 'WAITING_PAYMENT' &&
     !activeIntent.paymentGroupId;
+  const isUnknownPixReservation = Boolean(
+    receivable.status !== 'PAGO' &&
+    activeIntent?.status === 'CREATED' &&
+    !activeIntent.providerTransactionId &&
+    !activeIntent.paymentGroupId,
+  );
+  const canReconcilePix = canReplacePix || isUnknownPixReservation;
   const canCancel =
     receivable.status !== 'PAGO' &&
     activeIntent &&
@@ -20111,12 +20128,14 @@ function PixReceivableModal({
               },
             ]
           : []),
-        ...(canReplacePix
+        ...(canReconcilePix
           ? [
               {
                 disabled: busy,
                 icon: Settings,
-                label: 'Reconciliar PIX externo',
+                label: isUnknownPixReservation
+                  ? 'Recuperar resultado PIX incerto'
+                  : 'Reconciliar PIX externo',
                 section: 'Ferramentas técnicas',
                 onSelect: () => {
                   setShowReconciliation((value) => !value);
@@ -20125,6 +20144,10 @@ function PixReceivableModal({
                   setReconcilePreview(null);
                 },
               },
+            ]
+          : []),
+        ...(canReplacePix
+          ? [
               {
                 disabled: busy,
                 icon: Search,
@@ -20753,13 +20776,15 @@ function PixReceivableModal({
               <li>Confirmar adoção</li>
             </ol>
             <div className="notice warning">
-              Esta ação vinculará ao CRM um PIX que já existe no provedor. Nenhum novo PIX será
-              criado.
+              {isUnknownPixReservation
+                ? 'O resultado remoto desta tentativa é incerto. Informe a transação já criada no mesmo provider para atualizar a reserva existente. Nenhum novo PaymentIntent, PIX ou envio WhatsApp será criado.'
+                : 'Esta ação vinculará ao CRM um PIX que já existe no provedor. Nenhum novo PIX será criado.'}
             </div>
             <div className="form-grid">
               <label className="field">
                 <span>Provider</span>
                 <select
+                  disabled={isUnknownPixReservation}
                   value={reconcileProvider}
                   onChange={(event) => {
                     setReconcileProvider(event.target.value as typeof reconcileProvider);
@@ -20770,6 +20795,7 @@ function PixReceivableModal({
                   <option value="FASTFLOW">FastFlow</option>
                   <option value="FASTPIX">FastPIX</option>
                   <option value="FASTPAY">FastPay</option>
+                  <option value="MERCADO_PAGO">Mercado Pago</option>
                 </select>
               </label>
               <label className="field">

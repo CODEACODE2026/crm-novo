@@ -211,7 +211,7 @@ export class RecoveryService {
         continue;
       }
 
-      const campaign = await this.startCampaignForReceivable(this.prisma, receivable);
+      const campaign = await this.startCampaignForReceivable(receivable.id);
 
       if (campaign) {
         created += 1;
@@ -227,6 +227,22 @@ export class RecoveryService {
             campaign.id,
             'Campanha legada sem conta a receber vinculada.',
             'LEGACY_RECOVERY_WITHOUT_RECEIVABLE',
+            undefined,
+          ),
+        );
+        canceled += 1;
+        continue;
+      }
+
+      const cycleOwner = await this.findRecoveryCycleOwner(campaign.receivableId!);
+
+      if (cycleOwner && cycleOwner.id !== campaign.id) {
+        await this.prisma.$transaction((tx) =>
+          this.cancelCampaignById(
+            tx,
+            campaign.id,
+            'Outra campanha ja representa este ciclo financeiro.',
+            'RECOVERY_CYCLE_ALREADY_EXISTS',
             undefined,
           ),
         );
@@ -481,12 +497,11 @@ export class RecoveryService {
     const existing = await tx.recoveryCampaign.findFirst({
       where: {
         ...(receivableId ? { receivableId } : { clientId: client.id }),
-        status: 'ATIVA',
       },
     });
 
     if (existing) {
-      return existing;
+      return null;
     }
 
     const effectiveSettings = settings ?? (await this.getAutomationSettings(tx));
@@ -605,33 +620,43 @@ export class RecoveryService {
     return campaign;
   }
 
-  private async startCampaignForReceivable(
-    tx: Transaction | PrismaService,
-    receivable: Receivable & {
-      client: RecoveryClient | null;
-      clientReference: RecoveryReference | null;
-    },
-  ) {
-    if (!receivable.client || !receivable.clientReference) {
-      return null;
-    }
+  private async startCampaignForReceivable(receivableId: string) {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw(
+        Prisma.sql`SELECT "id" FROM "receivables" WHERE "id" = ${receivableId}::uuid FOR UPDATE`,
+      );
 
-    if (receivable.clientReference.status === 'CANCELADO' || receivable.status !== 'PENDENTE') {
-      return null;
-    }
+      const receivable = await tx.receivable.findFirst({
+        where: {
+          id: receivableId,
+          status: 'PENDENTE',
+          purpose: 'RENEWAL',
+          dueDate: { lt: this.today() },
+          clientReference: { status: { in: ['ATIVO', 'INATIVO'] } },
+        },
+        include: {
+          client: { include: { plan: true } },
+          clientReference: { include: { client: true, plan: true } },
+        },
+      });
 
-    return this.startCampaign(
-      tx,
-      {
-        ...this.referenceAsRecoveryClient(receivable.clientReference),
-        recurringValue: receivable.amount,
-        dueDate: receivable.dueDate,
-      },
-      receivable.dueDate,
-      undefined,
-      receivable.clientReferenceId ?? undefined,
-      receivable.id,
-    );
+      if (!receivable?.client || !receivable.clientReference) {
+        return null;
+      }
+
+      return this.startCampaign(
+        tx,
+        {
+          ...this.referenceAsRecoveryClient(receivable.clientReference),
+          recurringValue: receivable.amount,
+          dueDate: receivable.dueDate,
+        },
+        receivable.dueDate,
+        undefined,
+        receivable.clientReferenceId ?? undefined,
+        receivable.id,
+      );
+    });
   }
 
   private async reconcileCampaign(campaign: RecoveryCampaignWithRelations) {
@@ -1123,6 +1148,24 @@ export class RecoveryService {
       return { code: 'RECOVERY_NOT_ACTIVE', message: 'Campanha de recuperacao nao esta ativa.' };
     }
 
+    const cycleOwner = await this.findRecoveryCycleOwner(dispatch.receivable.id);
+
+    if (cycleOwner && cycleOwner.id !== dispatch.recoveryCampaign.id) {
+      await this.prisma.$transaction((tx) =>
+        this.cancelCampaignById(
+          tx,
+          dispatch.recoveryCampaign!.id,
+          'Outra campanha ja representa este ciclo financeiro.',
+          'RECOVERY_CYCLE_ALREADY_EXISTS',
+          undefined,
+        ),
+      );
+      return {
+        code: 'RECOVERY_CYCLE_ALREADY_EXISTS',
+        message: 'Este ciclo financeiro ja possui historico de recuperacao.',
+      };
+    }
+
     if (!dispatch.recoveryStep || dispatch.recoveryStep.status !== 'SCHEDULED') {
       return { code: 'RECOVERY_STEP_NOT_SCHEDULED', message: 'Etapa nao esta agendada.' };
     }
@@ -1252,6 +1295,7 @@ export class RecoveryService {
     const status = [
       'CLIENT_CANCELED',
       'RECOVERY_NOT_ACTIVE',
+      'RECOVERY_CYCLE_ALREADY_EXISTS',
       'RECEIVABLE_PAID',
       'RECEIVABLE_NOT_PENDING',
     ].includes(errorCode)
@@ -1624,6 +1668,14 @@ export class RecoveryService {
     await tx.recoveryCampaign.update({
       where: { id: campaignId },
       data: { status: 'CONCLUIDA', completedAt: new Date() },
+    });
+  }
+
+  private findRecoveryCycleOwner(receivableId: string) {
+    return this.prisma.recoveryCampaign.findFirst({
+      where: { receivableId },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+      select: { id: true },
     });
   }
 

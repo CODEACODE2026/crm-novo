@@ -175,6 +175,7 @@ function createService(
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
   };
   let id = 1;
+  let transactionTail = Promise.resolve();
   const nextId = (prefix: string) => `${prefix}-${id++}`;
   const includeCampaign = (campaign: Record<string, unknown>) => {
     const campaignReceivable = receivables.find((item) => item.id === campaign.receivableId)!;
@@ -254,9 +255,13 @@ function createService(
         async ({ where }) =>
           receivables.find(
             (item) =>
+              (!where.id || item.id === where.id) &&
               (!where.clientId || item.clientId === where.clientId) &&
               (!where.purpose || item.purpose === where.purpose) &&
-              (!where.status || item.status === where.status),
+              (!where.status || item.status === where.status) &&
+              (!where.dueDate?.lt || item.dueDate < where.dueDate.lt) &&
+              (!where.clientReference?.status?.in ||
+                where.clientReference.status.in.includes(item.clientReference.status)),
           ) ?? null,
       ),
     },
@@ -285,7 +290,8 @@ function createService(
           campaigns.find((campaign) => {
             if (where.receivableId && campaign.receivableId !== where.receivableId) return false;
             if (where.clientId && campaign.clientId !== where.clientId) return false;
-            return campaign.status === where.status;
+            if (where.status && campaign.status !== where.status) return false;
+            return true;
           }) ?? null,
       ),
       findMany: vi.fn(async ({ where }) =>
@@ -481,7 +487,17 @@ function createService(
           ) ?? null,
       ),
     },
-    $transaction: vi.fn(async (input) => (Array.isArray(input) ? Promise.all(input) : input(tx))),
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    $transaction: vi.fn(async (input) => {
+      if (Array.isArray(input)) return Promise.all(input);
+
+      const run = transactionTail.then(() => input(tx));
+      transactionTail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    }),
   };
 
   const provider = input.provider ?? {
@@ -867,6 +883,99 @@ describe('RecoveryService', () => {
     await service.reconcile();
 
     expect(campaigns.map((campaign) => campaign.receivableId)).toEqual(['rec-a', 'rec-b']);
+    vi.useRealTimers();
+  });
+
+  it('does not restart a completed recovery cycle while the same receivable remains pending', async () => {
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { campaigns, dispatches, provider, service, steps } = createService({
+      settings: { enabled: true },
+    });
+
+    await service.reconcile();
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'));
+
+    expect(provider.sendText).toHaveBeenCalledTimes(4);
+    expect(campaigns).toHaveLength(1);
+    expect(campaigns[0]).toMatchObject({ status: 'CONCLUIDA' });
+    expect(steps.every((step) => step.status === 'SENT')).toBe(true);
+
+    await service.reconcile();
+    await service.reconcile();
+    await service.processDue(new Date('2026-11-20T12:00:00.000Z'));
+
+    expect(campaigns).toHaveLength(1);
+    expect(dispatches).toHaveLength(4);
+    expect(provider.sendText).toHaveBeenCalledTimes(4);
+    vi.useRealTimers();
+  });
+
+  it('serializes concurrent reconciliation and creates one campaign per receivable cycle', async () => {
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { campaigns, dispatches, service, tx } = createService();
+
+    await Promise.all([service.reconcile(), service.reconcile()]);
+
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(campaigns).toHaveLength(1);
+    expect(dispatches).toHaveLength(4);
+    vi.useRealTimers();
+  });
+
+  it('cancels an accumulated duplicate campaign before any old dispatch can be sent', async () => {
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { campaigns, dispatches, provider, service, steps } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+
+    const originalCampaign = campaigns[0]!;
+    originalCampaign.status = 'CONCLUIDA';
+    originalCampaign.completedAt = new Date();
+    const duplicateCampaignId = 'campaign-legacy-duplicate';
+    campaigns.push({
+      ...originalCampaign,
+      id: duplicateCampaignId,
+      status: 'ATIVA',
+      completedAt: null,
+      createdAt: new Date('2026-10-01T00:00:00.000Z'),
+    });
+
+    for (const originalStep of [...steps]) {
+      const duplicateDispatchId = `dispatch-legacy-${String(originalStep.stepNumber)}`;
+      const originalDispatch = dispatches.find(
+        (dispatch) => dispatch.id === originalStep.dispatchId,
+      )!;
+      steps.push({
+        ...originalStep,
+        id: `step-legacy-${String(originalStep.stepNumber)}`,
+        campaignId: duplicateCampaignId,
+        dispatchId: duplicateDispatchId,
+        status: 'SCHEDULED',
+      });
+      dispatches.push({
+        ...originalDispatch,
+        id: duplicateDispatchId,
+        recoveryCampaignId: duplicateCampaignId,
+        status: 'SCHEDULED',
+        idempotencyKey: `recovery:${baseClient.id}:receivable-1:${duplicateCampaignId}:${String(originalStep.stepNumber)}`,
+        requestId: `recovery:${baseClient.id}:receivable-1:${duplicateCampaignId}:${String(originalStep.stepNumber)}`,
+      });
+    }
+
+    await service.reconcile();
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(campaigns[1]).toMatchObject({
+      status: 'CANCELADA',
+      cancelReason: 'Outra campanha ja representa este ciclo financeiro.',
+    });
+    expect(
+      dispatches
+        .filter((dispatch) => dispatch.recoveryCampaignId === duplicateCampaignId)
+        .every((dispatch) => dispatch.status === 'CANCELED'),
+    ).toBe(true);
+    expect(provider.sendText).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 

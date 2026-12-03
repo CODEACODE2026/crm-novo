@@ -645,11 +645,30 @@ model RecoveryAutomationSettings {
   day30Enabled        Boolean  @default(true)
   day30OffsetDays     Int      @default(30)
   companyId           String?  @db.Uuid
+  activationCutoffAt  DateTime?
+  canaryDispatchId    String?  @db.Uuid
+  canaryExpiresAt     DateTime?
   createdAt           DateTime @default(now())
   updatedAt           DateTime @updatedAt
+  policyEvents        RecoveryActivationPolicyEvent[]
 
   @@index([companyId])
   @@map("recovery_automation_settings")
+}
+
+model RecoveryActivationPolicyEvent {
+  id                   String   @id @default(uuid()) @db.Uuid
+  settingsId           String   @db.Uuid
+  previousEnabled      Boolean
+  nextEnabled          Boolean
+  activationCutoffAt   DateTime?
+  canaryDispatchId     String?  @db.Uuid
+  canaryExpiresAt      DateTime?
+  createdAt            DateTime @default(now())
+  settings             RecoveryAutomationSettings @relation(fields: [settingsId], references: [id], onDelete: Restrict)
+
+  @@index([settingsId, createdAt])
+  @@map("recovery_activation_policy_events")
 }
 
 model RecoveryCampaign {

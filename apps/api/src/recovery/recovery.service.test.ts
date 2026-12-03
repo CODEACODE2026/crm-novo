@@ -150,6 +150,9 @@ function createService(
     id: 'recovery-settings-1',
     scope: 'global',
     enabled: false,
+    activationCutoffAt: new Date('2026-01-01T00:00:00.000Z'),
+    canaryDispatchId: null,
+    canaryExpiresAt: null,
     sendTime: '09:00',
     timezone: 'America/Sao_Paulo',
     sendIntervalSeconds: 8,
@@ -278,6 +281,9 @@ function createService(
         return recoverySettings;
       }),
     },
+    recoveryActivationPolicyEvent: {
+      create: vi.fn(async ({ data }) => ({ id: nextId('policy-event'), ...data })),
+    },
     whatsAppConnection: {
       findFirst: vi.fn(async () => connection),
     },
@@ -399,6 +405,7 @@ function createService(
       findMany: vi.fn(async ({ where, take }) =>
         dispatches
           .filter((dispatch) => {
+            if (where.id && dispatch.id !== where.id) return false;
             if (dispatch.origin !== where.origin) return false;
             if (!where.status.in.includes(dispatch.status)) return false;
             if (Number(dispatch.attempts) >= where.attempts.lt) return false;
@@ -406,6 +413,9 @@ function createService(
             const nextAttemptAt = dispatch.nextAttemptAt as Date | null;
 
             if (where.scheduledFor?.lte && scheduledFor > where.scheduledFor.lte) {
+              return false;
+            }
+            if (where.scheduledFor?.gt && scheduledFor <= where.scheduledFor.gt) {
               return false;
             }
             if (where.OR && nextAttemptAt && nextAttemptAt > where.OR[1].nextAttemptAt.lte) {
@@ -427,12 +437,18 @@ function createService(
         let count = 0;
         for (const dispatch of dispatches) {
           const status = dispatch.status as string;
+          const acceptedStatuses = where.status?.in ?? [where.status];
           if (
             (!where.id || dispatch.id === where.id) &&
             (!where.recoveryCampaignId ||
               dispatch.recoveryCampaignId === where.recoveryCampaignId) &&
             dispatch.origin === where.origin &&
-            where.status.in.includes(status) &&
+            acceptedStatuses.includes(status) &&
+            (!where.attempts?.gt || Number(dispatch.attempts) > where.attempts.gt) &&
+            (!where.scheduledFor?.gt ||
+              (dispatch.scheduledFor as Date) > where.scheduledFor.gt) &&
+            (!where.scheduledFor?.lte ||
+              (dispatch.scheduledFor as Date) <= where.scheduledFor.lte) &&
             !(where.AND?.[0]?.OR?.[1]?.errorCode?.notIn as string[] | undefined)?.includes(
               String(dispatch.errorCode),
             )
@@ -441,6 +457,9 @@ function createService(
             Object.assign(dispatch, rest);
             if (attempts?.increment) {
               dispatch.attempts = Number(dispatch.attempts) + attempts.increment;
+            }
+            if (attempts?.decrement) {
+              dispatch.attempts = Number(dispatch.attempts) - attempts.decrement;
             }
             count += 1;
           }
@@ -530,6 +549,130 @@ function createService(
 }
 
 describe('RecoveryService', () => {
+  it('rejects catch-up dispatches scheduled at or before the persisted activation cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date(dispatches[0]!.scheduledFor as Date);
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
+  it('allows only the persisted canary dispatch before lock and before provider send', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[1]!.id,
+      canaryExpiresAt: new Date('2026-10-20T12:05:00.000Z'),
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(dispatches[1]).toMatchObject({ status: 'SENT' });
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(1);
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('keeps an expired canary fail-closed without acquiring or sending', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[0]!.id,
+      canaryExpiresAt: new Date('2026-10-20T11:59:59.000Z'),
+    });
+
+    const result = await service.processDue(new Date(), 20, { automatic: true });
+
+    expect(result).toEqual({
+      processed: 0,
+      results: [],
+      skipped: 'RECOVERY_PROCESSING_POLICY_BLOCKED',
+    });
+    expect(dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('acquires a persisted canary only once under concurrent ticks', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[0]!.id,
+      canaryExpiresAt: new Date('2026-10-20T12:05:00.000Z'),
+    });
+    const now = new Date('2026-10-20T12:00:00.000Z');
+
+    await Promise.all([
+      service.processDue(now, 20, { automatic: true }),
+      service.processDue(now, 20, { automatic: true }),
+    ]);
+
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(1);
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('releases the acquired dispatch without sending when policy changes before the remote call', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const state = { settings: null as Record<string, unknown> | null };
+    const preparedSuccessorGuard = {
+      assertAutomatedOutboundAllowed: vi.fn().mockImplementation(async () => {
+        state.settings!.enabled = false;
+      }),
+    };
+    const created = createService({ settings: { enabled: true }, preparedSuccessorGuard });
+    state.settings = created.settings;
+    await created.service.reconcile();
+
+    await created.service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, {
+      automatic: true,
+    });
+
+    expect(created.provider.sendText).not.toHaveBeenCalled();
+    expect(created.dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    vi.useRealTimers();
+  });
+
+  it('rotates and audits the persisted cutoff when Recovery transitions from disabled to enabled', async () => {
+    vi.useFakeTimers();
+    const activatedAt = new Date('2026-09-20T12:00:00.000Z');
+    vi.setSystemTime(activatedAt);
+    const { service, settings, tx } = createService({ settings: { enabled: false } });
+
+    await service.updateSettings({ enabled: true });
+
+    expect(settings.activationCutoffAt).toEqual(activatedAt);
+    expect(tx.recoveryActivationPolicyEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        previousEnabled: false,
+        nextEnabled: true,
+        activationCutoffAt: activatedAt,
+      }),
+    });
+    vi.useRealTimers();
+  });
+
   it.each([
     [
       'canonical international identity',
@@ -565,7 +708,10 @@ describe('RecoveryService', () => {
     const testClient = { ...baseClient };
     const testReference = reference({ client: testClient });
     const testReceivable = receivable({ client: testClient, clientReference: testReference });
-    const { dispatches, provider, service } = createService({ receivables: [testReceivable] });
+    const { dispatches, provider, service } = createService({
+      receivables: [testReceivable],
+      settings: { enabled: true },
+    });
     await service.reconcile();
     expect(dispatches.length).toBeGreaterThan(0);
 
@@ -587,7 +733,10 @@ describe('RecoveryService', () => {
     const testClient = { ...baseClient };
     const testReference = reference({ client: testClient });
     const testReceivable = receivable({ client: testClient, clientReference: testReference });
-    const { dispatches, provider, service, tx } = createService({ receivables: [testReceivable] });
+    const { dispatches, provider, service, tx } = createService({
+      receivables: [testReceivable],
+      settings: { enabled: true },
+    });
     await service.reconcile();
     expect(dispatches.length).toBeGreaterThan(0);
 
@@ -1326,15 +1475,19 @@ describe('RecoveryService', () => {
     vi.useRealTimers();
   });
 
-  it('allows manual recovery processing even when settings are disabled', async () => {
+  it('blocks manual recovery processing when settings are disabled', async () => {
     vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
     const { provider, service } = createService({ settings: { enabled: false } });
     await service.reconcile();
 
     const result = await service.processDue(new Date('2026-09-20T12:00:00.000Z'));
 
-    expect(result.processed).toBe(2);
-    expect(provider.sendText).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({
+      processed: 0,
+      results: [],
+      skipped: 'RECOVERY_AUTOMATION_DISABLED',
+    });
+    expect(provider.sendText).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 

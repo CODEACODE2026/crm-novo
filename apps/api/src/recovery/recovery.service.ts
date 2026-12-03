@@ -110,6 +110,15 @@ type RecoveryDispatch = MessageDispatch & {
 type RecoveryPhoneResolution =
   | { status: 'allowed'; kind: 'BR' | 'INTERNATIONAL'; digits: string; e164: string }
   | { status: 'blocked'; code: string; message: string };
+type RecoveryProcessingPolicy = {
+  activationCutoffAt: Date;
+  canaryDispatchId: string | null;
+  canaryExpiresAt: Date | null;
+};
+type RecoveryAcquisitionSnapshot = Pick<
+  MessageDispatch,
+  'status' | 'errorCode' | 'errorMessage'
+>;
 
 @Injectable()
 export class RecoveryService {
@@ -302,17 +311,24 @@ export class RecoveryService {
   async processDue(now = new Date(), limit = 20, options: { automatic?: boolean } = {}) {
     const settings = await this.getAutomationSettings();
 
-    if (options.automatic && !settings.enabled) {
+    if (!settings.enabled) {
       return { processed: 0, results: [], skipped: 'RECOVERY_AUTOMATION_DISABLED' };
+    }
+
+    const policy = this.resolveProcessingPolicy(settings, now);
+
+    if (!policy) {
+      return { processed: 0, results: [], skipped: 'RECOVERY_PROCESSING_POLICY_BLOCKED' };
     }
 
     const effectiveLimit = options.automatic ? 1 : Math.max(Math.min(limit, 100), 1);
     const candidates = await this.prisma.messageDispatch.findMany({
       where: {
+        ...(policy.canaryDispatchId ? { id: policy.canaryDispatchId } : {}),
         origin: 'RECOVERY',
         status: { in: ['SCHEDULED', 'FAILED'] },
         attempts: { lt: maxAttempts },
-        scheduledFor: { lte: now },
+        scheduledFor: { gt: policy.activationCutoffAt, lte: now },
         AND: [
           {
             OR: [
@@ -330,13 +346,22 @@ export class RecoveryService {
     const results = [];
 
     for (const candidate of candidates) {
-      const acquired = await this.acquireDispatch(candidate.id, now);
+      if (policy.canaryDispatchId && candidate.id !== policy.canaryDispatchId) {
+        throw new ConflictException('RECOVERY_CANARY_ALLOWLIST_MISMATCH');
+      }
+
+      const acquisitionSnapshot: RecoveryAcquisitionSnapshot = {
+        status: candidate.status,
+        errorCode: candidate.errorCode,
+        errorMessage: candidate.errorMessage,
+      };
+      const acquired = await this.acquireDispatch(candidate.id, now, policy);
 
       if (!acquired) {
         continue;
       }
 
-      results.push(await this.processAcquired(candidate.id, now));
+      results.push(await this.processAcquired(candidate.id, now, policy, acquisitionSnapshot));
     }
 
     return { processed: results.length, results };
@@ -360,8 +385,23 @@ export class RecoveryService {
 
   async updateSettings(dto: UpdateRecoveryAutomationSettingsDto) {
     const current = await this.getAutomationSettings();
+    const previousEnabled = current.enabled;
+    const now = new Date();
+    const nextEnabled = dto.enabled ?? current.enabled;
+    const nextCanaryDispatchId =
+      dto.canaryDispatchId === undefined ? current.canaryDispatchId : dto.canaryDispatchId;
+    const nextCanaryExpiresAt =
+      dto.canaryExpiresAt === undefined
+        ? current.canaryExpiresAt
+        : dto.canaryExpiresAt
+          ? new Date(dto.canaryExpiresAt)
+          : null;
+    const activationCutoffAt = !current.enabled && nextEnabled ? now : current.activationCutoffAt;
     const nextValues = {
-      enabled: dto.enabled ?? current.enabled,
+      enabled: nextEnabled,
+      activationCutoffAt,
+      canaryDispatchId: nextCanaryDispatchId,
+      canaryExpiresAt: nextCanaryExpiresAt,
       sendTime: dto.sendTime ?? current.sendTime,
       timezone: dto.timezone ?? current.timezone,
       sendIntervalSeconds: dto.sendIntervalSeconds ?? current.sendIntervalSeconds,
@@ -376,10 +416,24 @@ export class RecoveryService {
     };
 
     this.validateSettings(nextValues);
+    this.validateActivationPolicy(nextValues, now);
 
-    const next = await this.prisma.recoveryAutomationSettings.update({
-      where: { scope: 'global' },
-      data: nextValues,
+    const next = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.recoveryAutomationSettings.update({
+        where: { scope: 'global' },
+        data: nextValues,
+      });
+      await tx.recoveryActivationPolicyEvent.create({
+        data: {
+          settingsId: updated.id,
+          previousEnabled,
+          nextEnabled: updated.enabled,
+          activationCutoffAt: updated.activationCutoffAt,
+          canaryDispatchId: updated.canaryDispatchId,
+          canaryExpiresAt: updated.canaryExpiresAt,
+        },
+      });
+      return updated;
     });
 
     if (next.enabled) {
@@ -860,13 +914,14 @@ export class RecoveryService {
     return { kept, created, canceled };
   }
 
-  private async acquireDispatch(id: string, now: Date) {
+  private async acquireDispatch(id: string, now: Date, policy: RecoveryProcessingPolicy) {
     const result = await this.prisma.messageDispatch.updateMany({
       where: {
         id,
         origin: 'RECOVERY',
         status: { in: ['SCHEDULED', 'FAILED'] },
         attempts: { lt: maxAttempts },
+        scheduledFor: { gt: policy.activationCutoffAt, lte: now },
         AND: [
           {
             OR: [
@@ -888,7 +943,12 @@ export class RecoveryService {
     return result.count === 1;
   }
 
-  private async processAcquired(id: string, now: Date) {
+  private async processAcquired(
+    id: string,
+    now: Date,
+    policy: RecoveryProcessingPolicy,
+    acquisitionSnapshot: RecoveryAcquisitionSnapshot,
+  ) {
     const dispatch = await this.prisma.messageDispatch.findUnique({
       where: { id },
       include: {
@@ -904,6 +964,10 @@ export class RecoveryService {
 
     if (!dispatch) {
       return { id, status: 'missing' };
+    }
+
+    if (!(await this.isProcessingPolicyCurrent(id, policy, now))) {
+      return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
     }
 
     const ineligible = await this.findIneligibleReason(dispatch);
@@ -944,6 +1008,10 @@ export class RecoveryService {
       return { id, status: 'missing' };
     }
 
+    if (!(await this.isProcessingPolicyCurrent(id, policy, now))) {
+      return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
+    }
+
     const latestIneligible = await this.findIneligibleReason(latestDispatch);
 
     if (latestIneligible) {
@@ -976,6 +1044,9 @@ export class RecoveryService {
     }
 
     try {
+      if (!(await this.isProcessingPolicyCurrent(id, policy, new Date()))) {
+        return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
+      }
       const result = await this.provider.sendText(instanceToken, {
         phone: latestDispatch.phone,
         body,
@@ -1820,6 +1891,66 @@ export class RecoveryService {
     return recoveryStepTemplates.some((step) => step.templateType === type);
   }
 
+  private resolveProcessingPolicy(
+    settings: RecoveryAutomationSettings,
+    now: Date,
+  ): RecoveryProcessingPolicy | null {
+    if (!settings.activationCutoffAt) {
+      return null;
+    }
+
+    const hasCanaryId = Boolean(settings.canaryDispatchId);
+    const hasCanaryExpiry = Boolean(settings.canaryExpiresAt);
+
+    if (hasCanaryId !== hasCanaryExpiry) {
+      return null;
+    }
+
+    if (settings.canaryExpiresAt && settings.canaryExpiresAt.getTime() <= now.getTime()) {
+      return null;
+    }
+
+    return {
+      activationCutoffAt: settings.activationCutoffAt,
+      canaryDispatchId: settings.canaryDispatchId,
+      canaryExpiresAt: settings.canaryExpiresAt,
+    };
+  }
+
+  private async isProcessingPolicyCurrent(
+    dispatchId: string,
+    expected: RecoveryProcessingPolicy,
+    now: Date,
+  ) {
+    const current = await this.getAutomationSettings();
+    const policy = current.enabled ? this.resolveProcessingPolicy(current, now) : null;
+
+    return Boolean(
+      policy &&
+        policy.activationCutoffAt.getTime() === expected.activationCutoffAt.getTime() &&
+        policy.canaryDispatchId === expected.canaryDispatchId &&
+        policy.canaryExpiresAt?.getTime() === expected.canaryExpiresAt?.getTime() &&
+        (!policy.canaryDispatchId || policy.canaryDispatchId === dispatchId),
+    );
+  }
+
+  private async releasePolicyBlockedDispatch(
+    id: string,
+    acquisitionSnapshot: RecoveryAcquisitionSnapshot,
+  ) {
+    await this.prisma.messageDispatch.updateMany({
+      where: { id, origin: 'RECOVERY', status: 'PROCESSING', attempts: { gt: 0 } },
+      data: {
+        status: acquisitionSnapshot.status,
+        attempts: { decrement: 1 },
+        errorCode: acquisitionSnapshot.errorCode,
+        errorMessage: acquisitionSnapshot.errorMessage,
+      },
+    });
+
+    return { id, status: 'blocked', reason: 'RECOVERY_PROCESSING_POLICY_CHANGED' };
+  }
+
   private async getAutomationSettings(tx: Transaction | PrismaService = this.prisma) {
     return tx.recoveryAutomationSettings.upsert({
       where: { scope: 'global' },
@@ -1924,6 +2055,35 @@ export class RecoveryService {
     }
   }
 
+  private validateActivationPolicy(
+    settings: Pick<
+      RecoveryAutomationSettings,
+      'enabled' | 'activationCutoffAt' | 'canaryDispatchId' | 'canaryExpiresAt'
+    >,
+    now: Date,
+  ) {
+    const hasCanaryId = Boolean(settings.canaryDispatchId);
+    const hasCanaryExpiry = Boolean(settings.canaryExpiresAt);
+
+    if (hasCanaryId !== hasCanaryExpiry) {
+      throw new BadRequestException(
+        'Canario Recovery exige dispatchId e expiracao configurados em conjunto.',
+      );
+    }
+
+    if (settings.enabled && !settings.activationCutoffAt) {
+      throw new BadRequestException('Corte temporal Recovery nao configurado.');
+    }
+
+    if (
+      settings.enabled &&
+      settings.canaryExpiresAt &&
+      settings.canaryExpiresAt.getTime() <= now.getTime()
+    ) {
+      throw new BadRequestException('Expiracao do canario Recovery deve estar no futuro.');
+    }
+  }
+
   private normalizeSendIntervalSeconds(value: number) {
     if (
       !Number.isInteger(value) ||
@@ -1957,6 +2117,9 @@ export class RecoveryService {
       day15OffsetDays: settings.day15OffsetDays,
       day30Enabled: settings.day30Enabled,
       day30OffsetDays: settings.day30OffsetDays,
+      activationCutoffAt: settings.activationCutoffAt,
+      canaryDispatchId: settings.canaryDispatchId,
+      canaryExpiresAt: settings.canaryExpiresAt,
       createdAt: settings.createdAt,
       updatedAt: settings.updatedAt,
     };

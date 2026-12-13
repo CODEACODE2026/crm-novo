@@ -115,10 +115,7 @@ type RecoveryProcessingPolicy = {
   canaryDispatchId: string | null;
   canaryExpiresAt: Date | null;
 };
-type RecoveryAcquisitionSnapshot = Pick<
-  MessageDispatch,
-  'status' | 'errorCode' | 'errorMessage'
->;
+type RecoveryAcquisitionSnapshot = Pick<MessageDispatch, 'status' | 'errorCode' | 'errorMessage'>;
 
 @Injectable()
 export class RecoveryService {
@@ -328,6 +325,7 @@ export class RecoveryService {
         origin: 'RECOVERY',
         status: { in: ['SCHEDULED', 'FAILED'] },
         attempts: { lt: maxAttempts },
+        createdAt: { gt: policy.activationCutoffAt },
         scheduledFor: { gt: policy.activationCutoffAt, lte: now },
         AND: [
           {
@@ -783,6 +781,11 @@ export class RecoveryService {
       }
 
       if (step?.dispatch) {
+        if (this.isPreActivationDispatch(step.dispatch, settings.activationCutoffAt)) {
+          kept += 1;
+          continue;
+        }
+
         if (
           nonRetryableProviderErrorCodes.some((errorCode) => errorCode === step.dispatch!.errorCode)
         ) {
@@ -841,6 +844,15 @@ export class RecoveryService {
           expected.delayDays,
           settings,
         ));
+
+      if (
+        settings.activationCutoffAt &&
+        campaign.createdAt.getTime() <= settings.activationCutoffAt.getTime()
+      ) {
+        kept += 1;
+        continue;
+      }
+
       const renderedContent = this.renderForClient(
         template.content,
         this.recoveryClientFromCampaign(campaign),
@@ -921,6 +933,7 @@ export class RecoveryService {
         origin: 'RECOVERY',
         status: { in: ['SCHEDULED', 'FAILED'] },
         attempts: { lt: maxAttempts },
+        createdAt: { gt: policy.activationCutoffAt },
         scheduledFor: { gt: policy.activationCutoffAt, lte: now },
         AND: [
           {
@@ -966,7 +979,10 @@ export class RecoveryService {
       return { id, status: 'missing' };
     }
 
-    if (!(await this.isProcessingPolicyCurrent(id, policy, now))) {
+    if (
+      !this.isDispatchCreatedAfterCutoff(dispatch, policy) ||
+      !(await this.isProcessingPolicyCurrent(id, policy, now))
+    ) {
       return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
     }
 
@@ -1008,7 +1024,10 @@ export class RecoveryService {
       return { id, status: 'missing' };
     }
 
-    if (!(await this.isProcessingPolicyCurrent(id, policy, now))) {
+    if (
+      !this.isDispatchCreatedAfterCutoff(latestDispatch, policy) ||
+      !(await this.isProcessingPolicyCurrent(id, policy, now))
+    ) {
       return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
     }
 
@@ -1044,7 +1063,18 @@ export class RecoveryService {
     }
 
     try {
-      if (!(await this.isProcessingPolicyCurrent(id, policy, new Date()))) {
+      const preSendDispatch = await this.prisma.messageDispatch.findUnique({
+        where: { id },
+        select: { id: true, origin: true, status: true, createdAt: true },
+      });
+
+      if (
+        !preSendDispatch ||
+        preSendDispatch.origin !== 'RECOVERY' ||
+        preSendDispatch.status !== 'PROCESSING' ||
+        !this.isDispatchCreatedAfterCutoff(preSendDispatch, policy) ||
+        !(await this.isProcessingPolicyCurrent(id, policy, new Date()))
+      ) {
         return this.releasePolicyBlockedDispatch(id, acquisitionSnapshot);
       }
       const result = await this.provider.sendText(instanceToken, {
@@ -1917,6 +1947,22 @@ export class RecoveryService {
     };
   }
 
+  private isDispatchCreatedAfterCutoff(
+    dispatch: Pick<MessageDispatch, 'createdAt'>,
+    policy: RecoveryProcessingPolicy,
+  ) {
+    return dispatch.createdAt.getTime() > policy.activationCutoffAt.getTime();
+  }
+
+  private isPreActivationDispatch(
+    dispatch: Pick<MessageDispatch, 'createdAt'>,
+    activationCutoffAt: Date | null,
+  ) {
+    return Boolean(
+      activationCutoffAt && dispatch.createdAt.getTime() <= activationCutoffAt.getTime(),
+    );
+  }
+
   private async isProcessingPolicyCurrent(
     dispatchId: string,
     expected: RecoveryProcessingPolicy,
@@ -1927,10 +1973,10 @@ export class RecoveryService {
 
     return Boolean(
       policy &&
-        policy.activationCutoffAt.getTime() === expected.activationCutoffAt.getTime() &&
-        policy.canaryDispatchId === expected.canaryDispatchId &&
-        policy.canaryExpiresAt?.getTime() === expected.canaryExpiresAt?.getTime() &&
-        (!policy.canaryDispatchId || policy.canaryDispatchId === dispatchId),
+      policy.activationCutoffAt.getTime() === expected.activationCutoffAt.getTime() &&
+      policy.canaryDispatchId === expected.canaryDispatchId &&
+      policy.canaryExpiresAt?.getTime() === expected.canaryExpiresAt?.getTime() &&
+      (!policy.canaryDispatchId || policy.canaryDispatchId === dispatchId),
     );
   }
 

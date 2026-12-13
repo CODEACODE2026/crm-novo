@@ -410,8 +410,12 @@ function createService(
             if (!where.status.in.includes(dispatch.status)) return false;
             if (Number(dispatch.attempts) >= where.attempts.lt) return false;
             const scheduledFor = dispatch.scheduledFor as Date;
+            const createdAt = dispatch.createdAt as Date;
             const nextAttemptAt = dispatch.nextAttemptAt as Date | null;
 
+            if (where.createdAt?.gt && createdAt <= where.createdAt.gt) {
+              return false;
+            }
             if (where.scheduledFor?.lte && scheduledFor > where.scheduledFor.lte) {
               return false;
             }
@@ -445,8 +449,8 @@ function createService(
             dispatch.origin === where.origin &&
             acceptedStatuses.includes(status) &&
             (!where.attempts?.gt || Number(dispatch.attempts) > where.attempts.gt) &&
-            (!where.scheduledFor?.gt ||
-              (dispatch.scheduledFor as Date) > where.scheduledFor.gt) &&
+            (!where.createdAt?.gt || (dispatch.createdAt as Date) > where.createdAt.gt) &&
+            (!where.scheduledFor?.gt || (dispatch.scheduledFor as Date) > where.scheduledFor.gt) &&
             (!where.scheduledFor?.lte ||
               (dispatch.scheduledFor as Date) <= where.scheduledFor.lte) &&
             !(where.AND?.[0]?.OR?.[1]?.errorCode?.notIn as string[] | undefined)?.includes(
@@ -549,6 +553,181 @@ function createService(
 }
 
 describe('RecoveryService', () => {
+  it('permanently blocks pre-cutoff dispatches even when they are scheduled for the future', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date('2026-09-21T00:00:00.000Z');
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(
+      dispatches.some((dispatch) => (dispatch.scheduledFor as Date) > settings.activationCutoffAt),
+    ).toBe(true);
+    expect(dispatches.every((dispatch) => dispatch.status === 'SCHEDULED')).toBe(true);
+    expect(dispatches.every((dispatch) => dispatch.attempts === 0)).toBe(true);
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps the creation-time cutoff strict at the exact boundary', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date(dispatches[0]!.createdAt as Date);
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(provider.sendText).not.toHaveBeenCalled();
+    expect(dispatches.every((dispatch) => dispatch.attempts === 0)).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('allows dispatches legitimately created after the persisted cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service } = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+    });
+    await service.reconcile();
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(2);
+    expect(
+      dispatches
+        .filter((dispatch) => dispatch.status === 'SENT')
+        .every((dispatch) => (dispatch.createdAt as Date) > new Date('2026-09-19T12:00:00.000Z')),
+    ).toBe(true);
+    expect(provider.sendText).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it('allows retries only when the original dispatch was created after the cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const cutoff = new Date('2026-09-19T12:00:00.000Z');
+    const { dispatches, provider, service } = createService({
+      settings: { enabled: true, activationCutoffAt: cutoff },
+    });
+    await service.reconcile();
+    Object.assign(dispatches[2]!, {
+      status: 'FAILED',
+      attempts: 1,
+      nextAttemptAt: new Date('2026-10-20T11:00:00.000Z'),
+    });
+    Object.assign(dispatches[3]!, {
+      status: 'FAILED',
+      attempts: 1,
+      createdAt: cutoff,
+      nextAttemptAt: new Date('2026-10-20T11:00:00.000Z'),
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches[2]).toMatchObject({ status: 'SENT', attempts: 2 });
+    expect(dispatches[3]).toMatchObject({ status: 'FAILED', attempts: 1 });
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('rechecks createdAt atomically during acquisition', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, tx } = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+    });
+    await service.reconcile();
+    const findCandidates = tx.messageDispatch.findMany.getMockImplementation()!;
+    tx.messageDispatch.findMany.mockImplementationOnce(async (args) => {
+      const candidates = await findCandidates(args);
+      dispatches[2]!.createdAt = new Date('2026-09-19T12:00:00.000Z');
+      return candidates;
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(dispatches[2]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('rechecks createdAt immediately before provider.sendText', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const state = { dispatches: null as Array<Record<string, unknown>> | null };
+    const preparedSuccessorGuard = {
+      assertAutomatedOutboundAllowed: vi.fn().mockImplementation(async () => {
+        state.dispatches![2]!.createdAt = new Date('2026-09-19T12:00:00.000Z');
+      }),
+    };
+    const created = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+      preparedSuccessorGuard,
+    });
+    state.dispatches = created.dispatches;
+    await created.service.reconcile();
+
+    await created.service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, {
+      automatic: true,
+    });
+
+    expect(created.provider.sendText).not.toHaveBeenCalled();
+    expect(created.dispatches[2]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    vi.useRealTimers();
+  });
+
+  it('does not re-enable or reschedule pre-cutoff dispatches during reconciliation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, service, settings } = createService();
+    await service.reconcile();
+    const originalSchedule = new Date(dispatches[0]!.scheduledFor as Date);
+    Object.assign(dispatches[0]!, { status: 'FAILED', errorCode: 'PROVIDER_ERROR' });
+    Object.assign(settings, {
+      activationCutoffAt: new Date('2026-09-21T00:00:00.000Z'),
+      day3OffsetDays: 4,
+    });
+
+    await service.reconcile();
+
+    expect(dispatches[0]).toMatchObject({ status: 'FAILED', errorCode: 'PROVIDER_ERROR' });
+    expect(dispatches[0]!.scheduledFor).toEqual(originalSchedule);
+    vi.useRealTimers();
+  });
+
+  it('does not recreate a missing dispatch for a pre-cutoff campaign', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, service, settings, steps } = createService();
+    await service.reconcile();
+    const removed = dispatches.shift()!;
+    const orphanedStep = steps.find((step) => step.dispatchId === removed.id)!;
+    orphanedStep.dispatchId = null;
+    settings.activationCutoffAt = new Date('2026-09-21T00:00:00.000Z');
+
+    await service.reconcile();
+
+    expect(dispatches).toHaveLength(3);
+    expect(orphanedStep.dispatchId).toBeNull();
+    vi.useRealTimers();
+  });
+
   it('rejects catch-up dispatches scheduled at or before the persisted activation cutoff', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));

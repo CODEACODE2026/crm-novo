@@ -107,6 +107,11 @@ import { WhatsAppAutoReplyService } from './whatsapp-auto-reply.service';
 import { WhatsAppAttendanceService } from './whatsapp-attendance.service';
 import { WhatsAppPreparedSuccessorGuardService } from './whatsapp-prepared-successor-guard.service';
 import { ResolveWhatsAppAttendanceDto } from './dto/resolve-whatsapp-attendance.dto';
+import {
+  PixWhatsAppUncertainResolution,
+  ResolvePixWhatsAppDispatchDto,
+} from './dto/resolve-pix-whatsapp-dispatch.dto';
+import { AuthorizePixWhatsAppResendDto } from './dto/authorize-pix-whatsapp-resend.dto';
 import { ReconcileWhatsAppConversationContinuityDto } from './dto/reconcile-whatsapp-conversation-continuity.dto';
 import { PrepareWhatsAppConversationSuccessorsDto } from './dto/prepare-whatsapp-conversation-successors.dto';
 import { requiredWhatsAppProviderEvents } from './provider/whatsapp-provider';
@@ -120,8 +125,21 @@ const messageSearchSnippetRadius = 56;
 const conversationContinuityMaxDepth = 32;
 const chatPixRemoteOutcomeUnknownCode = 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN';
 const chatPixPreSendFailedCode = 'CHAT_PIX_PRE_SEND_FAILED';
+const chatPixResolvedConfirmedSentCode = 'CHAT_PIX_RESOLVED_CONFIRMED_SENT';
+const chatPixResolvedNotSentCode = 'CHAT_PIX_RESOLVED_NOT_SENT';
 const chatPixRemoteOutcomeUnknownMessage =
   'Envio nao confirmado; verifique a conversa antes de tentar novamente.';
+const chatPixPendingAbandonmentMs = 15 * 60 * 1000;
+const chatPixResendAuthorizationTtlMs = 5 * 60 * 1000;
+type ChatPixResendAuthorization = {
+  version: 1;
+  jti: string;
+  actorUserId: string;
+  conversationId: string;
+  paymentIntentId: string;
+  priorDispatchId: string;
+  expiresAt: string;
+};
 type ConversationContinuityStatus =
   'ELIGIBLE' | 'LINKED' | 'ALREADY_LINKED' | 'NO_MATCH' | 'AMBIGUOUS';
 type ConversationContinuityReason =
@@ -1090,8 +1108,20 @@ export class WhatsAppService {
       await this.assertExistingInternationalPixConversation(connection, context);
     }
     const template = this.buildPixDeliveryTemplate(context, intent);
+    const resendAuthorization =
+      targetConversation && dto.resendAuthorization
+        ? this.parseChatPixResendAuthorization(dto.resendAuthorization, {
+            actorUserId,
+            conversationId: targetConversation.id,
+            paymentIntentId: intent.id,
+          })
+        : null;
     const requestId = targetConversation
-      ? `chat-pix:${targetConversation.id}:${intent.id}:${dto.requestId ?? randomUUID()}`
+      ? `${this.chatPixDispatchScope(targetConversation.id, intent.id)}${
+          resendAuthorization
+            ? `resend:${resendAuthorization.jti}`
+            : (dto.requestId ?? randomUUID())
+        }`
       : `pix-whatsapp:${intent.id}`;
     const pendingDispatchInput = {
       clientId: context.client?.id ?? null,
@@ -1121,8 +1151,20 @@ export class WhatsAppService {
           ...pendingDispatchInput,
           conversationId: targetConversation.id,
           paymentIntentId: intent.id,
+          ...(resendAuthorization ? { resendAuthorization } : {}),
         })
       : await this.createPendingDispatch(pendingDispatchInput);
+
+    if (resendAuthorization && !created) {
+      return this.presentPixSendResult(
+        dispatch,
+        dispatch.status === 'SENT',
+        true,
+        dispatch.status === 'SENT'
+          ? undefined
+          : 'Autorizacao de reenvio ja consumida. Solicite uma nova autorizacao explicita.',
+      );
+    }
 
     if (
       targetConversation &&
@@ -1227,6 +1269,33 @@ export class WhatsAppService {
         latestContext.phone,
       );
 
+      if (resendAuthorization) {
+        if (new Date(resendAuthorization.expiresAt).getTime() <= Date.now()) {
+          throw new ConflictException('Autorizacao de reenvio expirou antes do envio.');
+        }
+        const prior = await this.prisma.messageDispatch.findUnique({
+          where: { id: resendAuthorization.priorDispatchId },
+          select: { requestId: true, status: true, errorCode: true },
+        });
+        const priorIsConfirmedSent =
+          prior?.status === 'SENT' ||
+          (prior?.status === 'IGNORED' && prior.errorCode === chatPixResolvedConfirmedSentCode);
+        if (
+          !prior ||
+          !prior.requestId.startsWith(
+            this.chatPixDispatchScope(resendAuthorization.conversationId, latestIntent.id),
+          ) ||
+          !priorIsConfirmedSent
+        ) {
+          throw new ConflictException('Envio anterior deixou de ser elegivel para reenvio.');
+        }
+      }
+
+      await this.prisma.messageDispatch.update({
+        where: { id: dispatch.id },
+        data: { status: 'PROCESSING', errorCode: null, errorMessage: null },
+      });
+
       const instanceToken = this.encryption.decrypt(latestConnection.providerTokenEncrypted);
       providerAttempted = true;
       const result = await this.mapProviderError(() =>
@@ -1285,6 +1354,12 @@ export class WhatsAppService {
                 amount: latestIntent.amount.toString(),
                 channel: 'WHATSAPP',
                 buttonFormat: nativePixPayment ? 'PIX_PAYMENT_EVP_EVALUATION' : 'CTA_COPY',
+                ...(resendAuthorization
+                  ? {
+                      resendAuthorizationId: resendAuthorization.jti,
+                      priorMessageDispatchId: resendAuthorization.priorDispatchId,
+                    }
+                  : {}),
                 ...latestContext.metadata,
               },
               createdByUserId: actorUserId,
@@ -1400,7 +1475,172 @@ export class WhatsAppService {
         body: template.body,
         buttonLabel: template.button.buttonParamsJson.display_text ?? 'Copiar Chave PIX',
       },
+      lastDispatch: await this.findConversationPixDispatchState(conversationId, paymentIntentId),
     };
+  }
+
+  async resolveConversationPixDispatch(
+    paymentIntentId: string,
+    dispatchId: string,
+    actorUserId: string,
+    dto: ResolvePixWhatsAppDispatchDto,
+  ) {
+    const conversation = await this.loadPixTargetConversation(dto.conversationId);
+    const scope = this.chatPixDispatchScope(conversation.id, paymentIntentId);
+
+    const resolved = await this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      const dispatch = await tx.messageDispatch.findUnique({ where: { id: dispatchId } });
+      if (!dispatch || !dispatch.requestId.startsWith(scope)) {
+        throw new NotFoundException('Envio PIX da conversa nao encontrado.');
+      }
+
+      const isRemoteUnknown =
+        dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode;
+      const isAbandonedPending =
+        (dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING') &&
+        Date.now() - dispatch.updatedAt.getTime() >= chatPixPendingAbandonmentMs;
+      if (!isRemoteUnknown && !isAbandonedPending) {
+        throw new ConflictException(
+          dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING'
+            ? 'Envio ainda pode estar em processamento. Aguarde antes de resolver.'
+            : 'Somente envio incerto ou PENDING abandonado pode ser resolvido.',
+        );
+      }
+
+      const next =
+        dto.resolution === PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT
+          ? {
+              status: 'CANCELED' as const,
+              errorCode: chatPixResolvedNotSentCode,
+              errorMessage: `Nao enviado confirmado pelo operador: ${dto.justification}`,
+            }
+          : dto.resolution === PixWhatsAppUncertainResolution.CONFIRMED_SENT
+            ? {
+                status: 'IGNORED' as const,
+                errorCode: chatPixResolvedConfirmedSentCode,
+                errorMessage: `Envio remoto confirmado pelo operador: ${dto.justification}`,
+              }
+            : {
+                status: 'FAILED' as const,
+                errorCode: chatPixRemoteOutcomeUnknownCode,
+                errorMessage: `${chatPixRemoteOutcomeUnknownMessage} ${dto.justification}`,
+              };
+      const updated = await tx.messageDispatch.update({
+        where: { id: dispatch.id },
+        data: next,
+      });
+
+      if (!dispatch.clientId) {
+        throw new ConflictException('Envio PIX sem cliente para auditoria da resolucao.');
+      }
+      await tx.clientEvent.create({
+        data: {
+          clientId: dispatch.clientId,
+          type: 'STATUS_CHANGED',
+          title: 'Resultado de envio PIX revisado.',
+          description: dto.justification,
+          createdByUserId: actorUserId,
+          metadata: {
+            action: 'CHAT_PIX_UNCERTAIN_RESOLUTION',
+            resolution: dto.resolution,
+            messageDispatchId: dispatch.id,
+            paymentIntentId,
+            conversationId: conversation.id,
+            previousStatus: dispatch.status,
+            previousErrorCode: dispatch.errorCode,
+            nextStatus: updated.status,
+            nextErrorCode: updated.errorCode,
+          },
+        },
+      });
+      return updated;
+    });
+
+    return this.presentConversationPixDispatchState(resolved);
+  }
+
+  async authorizeConversationPixResend(
+    paymentIntentId: string,
+    dispatchId: string,
+    actorUserId: string,
+    dto: AuthorizePixWhatsAppResendDto,
+  ) {
+    if (!dto.confirmed) {
+      throw new BadRequestException('Confirmacao explicita de reenvio e obrigatoria.');
+    }
+    const conversation = await this.loadPixTargetConversation(dto.conversationId);
+    const intent = await this.loadPixPaymentIntent(paymentIntentId);
+    this.validatePixIntentForWhatsApp(intent);
+    const context = this.retargetPixWhatsAppContext(
+      await this.buildPixWhatsAppContext(intent),
+      conversation,
+      { conversationId: conversation.id, requestId: randomUUID() },
+    );
+    if (!context.clientEventClientId) {
+      throw new ConflictException('Envio PIX sem cliente para auditoria do reenvio.');
+    }
+    const auditClientId = context.clientEventClientId;
+    const scope = this.chatPixDispatchScope(conversation.id, paymentIntentId);
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      const prior = await tx.messageDispatch.findUnique({ where: { id: dispatchId } });
+      const priorIsConfirmedSent =
+        prior?.status === 'SENT' ||
+        (prior?.status === 'IGNORED' && prior.errorCode === chatPixResolvedConfirmedSentCode);
+      if (!prior || !prior.requestId.startsWith(scope) || !priorIsConfirmedSent) {
+        throw new ConflictException('Somente envio PIX confirmado como SENT pode ser reenviado.');
+      }
+      const laterBlocker = await tx.messageDispatch.findFirst({
+        where: {
+          requestId: { startsWith: scope },
+          createdAt: { gt: prior.createdAt },
+          OR: [
+            { status: { in: ['PENDING', 'PROCESSING', 'SENT'] } },
+            { status: 'FAILED', errorCode: chatPixRemoteOutcomeUnknownCode },
+            { status: 'IGNORED', errorCode: chatPixResolvedConfirmedSentCode },
+          ],
+        },
+        select: { id: true },
+      });
+      if (laterBlocker) {
+        throw new ConflictException('Existe envio posterior ou resultado incerto para este PIX.');
+      }
+
+      const authorization: ChatPixResendAuthorization = {
+        version: 1,
+        jti: randomUUID(),
+        actorUserId,
+        conversationId: conversation.id,
+        paymentIntentId,
+        priorDispatchId: prior.id,
+        expiresAt: new Date(Date.now() + chatPixResendAuthorizationTtlMs).toISOString(),
+      };
+      await tx.clientEvent.create({
+        data: {
+          clientId: auditClientId,
+          type: 'STATUS_CHANGED',
+          title: 'Reenvio PIX autorizado.',
+          description: dto.justification,
+          createdByUserId: actorUserId,
+          metadata: {
+            action: 'CHAT_PIX_RESEND_AUTHORIZED',
+            authorizationId: authorization.jti,
+            priorDispatchId: prior.id,
+            paymentIntentId,
+            conversationId: conversation.id,
+            expiresAt: authorization.expiresAt,
+          },
+        },
+      });
+
+      return {
+        authorization: this.encryption.encrypt(JSON.stringify(authorization)),
+        expiresAt: authorization.expiresAt,
+        priorDispatchId: prior.id,
+      };
+    });
   }
 
   private async loadPixTargetConversation(id: string) {
@@ -9259,6 +9499,94 @@ export class WhatsAppService {
     }
   }
 
+  private chatPixDispatchScope(conversationId: string, paymentIntentId: string) {
+    return `chat-pix:${conversationId}:${paymentIntentId}:`;
+  }
+
+  private parseChatPixResendAuthorization(
+    encrypted: string,
+    expected: Pick<
+      ChatPixResendAuthorization,
+      'actorUserId' | 'conversationId' | 'paymentIntentId'
+    >,
+  ) {
+    let authorization: ChatPixResendAuthorization;
+    try {
+      authorization = JSON.parse(this.encryption.decrypt(encrypted)) as ChatPixResendAuthorization;
+    } catch {
+      throw new BadRequestException('Autorizacao de reenvio invalida.');
+    }
+    if (
+      authorization.version !== 1 ||
+      !authorization.jti ||
+      !authorization.priorDispatchId ||
+      authorization.actorUserId !== expected.actorUserId ||
+      authorization.conversationId !== expected.conversationId ||
+      authorization.paymentIntentId !== expected.paymentIntentId ||
+      !Number.isFinite(new Date(authorization.expiresAt).getTime())
+    ) {
+      throw new BadRequestException('Autorizacao de reenvio nao corresponde ao contexto atual.');
+    }
+    if (new Date(authorization.expiresAt).getTime() <= Date.now()) {
+      throw new ConflictException('Autorizacao de reenvio expirada.');
+    }
+    return authorization;
+  }
+
+  private async findConversationPixDispatchState(conversationId: string, paymentIntentId: string) {
+    const dispatch = await this.prisma.messageDispatch.findFirst({
+      where: {
+        requestId: { startsWith: this.chatPixDispatchScope(conversationId, paymentIntentId) },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    return dispatch ? this.presentConversationPixDispatchState(dispatch) : null;
+  }
+
+  private presentConversationPixDispatchState(
+    dispatch: Pick<
+      MessageDispatch,
+      | 'id'
+      | 'status'
+      | 'errorCode'
+      | 'errorMessage'
+      | 'providerMessageId'
+      | 'createdAt'
+      | 'updatedAt'
+      | 'sentAt'
+    >,
+  ) {
+    const pendingAbandoned =
+      (dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING') &&
+      Date.now() - dispatch.updatedAt.getTime() >= chatPixPendingAbandonmentMs;
+    const uncertain =
+      (dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode) ||
+      pendingAbandoned;
+    const blocking =
+      dispatch.status === 'PENDING' ||
+      dispatch.status === 'PROCESSING' ||
+      dispatch.status === 'SENT' ||
+      (dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode) ||
+      (dispatch.status === 'IGNORED' && dispatch.errorCode === chatPixResolvedConfirmedSentCode);
+    return {
+      id: dispatch.id,
+      status: dispatch.status,
+      errorCode: dispatch.errorCode,
+      errorMessage: dispatch.errorMessage,
+      providerMessageId: dispatch.providerMessageId,
+      createdAt: dispatch.createdAt.toISOString(),
+      updatedAt: dispatch.updatedAt.toISOString(),
+      sentAt: dispatch.sentAt?.toISOString() ?? null,
+      uncertain,
+      pendingAbandoned,
+      blocking,
+      canResolve: uncertain,
+      canResend:
+        dispatch.status === 'SENT' ||
+        (dispatch.status === 'IGNORED' && dispatch.errorCode === chatPixResolvedConfirmedSentCode),
+    };
+  }
+
   private async reserveConversationPixDispatch(input: {
     conversationId: string;
     paymentIntentId: string;
@@ -9273,18 +9601,69 @@ export class WhatsAppService {
     origin?: MessageDispatchOrigin;
     idempotencyKey?: string;
     dispatchItems?: PixWhatsAppDispatchItem[];
+    resendAuthorization?: ChatPixResendAuthorization;
   }) {
-    const scope = `chat-pix:${input.conversationId}:${input.paymentIntentId}:`;
+    const scope = this.chatPixDispatchScope(input.conversationId, input.paymentIntentId);
 
     return this.prisma.$transaction(async (tx) => {
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
 
+      if (input.resendAuthorization) {
+        const sameRequest = await tx.messageDispatch.findUnique({
+          where: { requestId: input.requestId },
+          include: { client: true, whatsAppConnection: true },
+        });
+        if (sameRequest) {
+          return { dispatch: sameRequest, created: false };
+        }
+        if (new Date(input.resendAuthorization.expiresAt).getTime() <= Date.now()) {
+          throw new ConflictException('Autorizacao de reenvio expirada.');
+        }
+        const prior = await tx.messageDispatch.findUnique({
+          where: { id: input.resendAuthorization.priorDispatchId },
+          select: { id: true, requestId: true, status: true, errorCode: true, createdAt: true },
+        });
+        const priorIsConfirmedSent =
+          prior?.status === 'SENT' ||
+          (prior?.status === 'IGNORED' && prior.errorCode === chatPixResolvedConfirmedSentCode);
+        if (!prior || !prior.requestId.startsWith(scope) || !priorIsConfirmedSent) {
+          throw new ConflictException('Envio anterior nao e mais elegivel para reenvio.');
+        }
+        const laterBlocking = await tx.messageDispatch.findFirst({
+          where: {
+            requestId: { startsWith: scope },
+            createdAt: { gt: prior.createdAt },
+            OR: [
+              { status: { in: ['PENDING', 'PROCESSING', 'SENT'] } },
+              { status: 'FAILED', errorCode: chatPixRemoteOutcomeUnknownCode },
+              { status: 'IGNORED', errorCode: chatPixResolvedConfirmedSentCode },
+            ],
+          },
+          select: { id: true },
+        });
+        if (laterBlocking) {
+          throw new ConflictException(
+            'Autorizacao obsoleta: existe envio posterior ou resultado incerto para este PIX.',
+          );
+        }
+      }
+
       const existingEquivalent = await tx.messageDispatch.findFirst({
         where: {
           requestId: { startsWith: scope },
+          ...(input.resendAuthorization
+            ? { id: { not: input.resendAuthorization.priorDispatchId } }
+            : {}),
           OR: [
-            { status: { in: ['PENDING', 'PROCESSING', 'SENT'] } },
+            {
+              status: {
+                in: input.resendAuthorization
+                  ? ['PENDING', 'PROCESSING']
+                  : ['PENDING', 'PROCESSING', 'SENT'],
+              },
+            },
             { status: 'FAILED', errorCode: chatPixRemoteOutcomeUnknownCode },
+            { status: 'IGNORED', errorCode: chatPixResolvedConfirmedSentCode },
           ],
         },
         orderBy: { createdAt: 'desc' },

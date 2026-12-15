@@ -39,4 +39,16 @@ describe('ConversationPixModal contract', () => {
     expect(stylesSource).toContain('@media (max-width: 680px)');
     expect(stylesSource).toContain('.conversation-pix-modal');
   });
+
+  it('resolves uncertain sends and requires an ephemeral authorization for intentional resend', () => {
+    expect(componentSource).toContain('async function resolveUncertainSend()');
+    expect(componentSource).toContain('Ainda desconhecido');
+    expect(componentSource).toContain('Comprovadamente não enviado');
+    expect(componentSource).toContain('A ausência no histórico local não comprova ausência');
+    expect(componentSource).toContain('async function authorizeResend()');
+    expect(componentSource).toContain('Reenviar PIX');
+    expect(componentSource).toContain('resendAuthorization');
+    expect(componentSource).toContain('Confirmar reenvio nesta conversa');
+    expect(componentSource).toContain('requestIdRef.current = null');
+  });
 });

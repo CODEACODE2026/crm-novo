@@ -331,6 +331,23 @@ export interface PixWhatsAppConversationPreview {
     status: PaymentIntentStatus;
   };
   message: { title: string; body: string; buttonLabel: string };
+  lastDispatch: PixWhatsAppDispatchState | null;
+}
+
+export interface PixWhatsAppDispatchState {
+  id: string;
+  status: ClientMessageDispatch['status'];
+  errorCode: string | null;
+  errorMessage: string | null;
+  providerMessageId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  sentAt: string | null;
+  uncertain: boolean;
+  pendingAbandoned: boolean;
+  blocking: boolean;
+  canResolve: boolean;
+  canResend: boolean;
 }
 
 export interface PaymentIntentPixCopyResult {
@@ -3029,12 +3046,43 @@ export function previewPaymentIntentWhatsAppForConversation(id: string, conversa
 
 export function sendPaymentIntentWhatsApp(
   id: string,
-  payload?: { conversationId: string; requestId: string; additionalMessage?: string },
+  payload?: {
+    conversationId: string;
+    requestId: string;
+    additionalMessage?: string;
+    resendAuthorization?: string;
+  },
 ) {
   return apiFetch<PixWhatsAppSendResult>(`/payment-intents/${id}/send-whatsapp`, {
     method: 'POST',
     ...(payload ? { body: JSON.stringify(payload) } : {}),
   });
+}
+
+export function resolvePaymentIntentWhatsAppDispatch(
+  paymentIntentId: string,
+  dispatchId: string,
+  payload: {
+    conversationId: string;
+    resolution: 'CONFIRMED_SENT' | 'CONFIRMED_NOT_SENT' | 'STILL_UNKNOWN';
+    justification: string;
+  },
+) {
+  return apiFetch<PixWhatsAppDispatchState>(
+    `/payment-intents/${paymentIntentId}/whatsapp-dispatches/${dispatchId}/resolve`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
+export function authorizePaymentIntentWhatsAppResend(
+  paymentIntentId: string,
+  dispatchId: string,
+  payload: { conversationId: string; confirmed: true; justification: string },
+) {
+  return apiFetch<{ authorization: string; expiresAt: string; priorDispatchId: string }>(
+    `/payment-intents/${paymentIntentId}/whatsapp-dispatches/${dispatchId}/authorize-resend`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
 }
 
 export function listPaymentProviderCredentials() {

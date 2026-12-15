@@ -4585,6 +4585,29 @@ a {
   font-weight: 700;
 }
 
+.conversation-pix-send-resolution {
+  display: grid;
+  gap: 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warning) 9%, var(--surface));
+  padding: 14px;
+}
+
+.conversation-pix-send-resolution p,
+.form-warning,
+.form-success {
+  margin: 0;
+}
+
+.form-warning {
+  color: var(--warning);
+}
+
+.form-success {
+  color: var(--success);
+}
+
 @media (max-width: 680px) {
   .conversation-pix-modal {
     width: 100vw;

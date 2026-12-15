@@ -46,6 +46,8 @@ import { SearchWhatsAppMessagesDto } from './dto/search-whatsapp-messages.dto';
 import { SendWhatsAppConversationMessageDto } from './dto/send-whatsapp-conversation-message.dto';
 import { SendWhatsAppMessageDto } from './dto/send-whatsapp-message.dto';
 import { SendPaymentIntentWhatsAppDto } from './dto/send-payment-intent-whatsapp.dto';
+import { ResolvePixWhatsAppDispatchDto } from './dto/resolve-pix-whatsapp-dispatch.dto';
+import { AuthorizePixWhatsAppResendDto } from './dto/authorize-pix-whatsapp-resend.dto';
 import { SendWhatsAppSavedStickerDto } from './dto/send-whatsapp-saved-sticker.dto';
 import { SetWhatsAppConversationLabelsDto } from './dto/set-whatsapp-conversation-labels.dto';
 import { SetWhatsAppConversationPresenceDto } from './dto/set-whatsapp-conversation-presence.dto';
@@ -643,6 +645,36 @@ export class PaymentIntentWhatsAppController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.whatsAppService.sendPixPaymentIntent(id, request.user.id, dto);
+  }
+
+  @Post(':id/whatsapp-dispatches/:dispatchId/resolve')
+  resolvePixWhatsAppDispatch(
+    @Param('id') id: string,
+    @Param('dispatchId', new ParseUUIDPipe()) dispatchId: string,
+    @Body() dto: ResolvePixWhatsAppDispatchDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.resolveConversationPixDispatch(
+      id,
+      dispatchId,
+      request.user.id,
+      dto,
+    );
+  }
+
+  @Post(':id/whatsapp-dispatches/:dispatchId/authorize-resend')
+  authorizePixWhatsAppResend(
+    @Param('id') id: string,
+    @Param('dispatchId', new ParseUUIDPipe()) dispatchId: string,
+    @Body() dto: AuthorizePixWhatsAppResendDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.authorizeConversationPixResend(
+      id,
+      dispatchId,
+      request.user.id,
+      dto,
+    );
   }
 }
 

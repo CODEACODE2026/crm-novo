@@ -16,6 +16,7 @@ import { resolveWhatsAppOutboundPhone } from '../common/phone/whatsapp-outbound-
 import { KiragoProviderError } from './kirago/kirago-provider.error';
 import { KiragoWebhookNormalizer } from './kirago/kirago-webhook-normalizer';
 import { WhatsAppConversationAttendanceFilter } from './dto/list-whatsapp-conversations.dto';
+import { PixWhatsAppUncertainResolution } from './dto/resolve-pix-whatsapp-dispatch.dto';
 import { WhatsAppService } from './whatsapp.service';
 
 const now = new Date('2026-09-11T00:00:00.000Z');
@@ -573,6 +574,7 @@ function serviceFactory({
       ),
       findMany: vi.fn().mockResolvedValue([]),
       findFirst: vi.fn().mockResolvedValue(null),
+      findUnique: vi.fn().mockResolvedValue(null),
       findUniqueOrThrow: vi.fn(),
     },
     paymentIntent: {
@@ -783,6 +785,7 @@ function serviceFactory({
           create: prisma.messageDispatch.create,
           findFirst: prisma.messageDispatch.findFirst,
           findMany: prisma.messageDispatch.findMany,
+          findUnique: prisma.messageDispatch.findUnique,
           findUniqueOrThrow: prisma.messageDispatch.findUniqueOrThrow,
           update: vi.fn((args: { data?: { providerMessageId?: string | null } }) =>
             Promise.resolve(
@@ -4453,7 +4456,13 @@ describe('WhatsAppService', () => {
   it('keeps an explicit PIX non-retryable when persistence fails after provider acceptance', async () => {
     const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777776');
     let storedDispatch: ReturnType<typeof dispatch> | null = null;
-    const rootUpdate = vi.fn().mockRejectedValue(new Error('database unavailable after send'));
+    const rootUpdate = vi
+      .fn()
+      .mockImplementationOnce((args: { data?: Record<string, unknown> }) => {
+        storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
+        return Promise.resolve(storedDispatch);
+      })
+      .mockRejectedValue(new Error('database unavailable after send'));
     const { service, provider } = serviceFactory({
       currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
       prismaOverrides: {
@@ -4501,7 +4510,7 @@ describe('WhatsAppService', () => {
     expect(first.errorMessage).toContain('Envio nao confirmado');
     expect(repeated).toMatchObject({ success: false, reused: true });
     expect(provider.sendButtons).toHaveBeenCalledTimes(1);
-    expect(rootUpdate).toHaveBeenCalledTimes(1);
+    expect(rootUpdate).toHaveBeenCalledTimes(2);
   });
 
   it('allows an explicit PIX retry only after a failure proven to occur before provider invocation', async () => {
@@ -4563,13 +4572,355 @@ describe('WhatsAppService', () => {
     };
 
     const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+    expect(storedDispatch).toMatchObject({ status: 'FAILED' });
     const retry = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
 
     expect(first).toMatchObject({ success: false });
-    expect(storedDispatch).toMatchObject({ status: 'FAILED' });
     expect(retry).toMatchObject({ success: true });
     expect(provider.sendButtons).toHaveBeenCalledTimes(1);
     expect(guard).toHaveBeenCalledTimes(2);
+  });
+
+  it('resolves an uncertain explicit PIX only with audit and releases retry only when proven not sent', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777778');
+    let stored = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1',
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:uncertain`,
+      status: 'FAILED',
+      errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+    });
+    const update = vi.fn((args: { data?: Record<string, unknown> }) => {
+      stored = dispatch({ ...stored, ...(args.data ?? {}) });
+      return Promise.resolve(stored);
+    });
+    const clientEventCreate = vi.fn().mockResolvedValue({ id: 'audit-id' });
+    const { service, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+        },
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      },
+    });
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $executeRaw: vi.fn().mockResolvedValue(1),
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      });
+    });
+
+    const result = await service.resolveConversationPixDispatch(
+      'payment-intent-id',
+      stored.id,
+      'operator-id',
+      {
+        conversationId: targetConversation.id,
+        resolution: PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT,
+        justification: 'Conferido no provedor e comprovadamente nao entregue.',
+      },
+    );
+
+    expect(result).toMatchObject({ status: 'CANCELED', errorCode: 'CHAT_PIX_RESOLVED_NOT_SENT' });
+    expect(clientEventCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          createdByUserId: 'operator-id',
+          metadata: expect.objectContaining({ resolution: 'CONFIRMED_NOT_SENT' }),
+        }),
+      }),
+    );
+  });
+
+  it('does not resolve a recent PENDING explicit PIX as abandoned', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777779');
+    const pending = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:pending`,
+      status: 'PENDING',
+      updatedAt: new Date(),
+    });
+    const { service } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: { findUnique: vi.fn().mockResolvedValue(targetConversation) },
+        messageDispatch: {
+          findUnique: vi.fn().mockResolvedValue(pending),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update: vi.fn(),
+        },
+      },
+    });
+
+    await expect(
+      service.resolveConversationPixDispatch('payment-intent-id', pending.id, 'operator-id', {
+        conversationId: targetConversation.id,
+        resolution: PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT,
+        justification: 'Ainda dentro da janela ativa de processamento.',
+      }),
+    ).rejects.toThrow('ainda pode estar em processamento');
+  });
+
+  it('resolves an abandoned PROCESSING dispatch conservatively without inventing provider evidence', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777782');
+    let stored = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6',
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:processing`,
+      status: 'PROCESSING',
+      providerMessageId: null,
+      updatedAt: new Date(Date.now() - 16 * 60_000),
+    });
+    const update = vi.fn((args: { data?: Record<string, unknown> }) => {
+      stored = dispatch({ ...stored, ...(args.data ?? {}) });
+      return Promise.resolve(stored);
+    });
+    const clientEventCreate = vi.fn().mockResolvedValue({ id: 'audit-id' });
+    const { service, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: { findUnique: vi.fn().mockResolvedValue(targetConversation) },
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      },
+    });
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $executeRaw: vi.fn().mockResolvedValue(1),
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      });
+    });
+
+    const result = await service.resolveConversationPixDispatch(
+      'payment-intent-id',
+      stored.id,
+      'operator-id',
+      {
+        conversationId: targetConversation.id,
+        resolution: PixWhatsAppUncertainResolution.CONFIRMED_SENT,
+        justification: 'Entrega confirmada diretamente no painel remoto do provedor.',
+      },
+    );
+
+    expect(result).toMatchObject({
+      status: 'IGNORED',
+      errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+      providerMessageId: null,
+      blocking: true,
+    });
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.not.objectContaining({ providerMessageId: expect.anything() }),
+      }),
+    );
+    await expect(
+      service.authorizeConversationPixResend('payment-intent-id', stored.id, 'operator-id', {
+        conversationId: targetConversation.id,
+        confirmed: true,
+        justification: 'Cliente pediu reenvio depois da confirmacao remota auditada.',
+      }),
+    ).resolves.toMatchObject({ priorDispatchId: stored.id });
+  });
+
+  it('keeps STILL_UNKNOWN blocking and rejects resend authorization for an unresolved dispatch', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777783');
+    let stored = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa7',
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:unknown`,
+      status: 'FAILED',
+      errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+    });
+    const update = vi.fn((args: { data?: Record<string, unknown> }) => {
+      stored = dispatch({ ...stored, ...(args.data ?? {}) });
+      return Promise.resolve(stored);
+    });
+    const clientEventCreate = vi.fn().mockResolvedValue({ id: 'audit-id' });
+    const { service, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: { findUnique: vi.fn().mockResolvedValue(targetConversation) },
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      },
+    });
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $executeRaw: vi.fn().mockResolvedValue(1),
+        messageDispatch: {
+          findUnique: vi.fn(() => Promise.resolve(stored)),
+          findFirst: vi.fn().mockResolvedValue(null),
+          update,
+        },
+        clientEvent: { create: clientEventCreate },
+      });
+    });
+
+    const result = await service.resolveConversationPixDispatch(
+      'payment-intent-id',
+      stored.id,
+      'operator-id',
+      {
+        conversationId: targetConversation.id,
+        resolution: PixWhatsAppUncertainResolution.STILL_UNKNOWN,
+        justification: 'Ainda nao existe evidencia remota conclusiva para esta mensagem.',
+      },
+    );
+    expect(result).toMatchObject({ uncertain: true, blocking: true, status: 'FAILED' });
+    await expect(
+      service.authorizeConversationPixResend('payment-intent-id', stored.id, 'operator-id', {
+        conversationId: targetConversation.id,
+        confirmed: true,
+        justification: 'Tentativa de contornar um resultado remoto ainda desconhecido.',
+      }),
+    ).rejects.toThrow('Somente envio PIX confirmado como SENT');
+  });
+
+  it('issues an audited short-lived resend authorization only for SENT and rejects a paid PIX', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777780');
+    const sent = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa3',
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:sent`,
+      status: 'SENT',
+      providerMessageId: 'provider-id',
+      sentAt: now,
+    });
+    const encrypt = vi.fn((payload: string) => `sealed:${payload}`);
+    const clientEventCreate = vi.fn().mockResolvedValue({ id: 'audit-id' });
+    const { service, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      encryptionOverrides: { encrypt },
+      prismaOverrides: {
+        whatsAppConversation: { findUnique: vi.fn().mockResolvedValue(targetConversation) },
+        messageDispatch: {
+          findUnique: vi.fn().mockResolvedValue(sent),
+          findFirst: vi.fn().mockResolvedValue(null),
+        },
+        clientEvent: { create: clientEventCreate },
+      },
+    });
+
+    const authorization = await service.authorizeConversationPixResend(
+      'payment-intent-id',
+      sent.id,
+      'operator-id',
+      {
+        conversationId: targetConversation.id,
+        confirmed: true,
+        justification: 'Cliente solicitou reenvio intencional nesta conversa.',
+      },
+    );
+    expect(authorization.authorization).toMatch(/^sealed:/);
+    expect(encrypt).toHaveBeenCalledOnce();
+    expect(clientEventCreate).toHaveBeenCalledOnce();
+
+    prisma.paymentIntent.findUnique.mockResolvedValueOnce({
+      ...(await prisma.paymentIntent.findUnique()),
+      status: 'PAID',
+    });
+    await expect(
+      service.authorizeConversationPixResend('payment-intent-id', sent.id, 'operator-id', {
+        conversationId: targetConversation.id,
+        confirmed: true,
+        justification: 'Tentativa indevida depois de a cobranca ter sido paga.',
+      }),
+    ).rejects.toThrow('aguardando pagamento');
+  });
+
+  it('consumes one resend authorization atomically and blocks replay, expiry and unresolved sends', async () => {
+    const conversationId = '77777777-7777-4777-8777-777777777781';
+    const scope = `chat-pix:${conversationId}:payment-intent-id:`;
+    const prior = dispatch({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa4',
+      requestId: `${scope}first`,
+      status: 'IGNORED',
+      errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+    });
+    let created: ReturnType<typeof dispatch> | null = null;
+    const { service } = serviceFactory({
+      prismaOverrides: {
+        messageDispatch: {
+          findUnique: vi.fn((args: { where?: { requestId?: string; id?: string } }) =>
+            Promise.resolve(args.where?.requestId ? created : prior),
+          ),
+          findFirst: vi.fn().mockResolvedValue(null),
+          create: vi.fn((args: { data?: Record<string, unknown> }) => {
+            created = dispatch({
+              ...(args.data ?? {}),
+              id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa5',
+            });
+            return Promise.resolve(created);
+          }),
+          findMany: vi.fn().mockResolvedValue([]),
+          findUniqueOrThrow: vi.fn(),
+          update: vi.fn(),
+        },
+      },
+    });
+    const privateService = service as unknown as {
+      reserveConversationPixDispatch(input: Record<string, unknown>): Promise<{
+        dispatch: ReturnType<typeof dispatch>;
+        created: boolean;
+      }>;
+    };
+    const resendAuthorization = {
+      version: 1,
+      jti: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      actorUserId: 'operator-id',
+      conversationId,
+      paymentIntentId: 'payment-intent-id',
+      priorDispatchId: prior.id,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    };
+    const input = {
+      conversationId,
+      paymentIntentId: 'payment-intent-id',
+      clientId: client().id,
+      connectionId: connection().id,
+      phone: '5511988887777',
+      body: 'PIX',
+      requestId: `${scope}resend:${resendAuthorization.jti}`,
+      resendAuthorization,
+    };
+
+    await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
+      created: true,
+    });
+    await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
+      created: false,
+    });
+
+    created = null;
+    await expect(
+      privateService.reserveConversationPixDispatch({
+        ...input,
+        requestId: `${scope}resend:expired`,
+        resendAuthorization: { ...resendAuthorization, expiresAt: new Date(0).toISOString() },
+      }),
+    ).rejects.toThrow('expirada');
   });
 
   it('blocks PIX provider calls when the destination successor is PREPARED', async () => {
@@ -5960,7 +6311,7 @@ describe('WhatsAppService', () => {
         },
       }),
     );
-    const failedUpdate = (prisma.messageDispatch.update as MockWithCalls).mock.calls[0]?.[0] as
+    const failedUpdate = (prisma.messageDispatch.update as MockWithCalls).mock.calls.at(-1)?.[0] as
       { data?: { errorMessage?: string; status?: string } } | undefined;
     expect(failedUpdate?.data).toMatchObject({
       status: 'FAILED',

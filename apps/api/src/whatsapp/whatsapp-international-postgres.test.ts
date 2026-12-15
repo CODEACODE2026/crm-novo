@@ -72,6 +72,71 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     expect(secondAcquired).toBe(true);
   });
 
+  it('serializes uncertain PIX resolution so only one operator can transition the dispatch', async () => {
+    const connection = await createConnection();
+    const conversationId = randomUUID();
+    const paymentIntentId = randomUUID();
+    const scope = `chat-pix:${conversationId}:${paymentIntentId}:`;
+    const uncertain = await prisma.messageDispatch.create({
+      data: {
+        whatsAppConnectionId: connection.id,
+        phone: '5511988887777',
+        body: 'PIX simulado sem provider',
+        origin: 'MANUAL',
+        status: 'FAILED',
+        requestId: `${scope}${randomUUID()}`,
+        errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+        errorMessage: 'Resultado remoto incerto',
+      },
+    });
+    let eligibleTransitions = 0;
+
+    await Promise.all([
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        const current = await tx.messageDispatch.findUniqueOrThrow({ where: { id: uncertain.id } });
+        if (
+          current.status === 'FAILED' &&
+          current.errorCode === 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN'
+        ) {
+          eligibleTransitions += 1;
+          await tx.messageDispatch.update({
+            where: { id: uncertain.id },
+            data: {
+              status: 'CANCELED',
+              errorCode: 'CHAT_PIX_RESOLVED_NOT_SENT',
+              errorMessage: 'Nao enviado comprovado em teste isolado',
+            },
+          });
+        }
+      }),
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        const current = await tx.messageDispatch.findUniqueOrThrow({ where: { id: uncertain.id } });
+        if (
+          current.status === 'FAILED' &&
+          current.errorCode === 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN'
+        ) {
+          eligibleTransitions += 1;
+          await tx.messageDispatch.update({
+            where: { id: uncertain.id },
+            data: {
+              status: 'IGNORED',
+              errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+              errorMessage: 'Enviado comprovado em teste isolado',
+            },
+          });
+        }
+      }),
+    ]);
+
+    expect(eligibleTransitions).toBe(1);
+    const resolved = await prisma.messageDispatch.findUniqueOrThrow({
+      where: { id: uncertain.id },
+    });
+    expect(['CANCELED', 'IGNORED']).toContain(resolved.status);
+  });
+
   it('allows one canonical conversation per connection under concurrent creation', async () => {
     const connection = await createConnection();
     const phoneE164 = '+14076390665';

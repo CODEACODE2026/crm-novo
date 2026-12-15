@@ -435,6 +435,17 @@ describe('WhatsAppController conversation inbox endpoints', () => {
   });
 });
 
+describe('PaymentIntentWhatsAppController administrative guards', () => {
+  it('keeps resolve and resend authorization behind JWT and Admin guards', () => {
+    const guards = Reflect.getMetadata(GUARDS_METADATA, PaymentIntentWhatsAppController) as unknown;
+    expect(guards).toEqual([JwtAuthGuard, AdminGuard]);
+    expect(controllerSource).toContain("@Post(':id/whatsapp-dispatches/:dispatchId/resolve')");
+    expect(controllerSource).toContain(
+      "@Post(':id/whatsapp-dispatches/:dispatchId/authorize-resend')",
+    );
+  });
+});
+
 describe('PaymentIntentWhatsAppController conversation PIX endpoints', () => {
   it('keeps preview and send behind the existing admin guards', () => {
     expect(Reflect.getMetadata(GUARDS_METADATA, PaymentIntentWhatsAppController)).toEqual([
@@ -470,10 +481,6 @@ describe('PaymentIntentWhatsAppController conversation PIX endpoints', () => {
       'payment-intent-id',
       dto.conversationId,
     );
-    expect(service.sendPixPaymentIntent).toHaveBeenCalledWith(
-      'payment-intent-id',
-      'user-id',
-      dto,
-    );
+    expect(service.sendPixPaymentIntent).toHaveBeenCalledWith('payment-intent-id', 'user-id', dto);
   });
 });

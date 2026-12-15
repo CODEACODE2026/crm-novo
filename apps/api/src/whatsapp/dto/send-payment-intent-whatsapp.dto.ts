@@ -15,4 +15,9 @@ export class SendPaymentIntentWhatsAppDto {
   @IsString()
   @MaxLength(500)
   additionalMessage?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4096)
+  resendAuthorization?: string;
 }

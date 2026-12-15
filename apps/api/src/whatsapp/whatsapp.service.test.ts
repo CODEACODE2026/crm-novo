@@ -99,6 +99,19 @@ function dispatch(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function thirdPartyPixConversation(id = '77777777-7777-4777-8777-777777777773') {
+  return conversation({
+    id,
+    clientId: null,
+    client: null,
+    contactName: 'Contato terceiro',
+    phone: '5511988887777',
+    phoneNormalized: '5511988887777',
+    phoneE164: '+5511988887777',
+    whatsAppConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+  });
+}
+
 function normalizedInbound(text: string, overrides: Record<string, unknown> = {}) {
   return {
     kind: 'MESSAGE',
@@ -744,6 +757,7 @@ function serviceFactory({
 
       const callback = input as (tx: unknown) => Promise<unknown>;
       return callback({
+        $executeRaw: vi.fn().mockResolvedValue(1),
         client: {
           findUnique: prisma.client.findUnique,
           create: txClientCreate,
@@ -766,8 +780,10 @@ function serviceFactory({
           update: txReceivableUpdate,
         },
         messageDispatch: {
+          create: prisma.messageDispatch.create,
           findFirst: prisma.messageDispatch.findFirst,
           findMany: prisma.messageDispatch.findMany,
+          findUniqueOrThrow: prisma.messageDispatch.findUniqueOrThrow,
           update: vi.fn((args: { data?: { providerMessageId?: string | null } }) =>
             Promise.resolve(
               dispatch({
@@ -4257,6 +4273,303 @@ describe('WhatsAppService', () => {
     expect(second).toMatchObject({ success: true, idempotent: true });
     expect(provider.sendButtons).toHaveBeenCalledTimes(1);
     expect(prisma.messageDispatch.create).toHaveBeenCalledTimes(2);
+  });
+
+  it('marks a Brazilian sendButtons timeout as uncertain and blocks the same or a new request id', async () => {
+    const targetConversation = thirdPartyPixConversation();
+    let storedDispatch: ReturnType<typeof dispatch> | null = null;
+    const create = vi.fn((args: { data?: Record<string, unknown> }) => {
+      storedDispatch = dispatch({ ...(args.data ?? {}), phone: '5511988887777' });
+      return Promise.resolve(storedDispatch);
+    });
+    const findFirst = vi.fn(() => Promise.resolve(storedDispatch));
+    const update = vi.fn((args: { data?: Record<string, unknown> }) => {
+      storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
+      return Promise.resolve(storedDispatch);
+    });
+    const { service, provider } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      providerOverrides: {
+        sendButtons: vi
+          .fn()
+          .mockRejectedValue(new KiragoProviderError('KIRAGO_TIMEOUT', 'Kirago timeout.')),
+      },
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        messageDispatch: {
+          create,
+          update,
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst,
+          findUniqueOrThrow: vi.fn(() => Promise.resolve(storedDispatch)),
+        },
+      },
+    });
+    const firstRequest = {
+      conversationId: targetConversation.id,
+      requestId: '44444444-4444-4444-8444-444444444444',
+    };
+
+    const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', firstRequest);
+    const repeated = await service.sendPixPaymentIntent(
+      'payment-intent-id',
+      'user-id',
+      firstRequest,
+    );
+    const newConfirmation = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', {
+      conversationId: targetConversation.id,
+      requestId: '55555555-5555-4555-8555-555555555555',
+    });
+
+    expect(first).toMatchObject({
+      success: false,
+      errorMessage: 'Envio nao confirmado; verifique a conversa antes de tentar novamente.',
+    });
+    expect(repeated).toMatchObject({ success: false, reused: true });
+    expect(newConfirmation).toMatchObject({ success: false, reused: true });
+    expect(provider.sendButtons).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+          status: 'FAILED',
+        }),
+      }),
+    );
+  });
+
+  it('marks a native Brazilian PixPayment timeout as uncertain without retrying the provider', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777774');
+    let storedDispatch: ReturnType<typeof dispatch> | null = null;
+    const { service, provider } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      configOverrides: {
+        WHATSAPP_PIX_PAYMENT_NATIVE_ENABLED: 'true',
+        WHATSAPP_PIX_PAYMENT_NATIVE_PROVIDERS: 'FASTFLOW',
+      },
+      providerOverrides: {
+        sendPixPayment: vi
+          .fn()
+          .mockRejectedValue(new KiragoProviderError('KIRAGO_TIMEOUT', 'Kirago timeout.')),
+      },
+      prismaOverrides: {
+        paymentProviderWhatsAppPixSettings: {
+          findUnique: vi.fn().mockResolvedValue({
+            provider: 'FASTFLOW',
+            environment: 'PRODUCTION',
+            merchantName: 'ATIVO CHEK OUT',
+          }),
+        },
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        messageDispatch: {
+          create: vi.fn((args: { data?: Record<string, unknown> }) => {
+            storedDispatch = dispatch({ ...(args.data ?? {}), phone: '5511988887777' });
+            return Promise.resolve(storedDispatch);
+          }),
+          update: vi.fn((args: { data?: Record<string, unknown> }) => {
+            storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
+            return Promise.resolve(storedDispatch);
+          }),
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst: vi.fn(() => Promise.resolve(storedDispatch)),
+          findUniqueOrThrow: vi.fn(() => Promise.resolve(storedDispatch)),
+        },
+      },
+    });
+    const request = {
+      conversationId: targetConversation.id,
+      requestId: '66666666-6666-4666-8666-666666666666',
+    };
+
+    const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+    const repeated = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+
+    expect(first.errorMessage).toContain('Envio nao confirmado');
+    expect(repeated).toMatchObject({ success: false, reused: true });
+    expect(provider.sendPixPayment).toHaveBeenCalledTimes(1);
+    expect(provider.sendButtons).not.toHaveBeenCalled();
+  });
+
+  it('blocks a concurrent confirmation while an equivalent explicit PIX dispatch is pending', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777775');
+    const pending = dispatch({
+      phone: targetConversation.phone,
+      requestId: `chat-pix:${targetConversation.id}:payment-intent-id:77777777-7777-4777-8777-777777777777`,
+      status: 'PENDING',
+    });
+    const { service, provider, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        messageDispatch: {
+          create: vi.fn(),
+          update: vi.fn(),
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst: vi.fn().mockResolvedValue(pending),
+          findUniqueOrThrow: vi.fn(),
+        },
+      },
+    });
+
+    const result = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', {
+      conversationId: targetConversation.id,
+      requestId: '88888888-8888-4888-8888-888888888888',
+    });
+
+    expect(result).toMatchObject({ success: false, reused: true, status: 'PENDING' });
+    expect(result.errorMessage).toContain('Envio nao confirmado');
+    expect(prisma.messageDispatch.create).not.toHaveBeenCalled();
+    expect(provider.sendButtons).not.toHaveBeenCalled();
+  });
+
+  it('keeps an explicit PIX non-retryable when persistence fails after provider acceptance', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777776');
+    let storedDispatch: ReturnType<typeof dispatch> | null = null;
+    const rootUpdate = vi.fn().mockRejectedValue(new Error('database unavailable after send'));
+    const { service, provider } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        whatsAppMessage: {
+          findUnique: vi.fn().mockResolvedValue(conversationMessage()),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          create: vi.fn().mockRejectedValue(new Error('database unavailable after send')),
+          update: vi.fn(),
+          findUniqueOrThrow: vi.fn(),
+          updateMany: vi.fn(),
+        },
+        messageDispatch: {
+          create: vi.fn((args: { data?: Record<string, unknown> }) => {
+            storedDispatch = dispatch({ ...(args.data ?? {}), phone: targetConversation.phone });
+            return Promise.resolve(storedDispatch);
+          }),
+          update: rootUpdate,
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst: vi.fn(() => Promise.resolve(storedDispatch)),
+          findUniqueOrThrow: vi.fn(() => Promise.resolve(storedDispatch)),
+        },
+      },
+    });
+    const request = {
+      conversationId: targetConversation.id,
+      requestId: '99999999-9999-4999-8999-999999999999',
+    };
+
+    const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+    const repeated = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+
+    expect(first).toMatchObject({ success: false, reused: true, status: 'PENDING' });
+    expect(first.errorMessage).toContain('Envio nao confirmado');
+    expect(repeated).toMatchObject({ success: false, reused: true });
+    expect(provider.sendButtons).toHaveBeenCalledTimes(1);
+    expect(rootUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('allows an explicit PIX retry only after a failure proven to occur before provider invocation', async () => {
+    const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777777');
+    let storedDispatch: ReturnType<typeof dispatch> | null = null;
+    const duplicateError = new Prisma.PrismaClientKnownRequestError('Unique violation', {
+      code: 'P2002',
+      clientVersion: 'test',
+      meta: { target: ['requestId'] },
+    });
+    const create = vi
+      .fn()
+      .mockImplementationOnce((args: { data?: Record<string, unknown> }) => {
+        storedDispatch = dispatch({ ...(args.data ?? {}), phone: targetConversation.phone });
+        return Promise.resolve(storedDispatch);
+      })
+      .mockRejectedValueOnce(duplicateError);
+    const guard = vi
+      .fn()
+      .mockRejectedValueOnce(new ConflictException('blocked before provider'))
+      .mockResolvedValueOnce(undefined);
+    const { service, provider } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      preparedSuccessorGuardOverrides: { assertAutomatedOutboundAllowed: guard },
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        messageDispatch: {
+          create,
+          update: vi.fn((args: { data?: Record<string, unknown> }) => {
+            storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
+            return Promise.resolve(storedDispatch);
+          }),
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst: vi.fn(() =>
+            Promise.resolve(
+              storedDispatch?.status === 'FAILED' &&
+                (storedDispatch as typeof storedDispatch & { errorCode?: string }).errorCode ===
+                  'CHAT_PIX_PRE_SEND_FAILED'
+                ? null
+                : storedDispatch,
+            ),
+          ),
+          findUniqueOrThrow: vi.fn(() => Promise.resolve(storedDispatch)),
+        },
+      },
+    });
+    const request = {
+      conversationId: targetConversation.id,
+      requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    };
+
+    const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+    const retry = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+
+    expect(first).toMatchObject({ success: false });
+    expect(storedDispatch).toMatchObject({ status: 'FAILED' });
+    expect(retry).toMatchObject({ success: true });
+    expect(provider.sendButtons).toHaveBeenCalledTimes(1);
+    expect(guard).toHaveBeenCalledTimes(2);
   });
 
   it('blocks PIX provider calls when the destination successor is PREPARED', async () => {

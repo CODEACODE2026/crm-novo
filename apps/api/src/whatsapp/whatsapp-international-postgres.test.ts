@@ -35,6 +35,43 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     await prisma.$disconnect();
   });
 
+  it('serializes equivalent explicit PIX reservations with the PostgreSQL advisory lock', async () => {
+    const scope = `chat-pix:${randomUUID()}:${randomUUID()}:`;
+    let releaseFirst!: () => void;
+    let notifyFirstLocked!: () => void;
+    let notifySecondStarted!: () => void;
+    let secondAcquired = false;
+    const firstLocked = new Promise<void>((resolve) => {
+      notifyFirstLocked = resolve;
+    });
+    const secondStarted = new Promise<void>((resolve) => {
+      notifySecondStarted = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const first = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      notifyFirstLocked();
+      await release;
+    });
+    await firstLocked;
+
+    const second = prisma.$transaction(async (tx) => {
+      notifySecondStarted();
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      secondAcquired = true;
+    });
+    await secondStarted;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(secondAcquired).toBe(false);
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(secondAcquired).toBe(true);
+  });
+
   it('allows one canonical conversation per connection under concurrent creation', async () => {
     const connection = await createConnection();
     const phoneE164 = '+14076390665';

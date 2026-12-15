@@ -13,6 +13,7 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('async function confirmSend()');
     expect(componentSource).toContain('Confirmar e enviar nesta conversa');
     expect(componentSource).toContain('requestIdRef.current ?? crypto.randomUUID()');
+    expect(componentSource).toContain("result.errorMessage ?? 'O provedor não confirmou o envio.'");
   });
 
   it('selects the current conversation independently from the charge holder', () => {
@@ -26,9 +27,7 @@ describe('ConversationPixModal contract', () => {
   });
 
   it('preserves drafts and closes the PIX flow when the selected conversation changes', () => {
-    expect(inboxSource).toContain(
-      'pixModalConversationId === selectedConversation.id',
-    );
+    expect(inboxSource).toContain('pixModalConversationId === selectedConversation.id');
     expect(inboxSource).toContain('setDrafts((current) => ({');
     expect(componentSource).not.toContain('draft');
   });

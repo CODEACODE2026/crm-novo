@@ -118,6 +118,10 @@ const pageSizeLimit = 100;
 const messageSearchMinLength = 2;
 const messageSearchSnippetRadius = 56;
 const conversationContinuityMaxDepth = 32;
+const chatPixRemoteOutcomeUnknownCode = 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN';
+const chatPixPreSendFailedCode = 'CHAT_PIX_PRE_SEND_FAILED';
+const chatPixRemoteOutcomeUnknownMessage =
+  'Envio nao confirmado; verifique a conversa antes de tentar novamente.';
 type ConversationContinuityStatus =
   'ELIGIBLE' | 'LINKED' | 'ALREADY_LINKED' | 'NO_MATCH' | 'AMBIGUOUS';
 type ConversationContinuityReason =
@@ -1089,13 +1093,13 @@ export class WhatsAppService {
     const requestId = targetConversation
       ? `chat-pix:${targetConversation.id}:${intent.id}:${dto.requestId ?? randomUUID()}`
       : `pix-whatsapp:${intent.id}`;
-    const { dispatch, created } = await this.createPendingDispatch({
+    const pendingDispatchInput = {
       clientId: context.client?.id ?? null,
       connectionId: connection.id,
       phone: context.phone,
       body: template.body,
       requestId,
-      origin: 'MANUAL',
+      origin: 'MANUAL' as MessageDispatchOrigin,
       idempotencyKey: requestId,
       dispatchItems: context.dispatchItems,
       ...(context.kind === 'INDIVIDUAL'
@@ -1111,7 +1115,24 @@ export class WhatsAppService {
             receivableId: context.receivable.id,
           }
         : {}),
-    });
+    };
+    const { dispatch, created } = targetConversation
+      ? await this.reserveConversationPixDispatch({
+          ...pendingDispatchInput,
+          conversationId: targetConversation.id,
+          paymentIntentId: intent.id,
+        })
+      : await this.createPendingDispatch(pendingDispatchInput);
+
+    if (
+      targetConversation &&
+      !created &&
+      (dispatch.status === 'PENDING' ||
+        dispatch.status === 'PROCESSING' ||
+        (dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode))
+    ) {
+      return this.presentPixSendResult(dispatch, false, true, chatPixRemoteOutcomeUnknownMessage);
+    }
 
     if (!created && context.isInternational && dispatch.status !== 'SENT') {
       return this.presentPixSendResult(dispatch, false, true);
@@ -1134,6 +1155,7 @@ export class WhatsAppService {
       return this.presentPixSendResult(dispatch, true, true);
     }
 
+    let providerAttempted = false;
     try {
       const latestTargetConversation = dto.conversationId
         ? await this.loadPixTargetConversation(dto.conversationId)
@@ -1206,6 +1228,7 @@ export class WhatsAppService {
       );
 
       const instanceToken = this.encryption.decrypt(latestConnection.providerTokenEncrypted);
+      providerAttempted = true;
       const result = await this.mapProviderError(() =>
         latestContext.deliveryMode === 'TEXT'
           ? this.provider.sendText(instanceToken, {
@@ -1300,23 +1323,42 @@ export class WhatsAppService {
 
       return this.presentPixSendResult(updated, true, false);
     } catch (error) {
-      const updated = await this.prisma.messageDispatch.update({
-        where: { id: dispatch.id },
-        data: {
-          status: 'FAILED',
-          errorMessage: this.sanitizeError(error),
-        },
-        include: { client: true, whatsAppConnection: true },
-      });
+      const remoteOutcomeUnknown = Boolean(targetConversation) && providerAttempted;
+      try {
+        const updated = await this.prisma.messageDispatch.update({
+          where: { id: dispatch.id },
+          data: {
+            status: 'FAILED',
+            ...(targetConversation
+              ? {
+                  errorCode: remoteOutcomeUnknown
+                    ? chatPixRemoteOutcomeUnknownCode
+                    : chatPixPreSendFailedCode,
+                }
+              : {}),
+            errorMessage: remoteOutcomeUnknown
+              ? chatPixRemoteOutcomeUnknownMessage
+              : this.sanitizeError(error),
+          },
+          include: { client: true, whatsAppConnection: true },
+        });
 
-      return this.presentPixSendResult(updated, false);
+        return this.presentPixSendResult(updated, false);
+      } catch (persistenceError) {
+        if (remoteOutcomeUnknown) {
+          return this.presentPixSendResult(
+            dispatch,
+            false,
+            true,
+            chatPixRemoteOutcomeUnknownMessage,
+          );
+        }
+        throw persistenceError;
+      }
     }
   }
 
-  async previewPixPaymentIntentForConversation(
-    paymentIntentId: string,
-    conversationId: string,
-  ) {
+  async previewPixPaymentIntentForConversation(paymentIntentId: string, conversationId: string) {
     const conversation = await this.loadPixTargetConversation(conversationId);
     const intent = await this.loadPixPaymentIntent(paymentIntentId);
     this.validatePixIntentForWhatsApp(intent);
@@ -1337,14 +1379,14 @@ export class WhatsAppService {
         id: context.client?.id ?? null,
         name:
           context.kind === 'MANUAL_CHARGE'
-            ? context.receivable.payerName ?? context.client?.name ?? 'Pagador avulso'
+            ? (context.receivable.payerName ?? context.client?.name ?? 'Pagador avulso')
             : context.client.name,
       },
       receivable: {
         id: context.kind === 'GROUPED' ? null : context.receivable.id,
-        description: context.kind === 'GROUPED' ? context.description : context.receivable.description,
-        dueDate:
-          context.kind === 'GROUPED' ? null : formatBusinessDate(context.receivable.dueDate),
+        description:
+          context.kind === 'GROUPED' ? context.description : context.receivable.description,
+        dueDate: context.kind === 'GROUPED' ? null : formatBusinessDate(context.receivable.dueDate),
       },
       paymentIntent: {
         id: intent.id,
@@ -9217,6 +9259,80 @@ export class WhatsAppService {
     }
   }
 
+  private async reserveConversationPixDispatch(input: {
+    conversationId: string;
+    paymentIntentId: string;
+    clientId: string | null;
+    clientReferenceId?: string;
+    connectionId: string;
+    receivableId?: string;
+    templateId?: string;
+    phone: string;
+    body: string;
+    requestId: string;
+    origin?: MessageDispatchOrigin;
+    idempotencyKey?: string;
+    dispatchItems?: PixWhatsAppDispatchItem[];
+  }) {
+    const scope = `chat-pix:${input.conversationId}:${input.paymentIntentId}:`;
+
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+
+      const existingEquivalent = await tx.messageDispatch.findFirst({
+        where: {
+          requestId: { startsWith: scope },
+          OR: [
+            { status: { in: ['PENDING', 'PROCESSING', 'SENT'] } },
+            { status: 'FAILED', errorCode: chatPixRemoteOutcomeUnknownCode },
+          ],
+        },
+        orderBy: { createdAt: 'desc' },
+        include: { client: true, whatsAppConnection: true },
+      });
+      if (existingEquivalent) {
+        return { dispatch: existingEquivalent, created: false };
+      }
+
+      try {
+        const dispatch = await tx.messageDispatch.create({
+          data: {
+            clientId: input.clientId,
+            ...(input.clientReferenceId ? { clientReferenceId: input.clientReferenceId } : {}),
+            whatsAppConnectionId: input.connectionId,
+            phone: input.phone,
+            body: input.body,
+            requestId: input.requestId,
+            origin: input.origin ?? 'MANUAL',
+            status: 'PENDING',
+            ...(input.receivableId ? { receivableId: input.receivableId } : {}),
+            ...(input.templateId ? { templateId: input.templateId } : {}),
+            ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+            ...(input.dispatchItems?.length
+              ? {
+                  items: {
+                    create: input.dispatchItems,
+                  },
+                }
+              : {}),
+          },
+          include: { client: true, whatsAppConnection: true },
+        });
+        return { dispatch, created: true };
+      } catch (error) {
+        if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002') {
+          const existing = await tx.messageDispatch.findUniqueOrThrow({
+            where: { requestId: input.requestId },
+            include: { client: true, whatsAppConnection: true },
+          });
+          return { dispatch: existing, created: false };
+        }
+
+        throw error;
+      }
+    });
+  }
+
   private ensureSentPixWhatsAppConversationMessage(input: {
     connection: WhatsAppConnection;
     context: PixWhatsAppContext;
@@ -10259,6 +10375,7 @@ export class WhatsAppService {
     },
     success: boolean,
     reused = false,
+    errorMessageOverride?: string,
   ) {
     return {
       success,
@@ -10272,7 +10389,7 @@ export class WhatsAppService {
       idempotent: reused,
       destinationMasked: this.maskPhone(dispatch.phone),
       providerMessageId: dispatch.providerMessageId,
-      errorMessage: dispatch.errorMessage,
+      errorMessage: errorMessageOverride ?? dispatch.errorMessage,
     };
   }
 

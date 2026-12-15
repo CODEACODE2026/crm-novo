@@ -88,6 +88,7 @@ import {
 import { ListWhatsAppPendingContactsDto } from './dto/list-whatsapp-pending-contacts.dto';
 import { SearchWhatsAppMessagesDto } from './dto/search-whatsapp-messages.dto';
 import { SendWhatsAppConversationMessageDto } from './dto/send-whatsapp-conversation-message.dto';
+import { SendPaymentIntentWhatsAppDto } from './dto/send-payment-intent-whatsapp.dto';
 import { SendWhatsAppMessageDto } from './dto/send-whatsapp-message.dto';
 import { SetWhatsAppConversationLabelsDto } from './dto/set-whatsapp-conversation-labels.dto';
 import { SetWhatsAppConversationPresenceDto } from './dto/set-whatsapp-conversation-presence.dto';
@@ -382,7 +383,10 @@ type PixWhatsAppPresentationSnapshot =
 
 type PixWhatsAppDeliveryMode = 'TEXT' | 'BUTTONS';
 
-type PixWhatsAppContext =
+type PixWhatsAppContext = {
+  targetConversationId?: string;
+  additionalMessage?: string;
+} & (
   | {
       kind: 'INDIVIDUAL';
       client: NonNullable<NonNullable<PixPaymentIntentForWhatsApp['receivable']>['client']>;
@@ -421,7 +425,8 @@ type PixWhatsAppContext =
       description: string;
       metadata: Record<string, unknown>;
       templateItems: Array<{ reference: string; amount: Prisma.Decimal }>;
-    };
+    }
+);
 
 type PixWhatsAppConversationMessageResult = {
   id: string;
@@ -1056,8 +1061,15 @@ export class WhatsAppService {
     }
   }
 
-  async sendPixPaymentIntent(paymentIntentId: string, actorUserId: string) {
-    const connection = await this.requireConnection();
+  async sendPixPaymentIntent(
+    paymentIntentId: string,
+    actorUserId: string,
+    dto: SendPaymentIntentWhatsAppDto = {},
+  ) {
+    const targetConversation = dto.conversationId
+      ? await this.loadPixTargetConversation(dto.conversationId)
+      : null;
+    const connection = targetConversation?.whatsAppConnection ?? (await this.requireConnection());
 
     if (connection.status !== 'CONNECTED' || !connection.connected || !connection.loggedIn) {
       throw new ConflictException('Conexao WhatsApp nao esta operacional.');
@@ -1066,10 +1078,17 @@ export class WhatsAppService {
     const intent = await this.loadPixPaymentIntent(paymentIntentId);
 
     this.validatePixIntentForWhatsApp(intent);
-    const context = await this.buildPixWhatsAppContext(intent);
-    await this.assertExistingInternationalPixConversation(connection, context);
+    const financialContext = await this.buildPixWhatsAppContext(intent);
+    const context = targetConversation
+      ? this.retargetPixWhatsAppContext(financialContext, targetConversation, dto)
+      : financialContext;
+    if (!targetConversation) {
+      await this.assertExistingInternationalPixConversation(connection, context);
+    }
     const template = this.buildPixDeliveryTemplate(context, intent);
-    const requestId = `pix-whatsapp:${intent.id}`;
+    const requestId = targetConversation
+      ? `chat-pix:${targetConversation.id}:${intent.id}:${dto.requestId ?? randomUUID()}`
+      : `pix-whatsapp:${intent.id}`;
     const { dispatch, created } = await this.createPendingDispatch({
       clientId: context.client?.id ?? null,
       connectionId: connection.id,
@@ -1116,7 +1135,11 @@ export class WhatsAppService {
     }
 
     try {
-      const latestConnection = await this.requireConnection();
+      const latestTargetConversation = dto.conversationId
+        ? await this.loadPixTargetConversation(dto.conversationId)
+        : null;
+      const latestConnection =
+        latestTargetConversation?.whatsAppConnection ?? (await this.requireConnection());
       if (
         latestConnection.id !== connection.id ||
         latestConnection.status !== 'CONNECTED' ||
@@ -1127,8 +1150,13 @@ export class WhatsAppService {
       }
       const latestIntent = await this.loadPixPaymentIntent(paymentIntentId);
       this.validatePixIntentForWhatsApp(latestIntent);
-      const latestContext = await this.buildPixWhatsAppContext(latestIntent);
-      await this.assertExistingInternationalPixConversation(latestConnection, latestContext);
+      const latestFinancialContext = await this.buildPixWhatsAppContext(latestIntent);
+      const latestContext = latestTargetConversation
+        ? this.retargetPixWhatsAppContext(latestFinancialContext, latestTargetConversation, dto)
+        : latestFinancialContext;
+      if (!latestTargetConversation) {
+        await this.assertExistingInternationalPixConversation(latestConnection, latestContext);
+      }
       const latestTemplate = this.buildPixDeliveryTemplate(latestContext, latestIntent);
       const nativePixPayment = await this.buildNativePixPaymentInput(
         latestIntent,
@@ -1160,6 +1188,8 @@ export class WhatsAppService {
         latestContext.phone !== dispatch.phone ||
         latestContext.isInternational !== context.isInternational ||
         latestContext.deliveryMode !== context.deliveryMode ||
+        latestContext.targetConversationId !== context.targetConversationId ||
+        latestContext.additionalMessage !== context.additionalMessage ||
         latestTemplate.body !== template.body ||
         latestIntent.pixCopyPaste !== intent.pixCopyPaste ||
         latestIntent.providerTransactionId !== intent.providerTransactionId ||
@@ -1283,11 +1313,118 @@ export class WhatsAppService {
     }
   }
 
+  async previewPixPaymentIntentForConversation(
+    paymentIntentId: string,
+    conversationId: string,
+  ) {
+    const conversation = await this.loadPixTargetConversation(conversationId);
+    const intent = await this.loadPixPaymentIntent(paymentIntentId);
+    this.validatePixIntentForWhatsApp(intent);
+    const financialContext = await this.buildPixWhatsAppContext(intent);
+    const context = this.retargetPixWhatsAppContext(financialContext, conversation, {
+      conversationId,
+      requestId: randomUUID(),
+    });
+    const template = this.buildPixDeliveryTemplate(context, intent);
+
+    return {
+      conversation: {
+        id: conversation.id,
+        displayName: conversation.contactName ?? conversation.client?.name ?? conversation.phone,
+        phoneMasked: this.maskPhone(context.phone),
+      },
+      holder: {
+        id: context.client?.id ?? null,
+        name:
+          context.kind === 'MANUAL_CHARGE'
+            ? context.receivable.payerName ?? context.client?.name ?? 'Pagador avulso'
+            : context.client.name,
+      },
+      receivable: {
+        id: context.kind === 'GROUPED' ? null : context.receivable.id,
+        description: context.kind === 'GROUPED' ? context.description : context.receivable.description,
+        dueDate:
+          context.kind === 'GROUPED' ? null : formatBusinessDate(context.receivable.dueDate),
+      },
+      paymentIntent: {
+        id: intent.id,
+        amount: intent.amount.toString(),
+        expiresAt: intent.expiresAt,
+        provider: intent.provider,
+        status: intent.status,
+      },
+      message: {
+        title: template.title,
+        body: template.body,
+        buttonLabel: template.button.buttonParamsJson.display_text ?? 'Copiar Chave PIX',
+      },
+    };
+  }
+
+  private async loadPixTargetConversation(id: string) {
+    const conversation = await this.prisma.whatsAppConversation.findUnique({
+      where: { id },
+      include: { client: true, whatsAppConnection: true },
+    });
+
+    if (!conversation) {
+      throw new NotFoundException('Conversa WhatsApp nao encontrada.');
+    }
+
+    await this.assertConversationIsCurrentOutboundTarget(conversation.id, this.prisma, false);
+    const recipient = this.resolveWhatsAppOutboundRecipient(conversation, 'MANUAL_PIX');
+    this.assertLinkedClientIdentity(conversation, recipient.e164, recipient.kind);
+
+    if (
+      conversation.whatsAppConnection.status !== 'CONNECTED' ||
+      !conversation.whatsAppConnection.connected ||
+      !conversation.whatsAppConnection.loggedIn
+    ) {
+      throw new ConflictException('Conexao WhatsApp da conversa nao esta operacional.');
+    }
+
+    return conversation;
+  }
+
+  private retargetPixWhatsAppContext(
+    context: PixWhatsAppContext,
+    conversation: Awaited<ReturnType<WhatsAppService['loadPixTargetConversation']>>,
+    dto: SendPaymentIntentWhatsAppDto,
+  ): PixWhatsAppContext {
+    if (!dto.requestId) {
+      throw new BadRequestException('requestId e obrigatorio para enviar PIX a uma conversa.');
+    }
+
+    const recipient = this.resolveWhatsAppOutboundRecipient(conversation, 'MANUAL_PIX');
+    const identity = normalizePhone(recipient.e164);
+    const international = recipient.kind === 'INTERNATIONAL_MANUAL_PIX_ALLOWED';
+    const country = identity.status === 'valid' ? identity.country : null;
+    const additionalMessage = dto.additionalMessage?.trim();
+
+    return {
+      ...context,
+      phone: recipient.digits,
+      isInternational: international,
+      deliveryMode:
+        international && !this.internationalPixButtonsEnabledForCountry(country)
+          ? 'TEXT'
+          : 'BUTTONS',
+      targetConversationId: conversation.id,
+      ...(additionalMessage ? { additionalMessage } : {}),
+      metadata: {
+        ...context.metadata,
+        targetConversationId: conversation.id,
+        targetConversationClientId: conversation.clientId,
+        destinationMode: 'CURRENT_CONVERSATION',
+      },
+    };
+  }
+
   private buildPixDeliveryTemplate(
     context: PixWhatsAppContext,
     intent: PixPaymentIntentForWhatsApp,
   ) {
-    const template = buildPixWhatsAppTemplate({
+    const baseTemplate = buildPixWhatsAppTemplate({
       amount: intent.amount,
       pixCopyPaste: intent.pixCopyPaste ?? '',
       context: context.kind,
@@ -1303,6 +1440,9 @@ export class WhatsAppService {
         ? { itemCount: context.dispatchItems.length, items: context.templateItems }
         : {}),
     });
+    const template = context.additionalMessage
+      ? { ...baseTemplate, body: `${baseTemplate.body}\n\n${context.additionalMessage}` }
+      : baseTemplate;
 
     return context.deliveryMode === 'TEXT'
       ? {
@@ -9219,6 +9359,29 @@ export class WhatsAppService {
       context: PixWhatsAppContext;
     },
   ) {
+    if (input.context.targetConversationId) {
+      const target = await tx.whatsAppConversation.findUnique({
+        where: { id: input.context.targetConversationId },
+      });
+      const targetIdentity = target
+        ? normalizePhone(target.phoneE164 ?? target.phoneNormalized)
+        : null;
+      const contextIdentity = normalizePhone(
+        input.context.phone.startsWith('+') ? input.context.phone : `+${input.context.phone}`,
+      );
+      if (
+        !target ||
+        target.whatsAppConnectionId !== input.connection.id ||
+        !targetIdentity ||
+        targetIdentity.status !== 'valid' ||
+        contextIdentity.status !== 'valid' ||
+        comparePhoneIdentities(targetIdentity.e164, contextIdentity.e164).status !== 'match'
+      ) {
+        throw new ConflictException('A conversa de destino mudou antes do registro do PIX.');
+      }
+      return target;
+    }
+
     if (input.context.isInternational) {
       const existing = await tx.whatsAppConversation.findUnique({
         where: {

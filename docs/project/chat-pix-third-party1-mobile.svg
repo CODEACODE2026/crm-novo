@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="430" height="932" viewBox="0 0 430 932">
+  <rect width="430" height="932" fill="#101a2b"/>
+  <path d="M0 106h430" stroke="#2b3a50"/>
+  <text x="22" y="40" fill="#e5edf7" font-family="Arial" font-size="23" font-weight="700">▣ Enviar PIX</text>
+  <text x="22" y="70" fill="#9fb0c5" font-family="Arial" font-size="14">Destino: <tspan fill="#e5edf7" font-weight="700">Contato terceiro</tspan></text>
+  <text x="22" y="91" fill="#9fb0c5" font-family="Arial" font-size="14">+55 11 98888-7777</text>
+  <text x="396" y="44" text-anchor="middle" fill="#dbeafe" font-family="Arial" font-size="28">×</text>
+  <text x="22" y="139" fill="#d8e4f2" font-family="Arial" font-size="14">Pesquisar titular da cobrança</text>
+  <rect x="22" y="153" width="386" height="48" rx="11" fill="#0b1422" stroke="#2b3a50"/>
+  <text x="43" y="184" fill="#9fb0c5" font-family="Arial" font-size="19">⌕</text>
+  <text x="76" y="184" fill="#e5edf7" font-family="Arial" font-size="16">Cliente titular</text>
+  <text x="22" y="234" fill="#9fb0c5" font-family="Arial" font-size="14">Titular</text>
+  <text x="22" y="259" fill="#e5edf7" font-family="Arial" font-size="17" font-weight="700">Cliente titular original</text>
+  <text x="408" y="259" text-anchor="end" fill="#9fb0c5" font-family="Arial" font-size="13">CLI-1042</text>
+  <text x="22" y="299" fill="#d8e4f2" font-family="Arial" font-size="14">Cobranças pendentes</text>
+  <rect x="22" y="313" width="386" height="99" rx="12" fill="#12263a" stroke="#22c55e" stroke-width="2"/>
+  <text x="39" y="342" fill="#e5edf7" font-family="Arial" font-size="16" font-weight="700">Mensalidade dezembro</text>
+  <text x="39" y="366" fill="#9fb0c5" font-family="Arial" font-size="13">Vencimento 15/12/2026</text>
+  <text x="39" y="393" fill="#e5edf7" font-family="Arial" font-size="16" font-weight="700">R$ 189,90</text>
+  <text x="388" y="393" text-anchor="end" fill="#9fb0c5" font-family="Arial" font-size="13">PIX válido</text>
+  <rect x="274" y="428" width="134" height="41" rx="10" fill="#1e3a5f"/>
+  <text x="341" y="454" text-anchor="middle" fill="#dbeafe" font-family="Arial" font-size="14" font-weight="700">Revisar envio</text>
+  <rect x="22" y="489" width="386" height="394" rx="14" fill="#0d1726" stroke="#2b3a50"/>
+  <text x="41" y="521" fill="#86efac" font-family="Arial" font-size="16" font-weight="700">✓ Confirmação obrigatória</text>
+  <text x="41" y="552" fill="#9fb0c5" font-family="Arial" font-size="13">Destinatário</text>
+  <text x="41" y="574" fill="#e5edf7" font-family="Arial" font-size="14">Contato terceiro · 5511*****7777</text>
+  <text x="41" y="602" fill="#9fb0c5" font-family="Arial" font-size="13">Titular</text>
+  <text x="41" y="624" fill="#e5edf7" font-family="Arial" font-size="14">Cliente titular original</text>
+  <text x="41" y="652" fill="#9fb0c5" font-family="Arial" font-size="13">Valor</text>
+  <text x="91" y="652" fill="#e5edf7" font-family="Arial" font-size="14">R$ 189,90</text>
+  <rect x="41" y="672" width="348" height="88" rx="11" fill="#111f30"/>
+  <text x="57" y="699" fill="#e5edf7" font-family="Arial" font-size="14" font-weight="700">PIX</text>
+  <text x="57" y="722" fill="#c7d5e5" font-family="Arial" font-size="12">Segue o PIX da cobrança selecionada.</text>
+  <text x="57" y="746" fill="#22c55e" font-family="Arial" font-size="12" font-weight="700">Copiar Chave PIX</text>
+  <text x="41" y="789" fill="#d8e4f2" font-family="Arial" font-size="13">Mensagem adicional (opcional)</text>
+  <rect x="41" y="800" width="348" height="38" rx="9" fill="#0b1422" stroke="#2b3a50"/>
+  <rect x="41" y="848" width="348" height="43" rx="10" fill="#16a34a"/>
+  <text x="215" y="875" text-anchor="middle" fill="#fff" font-family="Arial" font-size="14" font-weight="700">▣ Confirmar e enviar nesta conversa</text>
+  <text x="215" y="919" text-anchor="middle" fill="#64748b" font-family="Arial" font-size="11">Evidência local simulada — sem envio real</text>
+</svg>

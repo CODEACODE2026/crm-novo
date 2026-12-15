@@ -319,6 +319,20 @@ export interface PixWhatsAppSendResult {
   idempotent?: boolean;
 }
 
+export interface PixWhatsAppConversationPreview {
+  conversation: { id: string; displayName: string; phoneMasked: string };
+  holder: { id: string | null; name: string };
+  receivable: { id: string | null; description: string; dueDate: string | null };
+  paymentIntent: {
+    id: string;
+    amount: string;
+    expiresAt: string | null;
+    provider: PaymentProviderCode;
+    status: PaymentIntentStatus;
+  };
+  message: { title: string; body: string; buttonLabel: string };
+}
+
 export interface PaymentIntentPixCopyResult {
   available: boolean;
   pixCopyPaste: string | null;
@@ -3006,9 +3020,20 @@ export function cancelPaymentIntent(id: string) {
   return apiFetch<PaymentIntent>(`/payment-intents/${id}/cancel`, { method: 'POST' });
 }
 
-export function sendPaymentIntentWhatsApp(id: string) {
+export function previewPaymentIntentWhatsAppForConversation(id: string, conversationId: string) {
+  const params = new URLSearchParams({ conversationId });
+  return apiFetch<PixWhatsAppConversationPreview>(
+    `/payment-intents/${id}/whatsapp-preview?${params.toString()}`,
+  );
+}
+
+export function sendPaymentIntentWhatsApp(
+  id: string,
+  payload?: { conversationId: string; requestId: string; additionalMessage?: string },
+) {
   return apiFetch<PixWhatsAppSendResult>(`/payment-intents/${id}/send-whatsapp`, {
     method: 'POST',
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
   });
 }
 

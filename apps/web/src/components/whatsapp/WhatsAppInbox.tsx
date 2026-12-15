@@ -72,6 +72,7 @@ import {
 } from './WhatsAppSearch';
 import { WhatsAppImageLightbox } from './WhatsAppImageLightbox';
 import { WhatsAppImageAnnotationEditor } from './WhatsAppImageAnnotationEditor';
+import { ConversationPixModal } from './ConversationPixModal';
 import {
   ApiError,
   createClient,
@@ -707,6 +708,7 @@ export function WhatsAppInbox({
   const [globalManualMediaEnabled, setGlobalManualMediaEnabled] = useState(false);
   const [globalManualVoiceEnabled, setGlobalManualVoiceEnabled] = useState(false);
   const [selectedMedia, setSelectedMedia] = useState<ConversationComposerMedia | null>(null);
+  const [pixModalConversationId, setPixModalConversationId] = useState<string | null>(null);
   const [pendingImageAnnotation, setPendingImageAnnotation] = useState<File | null>(null);
   const [dropOverlayVisible, setDropOverlayVisible] = useState(false);
   const [replyTarget, setReplyTarget] = useState<WhatsAppConversationMessage | null>(null);
@@ -4612,6 +4614,8 @@ export function WhatsAppInbox({
                 stickersBlocked={
                   selectedConversationHasPreparedSuccessor || selectedConversationIsInternational
                 }
+                pixBlocked={selectedConversationHasPreparedSuccessor}
+                onOpenPix={() => setPixModalConversationId(selectedConversation.id)}
                 onChange={(value) => {
                   setDrafts((current) => ({
                     ...current,
@@ -4692,6 +4696,18 @@ export function WhatsAppInbox({
           lifecyclePlansLoading={contactLifecyclePlansLoading}
         />
       </div>
+      {selectedConversation && pixModalConversationId === selectedConversation.id ? (
+        <ConversationPixModal
+          key={selectedConversation.id}
+          conversation={selectedConversation}
+          onClose={() => setPixModalConversationId(null)}
+          onSent={() => {
+            setPixModalConversationId(null);
+            void loadLatestMessages();
+            void loadConversations({ preserveLoaded: true, silent: true });
+          }}
+        />
+      ) : null}
       {pendingImageAnnotation ? (
         <WhatsAppImageAnnotationEditor
           key={`${pendingImageAnnotation.name}:${pendingImageAnnotation.size}:${pendingImageAnnotation.lastModified}`}
@@ -8407,6 +8423,7 @@ function ConversationComposer({
   mediaBlocked,
   voiceBlocked,
   stickersBlocked,
+  pixBlocked,
   onChange,
   onBlur,
   onCancelReply,
@@ -8418,6 +8435,7 @@ function ConversationComposer({
   onSend,
   onSendSavedSticker,
   onSendVoice,
+  onOpenPix,
   onVoiceRecordingChange,
 }: {
   blocked: boolean;
@@ -8443,6 +8461,7 @@ function ConversationComposer({
   mediaBlocked: boolean;
   voiceBlocked: boolean;
   stickersBlocked: boolean;
+  pixBlocked: boolean;
   onChange: (value: string) => void;
   onBlur: () => void;
   onCancelReply: () => void;
@@ -8454,6 +8473,7 @@ function ConversationComposer({
   onSend: () => void;
   onSendSavedSticker: (sticker: WhatsAppSavedSticker) => void;
   onSendVoice: (voice: ConversationVoiceDraft) => Promise<void>;
+  onOpenPix: () => void;
   onVoiceRecordingChange: (recording: boolean) => void;
 }) {
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
@@ -9353,6 +9373,12 @@ function ConversationComposer({
             }}
           />
         </div>
+        <IconButton
+          icon={QrCode}
+          label="Enviar PIX de uma cobrança"
+          disabled={blocked || pixBlocked || recording || sending}
+          onClick={onOpenPix}
+        />
       </div>
       {savedStickerPickerOpen ? (
         <div ref={savedStickerPickerRef} className="conversation-saved-sticker-picker">

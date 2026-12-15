@@ -45,6 +45,7 @@ import { ListWhatsAppPendingContactsDto } from './dto/list-whatsapp-pending-cont
 import { SearchWhatsAppMessagesDto } from './dto/search-whatsapp-messages.dto';
 import { SendWhatsAppConversationMessageDto } from './dto/send-whatsapp-conversation-message.dto';
 import { SendWhatsAppMessageDto } from './dto/send-whatsapp-message.dto';
+import { SendPaymentIntentWhatsAppDto } from './dto/send-payment-intent-whatsapp.dto';
 import { SendWhatsAppSavedStickerDto } from './dto/send-whatsapp-saved-sticker.dto';
 import { SetWhatsAppConversationLabelsDto } from './dto/set-whatsapp-conversation-labels.dto';
 import { SetWhatsAppConversationPresenceDto } from './dto/set-whatsapp-conversation-presence.dto';
@@ -627,9 +628,21 @@ export class WhatsAppController {
 export class PaymentIntentWhatsAppController {
   constructor(@Inject(WhatsAppService) private readonly whatsAppService: WhatsAppService) {}
 
+  @Get(':id/whatsapp-preview')
+  previewPixWhatsApp(
+    @Param('id') id: string,
+    @Query('conversationId', new ParseUUIDPipe()) conversationId: string,
+  ) {
+    return this.whatsAppService.previewPixPaymentIntentForConversation(id, conversationId);
+  }
+
   @Post(':id/send-whatsapp')
-  sendPixWhatsApp(@Param('id') id: string, @Req() request: AuthenticatedRequest) {
-    return this.whatsAppService.sendPixPaymentIntent(id, request.user.id);
+  sendPixWhatsApp(
+    @Param('id') id: string,
+    @Body() dto: SendPaymentIntentWhatsAppDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.sendPixPaymentIntent(id, request.user.id, dto);
   }
 }
 

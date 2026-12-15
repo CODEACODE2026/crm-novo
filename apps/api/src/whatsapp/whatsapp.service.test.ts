@@ -4061,6 +4061,204 @@ describe('WhatsAppService', () => {
     );
   });
 
+  it('sends a client receivable PIX to an explicitly selected third-party conversation', async () => {
+    const targetConversation = conversation({
+      id: '77777777-7777-4777-8777-777777777770',
+      clientId: null,
+      client: null,
+      contactName: 'Contato terceiro',
+      phone: '5511988887777',
+      phoneNormalized: '5511988887777',
+      phoneE164: '+5511988887777',
+      whatsAppConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+    });
+    const { service, provider, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn().mockResolvedValue(targetConversation),
+          update: vi.fn().mockResolvedValue(targetConversation),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+      },
+    });
+
+    const result = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', {
+      conversationId: targetConversation.id,
+      requestId: '11111111-1111-4111-8111-111111111111',
+      additionalMessage: 'Mensagem adicional do atendimento.',
+    });
+
+    expect(result.errorMessage).toBeNull();
+    expect(result).toMatchObject({ success: true });
+    expect(provider.sendButtons).toHaveBeenCalledTimes(1);
+    expect(provider.sendButtons).toHaveBeenCalledWith(
+      'instance-token',
+      expect.objectContaining({
+        phone: '5511988887777',
+        body: expect.stringContaining('Mensagem adicional do atendimento.'),
+      }),
+    );
+    expect(prisma.messageDispatch.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          clientId: client().id,
+          receivableId: 'receivable-id',
+          phone: '5511988887777',
+          requestId:
+            'chat-pix:77777777-7777-4777-8777-777777777770:payment-intent-id:11111111-1111-4111-8111-111111111111',
+        }),
+      }),
+    );
+    expect(prisma.whatsAppMessage.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          conversationId: targetConversation.id,
+          whatsAppConnectionId: connection().id,
+          messageDispatchId: dispatch().id,
+        }),
+      }),
+    );
+  });
+
+  it('revalidates the selected conversation immediately before sending its PIX', async () => {
+    const targetConversation = conversation({
+      id: '77777777-7777-4777-8777-777777777771',
+      clientId: null,
+      client: null,
+      contactName: 'Contato terceiro',
+      phone: '5511988887777',
+      phoneNormalized: '5511988887777',
+      phoneE164: '+5511988887777',
+      whatsAppConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+    });
+    const changedConversation = {
+      ...targetConversation,
+      phone: '5511977776666',
+      phoneNormalized: '5511977776666',
+      phoneE164: '+5511977776666',
+    };
+    const findUnique = vi
+      .fn()
+      .mockResolvedValueOnce(targetConversation)
+      .mockResolvedValueOnce(changedConversation);
+    const { service, provider, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique,
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn(),
+          update: vi.fn(),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+      },
+    });
+
+    const result = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', {
+      conversationId: targetConversation.id,
+      requestId: '22222222-2222-4222-8222-222222222222',
+    });
+
+    expect(result.success).toBe(false);
+    expect(provider.sendButtons).not.toHaveBeenCalled();
+    expect(provider.sendText).not.toHaveBeenCalled();
+    expect(provider.sendPixPayment).not.toHaveBeenCalled();
+    expect(prisma.messageDispatch.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          status: 'FAILED',
+          errorMessage: expect.stringContaining('destinatario'),
+        }),
+      }),
+    );
+  });
+
+  it('deduplicates repeated third-party PIX confirmation requests', async () => {
+    const targetConversation = conversation({
+      id: '77777777-7777-4777-8777-777777777772',
+      clientId: null,
+      client: null,
+      phone: '5511988887777',
+      phoneNormalized: '5511988887777',
+      phoneE164: '+5511988887777',
+      whatsAppConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+    });
+    const duplicateError = new Prisma.PrismaClientKnownRequestError('Unique violation', {
+      code: 'P2002',
+      clientVersion: 'test',
+      meta: { target: ['requestId'] },
+    });
+    const sentDispatch = dispatch({
+      status: 'SENT',
+      phone: '5511988887777',
+      requestId:
+        'chat-pix:77777777-7777-4777-8777-777777777772:payment-intent-id:33333333-3333-4333-8333-333333333333',
+      providerMessageId: 'provider-button-id',
+      sentAt: now,
+    });
+    const { service, provider, prisma } = serviceFactory({
+      currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
+      prismaOverrides: {
+        whatsAppConversation: {
+          findUnique: vi.fn().mockResolvedValue(targetConversation),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findMany: vi.fn().mockResolvedValue([]),
+          count: vi.fn().mockResolvedValue(0),
+          aggregate: vi.fn().mockResolvedValue({ _sum: { unreadCount: 0 } }),
+          create: vi.fn().mockResolvedValue(targetConversation),
+          update: vi.fn().mockResolvedValue(targetConversation),
+          updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+        },
+        messageDispatch: {
+          create: vi
+            .fn()
+            .mockResolvedValueOnce(
+              dispatch({
+                phone: '5511988887777',
+                requestId:
+                  'chat-pix:77777777-7777-4777-8777-777777777772:payment-intent-id:33333333-3333-4333-8333-333333333333',
+              }),
+            )
+            .mockRejectedValueOnce(duplicateError),
+          update: vi.fn((args: { data?: Record<string, unknown> }) =>
+            Promise.resolve(
+              dispatch({
+                ...sentDispatch,
+                ...(args.data ?? {}),
+                phone: '5511988887777',
+              }),
+            ),
+          ),
+          findMany: vi.fn().mockResolvedValue([]),
+          findFirst: vi.fn().mockResolvedValue(null),
+          findUniqueOrThrow: vi.fn().mockResolvedValue(sentDispatch),
+        },
+      },
+    });
+    const request = {
+      conversationId: targetConversation.id,
+      requestId: '33333333-3333-4333-8333-333333333333',
+    };
+
+    const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+    const second = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
+
+    expect(first.errorMessage).toBeNull();
+    expect(first.success).toBe(true);
+    expect(second).toMatchObject({ success: true, idempotent: true });
+    expect(provider.sendButtons).toHaveBeenCalledTimes(1);
+    expect(prisma.messageDispatch.create).toHaveBeenCalledTimes(2);
+  });
+
   it('blocks PIX provider calls when the destination successor is PREPARED', async () => {
     const guardError = new ConflictException({
       code: 'WHATSAPP_PREPARED_SUCCESSOR_AUTOMATION_BLOCKED',

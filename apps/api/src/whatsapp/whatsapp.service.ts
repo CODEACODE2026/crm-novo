@@ -127,9 +127,12 @@ const chatPixRemoteOutcomeUnknownCode = 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN';
 const chatPixPreSendFailedCode = 'CHAT_PIX_PRE_SEND_FAILED';
 const chatPixResolvedConfirmedSentCode = 'CHAT_PIX_RESOLVED_CONFIRMED_SENT';
 const chatPixResolvedNotSentCode = 'CHAT_PIX_RESOLVED_NOT_SENT';
+const chatPixProviderAttemptCodePrefix = 'CHAT_PIX_PROVIDER_ATTEMPT_ACTIVE:';
 const chatPixRemoteOutcomeUnknownMessage =
   'Envio nao confirmado; verifique a conversa antes de tentar novamente.';
-const chatPixPendingAbandonmentMs = 15 * 60 * 1000;
+const chatPixProviderAttemptHeartbeatMs = 30 * 1000;
+const chatPixProviderAttemptLeaseMs = 90 * 1000;
+const chatPixProviderAttemptTransactionTimeoutMs = 20 * 60 * 1000;
 const chatPixResendAuthorizationTtlMs = 5 * 60 * 1000;
 type ChatPixResendAuthorization = {
   version: 1;
@@ -1198,6 +1201,12 @@ export class WhatsAppService {
     }
 
     let providerAttempted = false;
+    let providerAttemptActivated = false;
+    const providerAttemptId = targetConversation ? randomUUID() : null;
+    const providerAttemptCode = providerAttemptId
+      ? this.chatPixProviderAttemptCode(providerAttemptId)
+      : null;
+    let providerAttemptHeartbeat: NodeJS.Timeout | null = null;
     try {
       const latestTargetConversation = dto.conversationId
         ? await this.loadPixTargetConversation(dto.conversationId)
@@ -1291,47 +1300,68 @@ export class WhatsAppService {
         }
       }
 
-      await this.prisma.messageDispatch.update({
-        where: { id: dispatch.id },
-        data: { status: 'PROCESSING', errorCode: null, errorMessage: null },
-      });
-
       const instanceToken = this.encryption.decrypt(latestConnection.providerTokenEncrypted);
-      providerAttempted = true;
-      const result = await this.mapProviderError(() =>
-        latestContext.deliveryMode === 'TEXT'
-          ? this.provider.sendText(instanceToken, {
-              phone: latestContext.phone,
-              body: latestTemplate.body,
-              requestId,
-            })
-          : nativePixPayment
-            ? this.provider.sendPixPayment(instanceToken, nativePixPayment)
-            : this.provider.sendButtons(instanceToken, {
+      const sendToProvider = () =>
+        this.mapProviderError(() =>
+          latestContext.deliveryMode === 'TEXT'
+            ? this.provider.sendText(instanceToken, {
                 phone: latestContext.phone,
-                title: latestTemplate.title,
                 body: latestTemplate.body,
-                buttons: [latestTemplate.button],
-              }),
-      );
-      if (!result.providerMessageId) {
-        throw new BadGatewayException(
-          'Kirago confirmou a requisicao sem retornar identificador da mensagem.',
+                requestId,
+              })
+            : nativePixPayment
+              ? this.provider.sendPixPayment(instanceToken, nativePixPayment)
+              : this.provider.sendButtons(instanceToken, {
+                  phone: latestContext.phone,
+                  title: latestTemplate.title,
+                  body: latestTemplate.body,
+                  buttons: [latestTemplate.button],
+                }),
         );
-      }
 
-      const { dispatch: updated, message } = await this.prisma.$transaction(async (tx) => {
-        const sent = await tx.messageDispatch.update({
-          where: { id: dispatch.id },
-          data: {
-            status: 'SENT',
-            providerMessageId: result.providerMessageId,
-            sentAt: new Date(),
-            errorCode: null,
-            errorMessage: null,
-          },
-          include: { client: true, whatsAppConnection: true },
-        });
+      const persistAcceptedProviderResult = async (
+        tx: Prisma.TransactionClient,
+        providerMessageId: string,
+        activeAttemptCode?: string,
+      ) => {
+        let sent;
+        if (activeAttemptCode) {
+          const finalized = await tx.messageDispatch.updateMany({
+            where: {
+              id: dispatch.id,
+              status: 'PROCESSING',
+              errorCode: activeAttemptCode,
+            },
+            data: {
+              status: 'SENT',
+              providerMessageId,
+              sentAt: new Date(),
+              errorCode: null,
+              errorMessage: null,
+            },
+          });
+          if (finalized.count !== 1) {
+            throw new ConflictException(
+              'Tentativa PIX perdeu a identidade antes da finalizacao; retorno tardio bloqueado.',
+            );
+          }
+          sent = await tx.messageDispatch.findUniqueOrThrow({
+            where: { id: dispatch.id },
+            include: { client: true, whatsAppConnection: true },
+          });
+        } else {
+          sent = await tx.messageDispatch.update({
+            where: { id: dispatch.id },
+            data: {
+              status: 'SENT',
+              providerMessageId,
+              sentAt: new Date(),
+              errorCode: null,
+              errorMessage: null,
+            },
+            include: { client: true, whatsAppConnection: true },
+          });
+        }
 
         if (context.clientEventClientId) {
           await tx.clientEvent.create({
@@ -1387,7 +1417,73 @@ export class WhatsAppService {
         });
 
         return { dispatch: sent, message };
-      });
+      };
+
+      let completed: Awaited<ReturnType<typeof persistAcceptedProviderResult>>;
+      if (targetConversation && providerAttemptId && providerAttemptCode) {
+        const scope = this.chatPixDispatchScope(targetConversation.id, latestIntent.id);
+        await this.prisma.$transaction(async (tx) => {
+          await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+          const activated = await tx.messageDispatch.updateMany({
+            where: { id: dispatch.id, status: dispatch.status },
+            data: {
+              status: 'PROCESSING',
+              errorCode: providerAttemptCode,
+              errorMessage: this.chatPixProviderAttemptMessage(providerAttemptId),
+            },
+          });
+          if (activated.count !== 1) {
+            throw new ConflictException('Envio PIX mudou antes de iniciar a tentativa remota.');
+          }
+        });
+        providerAttemptActivated = true;
+        providerAttemptHeartbeat = this.startChatPixProviderAttemptHeartbeat(
+          dispatch.id,
+          providerAttemptId,
+        );
+
+        completed = await this.prisma.$transaction(
+          async (tx) => {
+            await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+            const active = await tx.messageDispatch.updateMany({
+              where: {
+                id: dispatch.id,
+                status: 'PROCESSING',
+                errorCode: providerAttemptCode,
+              },
+              data: { errorMessage: this.chatPixProviderAttemptMessage(providerAttemptId) },
+            });
+            if (active.count !== 1) {
+              throw new ConflictException(
+                'Tentativa PIX deixou de estar ativa antes da chamada ao provider.',
+              );
+            }
+            providerAttempted = true;
+            const result = await sendToProvider();
+            if (!result.providerMessageId) {
+              throw new BadGatewayException(
+                'Kirago confirmou a requisicao sem retornar identificador da mensagem.',
+              );
+            }
+            return persistAcceptedProviderResult(tx, result.providerMessageId, providerAttemptCode);
+          },
+          { timeout: chatPixProviderAttemptTransactionTimeoutMs },
+        );
+      } else {
+        providerAttempted = true;
+        const result = await sendToProvider();
+        if (!result.providerMessageId) {
+          throw new BadGatewayException(
+            'Kirago confirmou a requisicao sem retornar identificador da mensagem.',
+          );
+        }
+        const providerMessageId = result.providerMessageId;
+        completed = await this.prisma.$transaction((tx) =>
+          persistAcceptedProviderResult(tx, providerMessageId),
+        );
+      }
+
+      const { dispatch: updated, message } = completed;
 
       if (message?.created) {
         this.emitMessageCreated(message.conversationId, message.id, message.direction);
@@ -1400,25 +1496,45 @@ export class WhatsAppService {
     } catch (error) {
       const remoteOutcomeUnknown = Boolean(targetConversation) && providerAttempted;
       try {
-        const updated = await this.prisma.messageDispatch.update({
-          where: { id: dispatch.id },
-          data: {
-            status: 'FAILED',
-            ...(targetConversation
-              ? {
-                  errorCode: remoteOutcomeUnknown
-                    ? chatPixRemoteOutcomeUnknownCode
-                    : chatPixPreSendFailedCode,
-                }
-              : {}),
-            errorMessage: remoteOutcomeUnknown
-              ? chatPixRemoteOutcomeUnknownMessage
-              : this.sanitizeError(error),
-          },
-          include: { client: true, whatsAppConnection: true },
-        });
+        let updated;
+        const failureData = {
+          status: 'FAILED' as const,
+          ...(targetConversation
+            ? {
+                errorCode: remoteOutcomeUnknown
+                  ? chatPixRemoteOutcomeUnknownCode
+                  : chatPixPreSendFailedCode,
+              }
+            : {}),
+          errorMessage: remoteOutcomeUnknown
+            ? chatPixRemoteOutcomeUnknownMessage
+            : this.sanitizeError(error),
+        };
+        if (providerAttemptActivated && providerAttemptCode) {
+          const failed = await this.prisma.messageDispatch.updateMany({
+            where: {
+              id: dispatch.id,
+              status: 'PROCESSING',
+              errorCode: providerAttemptCode,
+            },
+            data: failureData,
+          });
+          updated = await this.prisma.messageDispatch.findUnique({
+            where: { id: dispatch.id },
+            include: { client: true, whatsAppConnection: true },
+          });
+          if (failed.count !== 1 && !updated) {
+            throw new ConflictException('Dispatch PIX desapareceu durante a finalizacao da falha.');
+          }
+        } else {
+          updated = await this.prisma.messageDispatch.update({
+            where: { id: dispatch.id },
+            data: failureData,
+            include: { client: true, whatsAppConnection: true },
+          });
+        }
 
-        return this.presentPixSendResult(updated, false);
+        return this.presentPixSendResult(updated ?? dispatch, false);
       } catch (persistenceError) {
         if (remoteOutcomeUnknown) {
           return this.presentPixSendResult(
@@ -1430,6 +1546,8 @@ export class WhatsAppService {
         }
         throw persistenceError;
       }
+    } finally {
+      if (providerAttemptHeartbeat) clearInterval(providerAttemptHeartbeat);
     }
   }
 
@@ -1489,7 +1607,14 @@ export class WhatsAppService {
     const scope = this.chatPixDispatchScope(conversation.id, paymentIntentId);
 
     const resolved = await this.prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      const [activityLock] = await tx.$queryRaw<Array<{ acquired: boolean }>>`
+        SELECT pg_try_advisory_xact_lock(hashtextextended(${scope}, 0)) AS acquired
+      `;
+      if (!activityLock?.acquired) {
+        throw new ConflictException(
+          'Envio ainda esta ativo no provider. Aguarde a conclusao antes de resolver.',
+        );
+      }
       const dispatch = await tx.messageDispatch.findUnique({ where: { id: dispatchId } });
       if (!dispatch || !dispatch.requestId.startsWith(scope)) {
         throw new NotFoundException('Envio PIX da conversa nao encontrado.');
@@ -1497,14 +1622,10 @@ export class WhatsAppService {
 
       const isRemoteUnknown =
         dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode;
-      const isAbandonedPending =
-        (dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING') &&
-        Date.now() - dispatch.updatedAt.getTime() >= chatPixPendingAbandonmentMs;
-      if (!isRemoteUnknown && !isAbandonedPending) {
+      const isUnfinishedAttempt = dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING';
+      if (!isRemoteUnknown && !isUnfinishedAttempt) {
         throw new ConflictException(
-          dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING'
-            ? 'Envio ainda pode estar em processamento. Aguarde antes de resolver.'
-            : 'Somente envio incerto ou PENDING abandonado pode ser resolvido.',
+          'Somente envio remoto incerto ou tentativa sem atividade pode ser resolvido.',
         );
       }
 
@@ -9503,6 +9624,40 @@ export class WhatsAppService {
     return `chat-pix:${conversationId}:${paymentIntentId}:`;
   }
 
+  private chatPixProviderAttemptCode(attemptId: string) {
+    return `${chatPixProviderAttemptCodePrefix}${attemptId}`;
+  }
+
+  private chatPixProviderAttemptMessage(attemptId: string, heartbeatAt = new Date()) {
+    return JSON.stringify({
+      kind: 'CHAT_PIX_PROVIDER_ATTEMPT',
+      attemptId,
+      heartbeatAt: heartbeatAt.toISOString(),
+      leaseExpiresAt: new Date(heartbeatAt.getTime() + chatPixProviderAttemptLeaseMs).toISOString(),
+      advisoryLockRequired: true,
+    });
+  }
+
+  private startChatPixProviderAttemptHeartbeat(dispatchId: string, attemptId: string) {
+    const attemptCode = this.chatPixProviderAttemptCode(attemptId);
+    const heartbeat = () =>
+      this.prisma.messageDispatch
+        .updateMany({
+          where: { id: dispatchId, status: 'PROCESSING', errorCode: attemptCode },
+          data: { errorMessage: this.chatPixProviderAttemptMessage(attemptId) },
+        })
+        .catch((error: unknown) => {
+          this.logger.warn(
+            `Falha no heartbeat da tentativa PIX ${attemptId}: ${this.sanitizeError(error)}`,
+          );
+        });
+    const timer = setInterval(() => {
+      void heartbeat();
+    }, chatPixProviderAttemptHeartbeatMs);
+    timer.unref();
+    return timer;
+  }
+
   private parseChatPixResendAuthorization(
     encrypted: string,
     expected: Pick<
@@ -9556,12 +9711,10 @@ export class WhatsAppService {
       | 'sentAt'
     >,
   ) {
-    const pendingAbandoned =
-      (dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING') &&
-      Date.now() - dispatch.updatedAt.getTime() >= chatPixPendingAbandonmentMs;
+    const unfinishedAttempt = dispatch.status === 'PENDING' || dispatch.status === 'PROCESSING';
     const uncertain =
       (dispatch.status === 'FAILED' && dispatch.errorCode === chatPixRemoteOutcomeUnknownCode) ||
-      pendingAbandoned;
+      unfinishedAttempt;
     const blocking =
       dispatch.status === 'PENDING' ||
       dispatch.status === 'PROCESSING' ||
@@ -9578,7 +9731,7 @@ export class WhatsAppService {
       updatedAt: dispatch.updatedAt.toISOString(),
       sentAt: dispatch.sentAt?.toISOString() ?? null,
       uncertain,
-      pendingAbandoned,
+      pendingAbandoned: false,
       blocking,
       canResolve: uncertain,
       canResend:

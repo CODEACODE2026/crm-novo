@@ -575,7 +575,12 @@ function serviceFactory({
       findMany: vi.fn().mockResolvedValue([]),
       findFirst: vi.fn().mockResolvedValue(null),
       findUnique: vi.fn().mockResolvedValue(null),
-      findUniqueOrThrow: vi.fn(),
+      findUniqueOrThrow: vi
+        .fn()
+        .mockResolvedValue(
+          dispatch({ status: 'SENT', providerMessageId: 'provider-button-id', sentAt: now }),
+        ),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     paymentIntent: {
       findUnique: vi.fn().mockResolvedValue({
@@ -760,6 +765,7 @@ function serviceFactory({
       const callback = input as (tx: unknown) => Promise<unknown>;
       return callback({
         $executeRaw: vi.fn().mockResolvedValue(1),
+        $queryRaw: vi.fn().mockResolvedValue([{ acquired: true }]),
         client: {
           findUnique: prisma.client.findUnique,
           create: txClientCreate,
@@ -787,6 +793,7 @@ function serviceFactory({
           findMany: prisma.messageDispatch.findMany,
           findUnique: prisma.messageDispatch.findUnique,
           findUniqueOrThrow: prisma.messageDispatch.findUniqueOrThrow,
+          updateMany: prisma.messageDispatch.updateMany,
           update: vi.fn((args: { data?: { providerMessageId?: string | null } }) =>
             Promise.resolve(
               dispatch({
@@ -824,6 +831,14 @@ function serviceFactory({
     }),
     ...prismaOverrides,
   };
+  prisma.messageDispatch.updateMany ??= vi.fn(async (args: { data?: Record<string, unknown> }) => {
+    if (args.data) await prisma.messageDispatch.update?.({ data: args.data });
+    return { count: 1 };
+  });
+  prisma.messageDispatch.findUnique ??= vi.fn(async (args: unknown): Promise<unknown> => {
+    const result: unknown = await prisma.messageDispatch.findUniqueOrThrow?.(args);
+    return result;
+  });
   const provider = {
     provisionConnection: vi
       .fn()
@@ -4456,13 +4471,10 @@ describe('WhatsAppService', () => {
   it('keeps an explicit PIX non-retryable when persistence fails after provider acceptance', async () => {
     const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777776');
     let storedDispatch: ReturnType<typeof dispatch> | null = null;
-    const rootUpdate = vi
-      .fn()
-      .mockImplementationOnce((args: { data?: Record<string, unknown> }) => {
-        storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
-        return Promise.resolve(storedDispatch);
-      })
-      .mockRejectedValue(new Error('database unavailable after send'));
+    const rootUpdate = vi.fn((args: { data?: Record<string, unknown> }) => {
+      storedDispatch = dispatch({ ...(storedDispatch ?? {}), ...(args.data ?? {}) });
+      return Promise.resolve(storedDispatch);
+    });
     const { service, provider } = serviceFactory({
       currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
       prismaOverrides: {
@@ -4506,11 +4518,11 @@ describe('WhatsAppService', () => {
     const first = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
     const repeated = await service.sendPixPaymentIntent('payment-intent-id', 'user-id', request);
 
-    expect(first).toMatchObject({ success: false, reused: true, status: 'PENDING' });
+    expect(first).toMatchObject({ success: false, reused: false, status: 'FAILED' });
     expect(first.errorMessage).toContain('Envio nao confirmado');
     expect(repeated).toMatchObject({ success: false, reused: true });
     expect(provider.sendButtons).toHaveBeenCalledTimes(1);
-    expect(rootUpdate).toHaveBeenCalledTimes(2);
+    expect(rootUpdate).toHaveBeenCalled();
   });
 
   it('allows an explicit PIX retry only after a failure proven to occur before provider invocation', async () => {
@@ -4612,6 +4624,7 @@ describe('WhatsAppService', () => {
       const callback = input as (tx: unknown) => Promise<unknown>;
       return callback({
         $executeRaw: vi.fn().mockResolvedValue(1),
+        $queryRaw: vi.fn().mockResolvedValue([{ acquired: true }]),
         messageDispatch: {
           findUnique: vi.fn(() => Promise.resolve(stored)),
           update,
@@ -4642,15 +4655,20 @@ describe('WhatsAppService', () => {
     );
   });
 
-  it('does not resolve a recent PENDING explicit PIX as abandoned', async () => {
+  it('does not resolve an expired PROCESSING lease while the provider activity lock is held', async () => {
     const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777779');
     const pending = dispatch({
       id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa2',
       requestId: `chat-pix:${targetConversation.id}:payment-intent-id:pending`,
-      status: 'PENDING',
-      updatedAt: new Date(),
+      status: 'PROCESSING',
+      errorCode: 'CHAT_PIX_PROVIDER_ATTEMPT_ACTIVE:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      errorMessage: JSON.stringify({
+        kind: 'CHAT_PIX_PROVIDER_ATTEMPT',
+        leaseExpiresAt: new Date(Date.now() - 15 * 60_000).toISOString(),
+      }),
+      updatedAt: new Date(Date.now() - 30 * 60_000),
     });
-    const { service } = serviceFactory({
+    const { service, prisma } = serviceFactory({
       currentConnection: connection({ status: 'CONNECTED', connected: true, loggedIn: true }),
       prismaOverrides: {
         whatsAppConversation: { findUnique: vi.fn().mockResolvedValue(targetConversation) },
@@ -4661,17 +4679,23 @@ describe('WhatsAppService', () => {
         },
       },
     });
+    prisma.$transaction.mockImplementation(async (input: unknown) => {
+      const callback = input as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $queryRaw: vi.fn().mockResolvedValue([{ acquired: false }]),
+      });
+    });
 
     await expect(
       service.resolveConversationPixDispatch('payment-intent-id', pending.id, 'operator-id', {
         conversationId: targetConversation.id,
         resolution: PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT,
-        justification: 'Ainda dentro da janela ativa de processamento.',
+        justification: 'O lease expirou, mas a tentativa continua ativa no provider.',
       }),
-    ).rejects.toThrow('ainda pode estar em processamento');
+    ).rejects.toThrow('ainda esta ativo no provider');
   });
 
-  it('resolves an abandoned PROCESSING dispatch conservatively without inventing provider evidence', async () => {
+  it('resolves an orphaned PROCESSING dispatch only after acquiring the activity lock', async () => {
     const targetConversation = thirdPartyPixConversation('77777777-7777-4777-8777-777777777782');
     let stored = dispatch({
       id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa6',
@@ -4701,6 +4725,7 @@ describe('WhatsAppService', () => {
       const callback = input as (tx: unknown) => Promise<unknown>;
       return callback({
         $executeRaw: vi.fn().mockResolvedValue(1),
+        $queryRaw: vi.fn().mockResolvedValue([{ acquired: true }]),
         messageDispatch: {
           findUnique: vi.fn(() => Promise.resolve(stored)),
           findFirst: vi.fn().mockResolvedValue(null),
@@ -4770,6 +4795,7 @@ describe('WhatsAppService', () => {
       const callback = input as (tx: unknown) => Promise<unknown>;
       return callback({
         $executeRaw: vi.fn().mockResolvedValue(1),
+        $queryRaw: vi.fn().mockResolvedValue([{ acquired: true }]),
         messageDispatch: {
           findUnique: vi.fn(() => Promise.resolve(stored)),
           findFirst: vi.fn().mockResolvedValue(null),

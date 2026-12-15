@@ -370,7 +370,8 @@ export function ConversationPixModal({
                   <strong>Envio não confirmado</strong>
                   <p>
                     Verifique a conversa. A ausência no histórico local não comprova ausência de
-                    envio remoto.
+                    envio remoto. Ao registrar, o backend também comprova que nenhuma chamada ao
+                    provider permanece ativa.
                   </p>
                   <label className="field">
                     <span>Resultado verificado</span>
@@ -400,13 +401,6 @@ export function ConversationPixModal({
                     Registrar resolução
                   </button>
                 </div>
-              ) : null}
-              {(preview.lastDispatch?.status === 'PENDING' ||
-                preview.lastDispatch?.status === 'PROCESSING') &&
-              !preview.lastDispatch.pendingAbandoned ? (
-                <p className="form-warning" role="status">
-                  Um envio está em processamento. Aguarde antes de resolver ou tentar novamente.
-                </p>
               ) : null}
               {preview.lastDispatch?.status === 'IGNORED' &&
               preview.lastDispatch.errorCode === 'CHAT_PIX_RESOLVED_CONFIRMED_SENT' ? (

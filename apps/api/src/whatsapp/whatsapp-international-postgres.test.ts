@@ -72,7 +72,7 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     expect(secondAcquired).toBe(true);
   });
 
-  it('serializes uncertain PIX resolution so only one operator can transition the dispatch', async () => {
+  it('serializes uncertain PIX resolution without allowing remote uncertainty to become not-sent', async () => {
     const connection = await createConnection();
     const conversationId = randomUUID();
     const paymentIntentId = randomUUID();
@@ -103,9 +103,9 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
           await tx.messageDispatch.update({
             where: { id: uncertain.id },
             data: {
-              status: 'CANCELED',
-              errorCode: 'CHAT_PIX_RESOLVED_NOT_SENT',
-              errorMessage: 'Nao enviado comprovado em teste isolado',
+              status: 'IGNORED',
+              errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+              errorMessage: 'Enviado comprovado em teste isolado A',
             },
           });
         }
@@ -123,7 +123,7 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
             data: {
               status: 'IGNORED',
               errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
-              errorMessage: 'Enviado comprovado em teste isolado',
+              errorMessage: 'Enviado comprovado em teste isolado B',
             },
           });
         }
@@ -134,10 +134,11 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     const resolved = await prisma.messageDispatch.findUniqueOrThrow({
       where: { id: uncertain.id },
     });
-    expect(['CANCELED', 'IGNORED']).toContain(resolved.status);
+    expect(resolved.status).toBe('IGNORED');
+    expect(resolved.errorCode).toBe('CHAT_PIX_RESOLVED_CONFIRMED_SENT');
   });
 
-  it('keeps an expired attempt blocked while active and rejects a late finalization after resolution', async () => {
+  it('keeps the provider wait outside transactions and rejects late finalization after resolution', async () => {
     const connection = await createConnection();
     const conversationId = randomUUID();
     const paymentIntentId = randomUUID();
@@ -153,74 +154,44 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
         status: 'PROCESSING',
         requestId: `${scope}${randomUUID()}`,
         errorCode: attemptCode,
-        errorMessage: JSON.stringify({
-          attemptId,
-          leaseExpiresAt: new Date(Date.now() - 60_000).toISOString(),
-        }),
+        errorMessage: JSON.stringify({ attemptId, remoteOutcomeMayBeUnknown: true }),
       },
     });
     let releaseProvider!: () => void;
-    let providerLocked!: () => void;
     const release = new Promise<void>((resolve) => {
       releaseProvider = resolve;
     });
-    const locked = new Promise<void>((resolve) => {
-      providerLocked = resolve;
-    });
 
-    const providerAttempt = prisma.$transaction(async (tx) => {
-      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
-      providerLocked();
+    const providerAttempt = (async () => {
+      // Simula uma promessa HTTP ativa: nenhuma transacao ou conexao fica retida neste intervalo.
       await release;
-      const finalized = await tx.messageDispatch.updateMany({
-        where: { id: active.id, status: 'PROCESSING', errorCode: attemptCode },
-        data: { status: 'SENT', providerMessageId: 'provider-proof', sentAt: new Date() },
+      return prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        return tx.messageDispatch.updateMany({
+          where: { id: active.id, status: 'PROCESSING', errorCode: attemptCode },
+          data: { status: 'SENT', providerMessageId: 'late-provider-proof', sentAt: new Date() },
+        });
       });
-      expect(finalized.count).toBe(1);
-    });
-    await locked;
+    })();
 
-    const [activity] = await prisma.$queryRaw<Array<{ acquired: boolean }>>`
-      SELECT pg_try_advisory_xact_lock(hashtextextended(${scope}, 0)) AS acquired
-    `;
-    expect(activity?.acquired).toBe(false);
-    expect(
-      (await prisma.messageDispatch.findUniqueOrThrow({ where: { id: active.id } })).status,
-    ).toBe('PROCESSING');
-    releaseProvider();
-    await providerAttempt;
+    const poolProbes = await Promise.all(
+      Array.from({ length: 8 }, () => prisma.$queryRaw<Array<{ value: number }>>`SELECT 1 AS value`),
+    );
+    expect(poolProbes.every(([row]) => row?.value === 1)).toBe(true);
 
-    const orphanAttemptId = randomUUID();
-    const orphanCode = `CHAT_PIX_PROVIDER_ATTEMPT_ACTIVE:${orphanAttemptId}`;
-    const orphan = await prisma.messageDispatch.create({
-      data: {
-        whatsAppConnectionId: connection.id,
-        phone: '5511988887777',
-        body: 'PIX orfao simulado sem provider',
-        origin: 'MANUAL',
-        status: 'PROCESSING',
-        requestId: `${scope}${randomUUID()}`,
-        errorCode: orphanCode,
-      },
-    });
     await prisma.$transaction(async (tx) => {
-      const [orphanLock] = await tx.$queryRaw<Array<{ acquired: boolean }>>`
-        SELECT pg_try_advisory_xact_lock(hashtextextended(${scope}, 0)) AS acquired
-      `;
-      expect(orphanLock?.acquired).toBe(true);
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
       await tx.messageDispatch.update({
-        where: { id: orphan.id },
-        data: { status: 'CANCELED', errorCode: 'CHAT_PIX_RESOLVED_NOT_SENT' },
+        where: { id: active.id },
+        data: { status: 'IGNORED', errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT' },
       });
     });
-    const lateFinalization = await prisma.messageDispatch.updateMany({
-      where: { id: orphan.id, status: 'PROCESSING', errorCode: orphanCode },
-      data: { status: 'SENT', providerMessageId: 'late-provider-proof', sentAt: new Date() },
-    });
+    releaseProvider();
+    const lateFinalization = await providerAttempt;
     expect(lateFinalization.count).toBe(0);
-    expect(
-      (await prisma.messageDispatch.findUniqueOrThrow({ where: { id: orphan.id } })).status,
-    ).toBe('CANCELED');
+    const resolved = await prisma.messageDispatch.findUniqueOrThrow({ where: { id: active.id } });
+    expect(resolved.status).toBe('IGNORED');
+    expect(resolved.providerMessageId).toBeNull();
   });
 
   it('allows one canonical conversation per connection under concurrent creation', async () => {

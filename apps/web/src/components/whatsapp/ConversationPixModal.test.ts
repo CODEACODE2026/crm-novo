@@ -44,7 +44,9 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('async function resolveUncertainSend()');
     expect(componentSource).toContain('Ainda desconhecido');
     expect(componentSource).toContain('Comprovadamente não enviado');
+    expect(componentSource).toContain('preview.lastDispatch.canResolveNotSent');
     expect(componentSource).toContain('A ausência no histórico local não comprova ausência');
+    expect(componentSource).toContain('perda de conexão mantêm o bloqueio');
     expect(componentSource).toContain('async function authorizeResend()');
     expect(componentSource).toContain('Reenviar PIX');
     expect(componentSource).toContain('resendAuthorization');

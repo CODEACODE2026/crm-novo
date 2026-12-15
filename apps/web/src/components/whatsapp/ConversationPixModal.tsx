@@ -370,8 +370,8 @@ export function ConversationPixModal({
                   <strong>Envio não confirmado</strong>
                   <p>
                     Verifique a conversa. A ausência no histórico local não comprova ausência de
-                    envio remoto. Ao registrar, o backend também comprova que nenhuma chamada ao
-                    provider permanece ativa.
+                    envio remoto. Timeout, reinício ou perda de conexão mantêm o bloqueio até haver
+                    evidência conclusiva.
                   </p>
                   <label className="field">
                     <span>Resultado verificado</span>
@@ -381,7 +381,9 @@ export function ConversationPixModal({
                     >
                       <option value="STILL_UNKNOWN">Ainda desconhecido</option>
                       <option value="CONFIRMED_SENT">Confirmado enviado</option>
-                      <option value="CONFIRMED_NOT_SENT">Comprovadamente não enviado</option>
+                      {preview.lastDispatch.canResolveNotSent ? (
+                        <option value="CONFIRMED_NOT_SENT">Comprovadamente não enviado</option>
+                      ) : null}
                     </select>
                   </label>
                   <label className="field">

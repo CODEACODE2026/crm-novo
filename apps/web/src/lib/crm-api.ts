@@ -347,6 +347,7 @@ export interface PixWhatsAppDispatchState {
   pendingAbandoned: boolean;
   blocking: boolean;
   canResolve: boolean;
+  canResolveNotSent: boolean;
   canResend: boolean;
 }
 

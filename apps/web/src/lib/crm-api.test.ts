@@ -93,8 +93,7 @@ import {
 
 function latestJsonBody(fetchMock: ReturnType<typeof vi.fn>, index = 0) {
   const call = fetchMock.mock.calls[index] as
-    | [RequestInfo | URL, RequestInit | undefined]
-    | undefined;
+    [RequestInfo | URL, RequestInit | undefined] | undefined;
   const body = call?.[1]?.body;
 
   expect(typeof body).toBe('string');

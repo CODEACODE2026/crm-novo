@@ -175,7 +175,10 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     })();
 
     const poolProbes = await Promise.all(
-      Array.from({ length: 8 }, () => prisma.$queryRaw<Array<{ value: number }>>`SELECT 1 AS value`),
+      Array.from(
+        { length: 8 },
+        () => prisma.$queryRaw<Array<{ value: number }>>`SELECT 1 AS value`,
+      ),
     );
     expect(poolProbes.every(([row]) => row?.value === 1)).toBe(true);
 

@@ -4890,16 +4890,11 @@ describe('WhatsAppService', () => {
     });
 
     await expect(
-      service.resolveConversationPixDispatch(
-        'payment-intent-id',
-        legacyPending.id,
-        'operator-id',
-        {
-          conversationId: targetConversation.id,
-          resolution: PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT,
-          justification: 'Registro antigo sem marcador de pre-provider verificavel.',
-        },
-      ),
+      service.resolveConversationPixDispatch('payment-intent-id', legacyPending.id, 'operator-id', {
+        conversationId: targetConversation.id,
+        resolution: PixWhatsAppUncertainResolution.CONFIRMED_NOT_SENT,
+        justification: 'Registro antigo sem marcador de pre-provider verificavel.',
+      }),
     ).rejects.toThrow('Nao ha evidencia remota conclusiva de nao entrega');
     expect(update).not.toHaveBeenCalled();
   });

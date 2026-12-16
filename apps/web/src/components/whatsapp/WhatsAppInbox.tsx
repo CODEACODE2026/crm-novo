@@ -9375,7 +9375,7 @@ function ConversationComposer({
         </div>
         <IconButton
           icon={QrCode}
-          label="Enviar PIX de uma cobrança"
+          label="Abrir opções de cobrança PIX"
           disabled={blocked || pixBlocked || recording || sending}
           onClick={onOpenPix}
         />

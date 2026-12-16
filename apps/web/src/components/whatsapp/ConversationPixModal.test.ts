@@ -23,7 +23,25 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('Titular');
     expect(componentSource).toContain('Destinatário');
     expect(componentSource).not.toContain('updateClient(');
-    expect(componentSource).not.toContain('createManualCharge(');
+  });
+
+  it('creates a manual charge separately from PIX generation and sending', () => {
+    expect(componentSource).toContain('Criar cobrança avulsa');
+    expect(componentSource).toContain('createConversationManualCharge');
+    expect(componentSource).toContain('createManualCharge({');
+    expect(componentSource).toContain('manualChargeIdempotencyKeyRef.current');
+    expect(componentSource).toContain('createReceivablePix(');
+    expect(componentSource).toContain('Cobrança criada e preservada');
+    expect(componentSource).toContain("conversation.client ? 'REGISTERED_CLIENT' : 'GUEST'");
+    expect(componentSource).toContain('Não cria cliente');
+  });
+
+  it('keeps the composer compact and exposes the PIX actions through one permanent button', () => {
+    expect(inboxSource).toContain('label="Abrir opções de cobrança PIX"');
+    expect(componentSource).toContain('Enviar cobrança existente');
+    expect(componentSource).toContain('Criar cobrança avulsa');
+    expect(stylesSource).toContain('.conversation-pix-mode-menu');
+    expect(stylesSource).toContain('.conversation-pix-form-grid');
   });
 
   it('preserves drafts and closes the PIX flow when the selected conversation changes', () => {

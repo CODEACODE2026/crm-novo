@@ -1,12 +1,15 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, QrCode, Search, X } from 'lucide-react';
+import { CheckCircle2, FilePlus2, Loader2, QrCode, ReceiptText, Search, X } from 'lucide-react';
 import {
+  createManualCharge,
   createReceivablePix,
   authorizePaymentIntentWhatsAppResend,
   formatCurrency,
   formatDate,
+  getClient,
+  listFinancialCategories,
   listClientOptions,
   listReceivables,
   previewPaymentIntentWhatsAppForConversation,
@@ -15,6 +18,7 @@ import {
   resolvePaymentIntentWhatsAppDispatch,
   sendPaymentIntentWhatsApp,
   type ClientOption,
+  type FinancialCategory,
   type PaymentIntent,
   type PixWhatsAppConversationPreview,
   type Receivable,
@@ -38,6 +42,24 @@ function pixState(receivable: Receivable) {
   return `PIX ${intent.status.toLowerCase().replaceAll('_', ' ')}`;
 }
 
+type PixModalMode = 'CHOICE' | 'EXISTING' | 'MANUAL';
+type ManualPayerType = 'REGISTERED_CLIENT' | 'GUEST';
+
+function todayInSaoPaulo() {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+  })
+    .formatToParts(new Date())
+    .reduce<Record<string, string>>((result, part) => {
+      result[part.type] = part.value;
+      return result;
+    }, {});
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
 export function ConversationPixModal({
   conversation,
   onClose,
@@ -47,6 +69,7 @@ export function ConversationPixModal({
   onClose: () => void;
   onSent: () => void;
 }) {
+  const [mode, setMode] = useState<PixModalMode>('CHOICE');
   const [search, setSearch] = useState('');
   const [clients, setClients] = useState<ClientOption[]>([]);
   const [selectedClient, setSelectedClient] = useState<ClientOption | null>(null);
@@ -64,8 +87,69 @@ export function ConversationPixModal({
   const [resolutionJustification, setResolutionJustification] = useState('');
   const [resendAuthorization, setResendAuthorization] = useState<string | null>(null);
   const requestIdRef = useRef<string | null>(null);
+  const manualChargeIdempotencyKeyRef = useRef(
+    `chat-manual-charge:${conversation.id}:${crypto.randomUUID()}`,
+  );
+  const manualChargeActionRef = useRef(false);
+  const [categories, setCategories] = useState<FinancialCategory[]>([]);
+  const [payerType, setPayerType] = useState<ManualPayerType>(
+    conversation.client ? 'REGISTERED_CLIENT' : 'GUEST',
+  );
+  const [manualDescription, setManualDescription] = useState('');
+  const [manualAmount, setManualAmount] = useState('');
+  const [manualCategoryId, setManualCategoryId] = useState('');
+  const [manualDueDate, setManualDueDate] = useState(todayInSaoPaulo);
+  const [guestName, setGuestName] = useState(
+    conversation.contactName ?? conversation.displayName ?? '',
+  );
+  const [guestPhone, setGuestPhone] = useState(conversation.phone);
+  const [manualChargeCreated, setManualChargeCreated] = useState(false);
 
   useEffect(() => {
+    if (mode !== 'MANUAL' || categories.length) return;
+    setLoading(true);
+    setError('');
+    void listFinancialCategories()
+      .then((items) => {
+        const eligible = items.filter((category) => category.active && category.type === 'ENTRADA');
+        setCategories(eligible);
+        setManualCategoryId((current) => current || eligible[0]?.id || '');
+      })
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao carregar categorias.'),
+      )
+      .finally(() => setLoading(false));
+  }, [categories.length, mode]);
+
+  useEffect(() => {
+    if (mode !== 'MANUAL' || !conversation.client || selectedClient) return;
+    setLoading(true);
+    setError('');
+    void getClient(conversation.client.id)
+      .then((client) => {
+        setSelectedClient({
+          email: client.email ?? null,
+          id: client.id,
+          name: client.name,
+          phoneCountry: client.phoneCountry ?? null,
+          phoneE164: client.phoneE164 ?? null,
+          phoneNormalized: client.phoneNormalized,
+          preferredPixProvider: client.preferredPixProvider ?? null,
+          reference: client.reference,
+        });
+        setSearch(client.name);
+      })
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao carregar cliente vinculado.'),
+      )
+      .finally(() => setLoading(false));
+  }, [conversation.client, mode, selectedClient]);
+
+  useEffect(() => {
+    if (mode === 'CHOICE' || (mode === 'MANUAL' && payerType === 'GUEST')) {
+      setClients([]);
+      return;
+    }
     const term = search.trim();
     if (term.length < 2) {
       setClients([]);
@@ -80,7 +164,7 @@ export function ConversationPixModal({
         .finally(() => setLoading(false));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [search]);
+  }, [mode, payerType, search]);
 
   useEffect(() => {
     setReviewing(false);
@@ -107,6 +191,7 @@ export function ConversationPixModal({
     setClients([]);
     setSelectedReceivable(null);
     setReceivables([]);
+    if (mode === 'MANUAL') return;
     setLoading(true);
     setError('');
     try {
@@ -120,7 +205,7 @@ export function ConversationPixModal({
   }
 
   async function preparePix() {
-    if (!selectedReceivable || !selectedClient) return;
+    if (!selectedReceivable) return;
     setLoading(true);
     setError('');
     try {
@@ -139,7 +224,7 @@ export function ConversationPixModal({
       } else {
         next = await createReceivablePix(
           selectedReceivable.id,
-          selectedClient.preferredPixProvider ?? undefined,
+          selectedClient?.preferredPixProvider ?? undefined,
         );
       }
       setIntent(next);
@@ -152,6 +237,61 @@ export function ConversationPixModal({
       setError(cause instanceof Error ? cause.message : 'Não foi possível gerar ou renovar o PIX.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function createConversationManualCharge() {
+    if (manualChargeActionRef.current || loading) return;
+    const amount = Number(manualAmount.replace(',', '.'));
+    const description = manualDescription.trim();
+    if (
+      !description ||
+      !manualCategoryId ||
+      !manualDueDate ||
+      !Number.isFinite(amount) ||
+      amount <= 0
+    ) {
+      setError('Preencha descrição, categoria, valor e vencimento antes de criar.');
+      return;
+    }
+    if (payerType === 'REGISTERED_CLIENT' && !selectedClient) {
+      setError('Selecione um cliente cadastrado para continuar.');
+      return;
+    }
+    if (payerType === 'GUEST' && (guestName.trim().length < 2 || guestPhone.trim().length < 8)) {
+      setError('Informe nome e telefone válidos para o pagador avulso.');
+      return;
+    }
+
+    manualChargeActionRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const receivable = await createManualCharge({
+        amount,
+        categoryId: manualCategoryId,
+        description,
+        dueDate: manualDueDate,
+        idempotencyKey: manualChargeIdempotencyKeyRef.current,
+        payerType,
+        ...(payerType === 'REGISTERED_CLIENT'
+          ? { clientId: selectedClient!.id }
+          : { payerName: guestName.trim(), payerPhone: guestPhone.trim() }),
+      });
+      setSelectedReceivable(receivable);
+      setIntent(currentPix(receivable));
+      setManualChargeCreated(true);
+      setPreview(null);
+      setReviewing(false);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'Não foi possível criar a cobrança. Tente novamente para recuperar a mesma cobrança.',
+      );
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
     }
   }
 
@@ -254,18 +394,106 @@ export function ConversationPixModal({
         </header>
 
         <div className="conversation-pix-modal-content">
-          <label className="field conversation-pix-search">
-            <span>Pesquisar titular da cobrança</span>
-            <div>
-              <Search size={17} />
-              <input
-                value={search}
-                placeholder="Nome, telefone ou código"
-                onChange={(event) => setSearch(event.target.value)}
-              />
+          {mode === 'CHOICE' ? (
+            <div className="conversation-pix-mode-menu" aria-label="Escolha o fluxo PIX">
+              <button type="button" onClick={() => setMode('EXISTING')}>
+                <ReceiptText size={21} />
+                <span>
+                  <strong>Enviar cobrança existente</strong>
+                  <small>Pesquise um cliente e reutilize uma cobrança pendente.</small>
+                </span>
+              </button>
+              <button type="button" onClick={() => setMode('MANUAL')}>
+                <FilePlus2 size={21} />
+                <span>
+                  <strong>Criar cobrança avulsa</strong>
+                  <small>Crie, gere o PIX e envie sem sair da conversa.</small>
+                </span>
+              </button>
             </div>
-          </label>
-          {clients.length ? (
+          ) : null}
+
+          {mode !== 'CHOICE' && !manualChargeCreated ? (
+            <button
+              className="conversation-pix-back"
+              type="button"
+              onClick={() => setMode('CHOICE')}
+            >
+              Voltar às opções
+            </button>
+          ) : null}
+
+          {mode === 'MANUAL' && !manualChargeCreated ? (
+            <div className="conversation-pix-manual-form">
+              <div className="conversation-pix-stepper" aria-label="Etapas da cobrança avulsa">
+                <strong>1. Criar cobrança</strong>
+                <span>2. Gerar PIX</span>
+                <span>3. Revisar e enviar</span>
+              </div>
+              <fieldset className="conversation-pix-payer-choice">
+                <legend>Pagador</legend>
+                <label className={payerType === 'REGISTERED_CLIENT' ? 'active' : ''}>
+                  <input
+                    checked={payerType === 'REGISTERED_CLIENT'}
+                    name="conversation-pix-payer"
+                    type="radio"
+                    onChange={() => setPayerType('REGISTERED_CLIENT')}
+                  />
+                  Cliente cadastrado
+                </label>
+                <label className={payerType === 'GUEST' ? 'active' : ''}>
+                  <input
+                    checked={payerType === 'GUEST'}
+                    name="conversation-pix-payer"
+                    type="radio"
+                    onChange={() => setPayerType('GUEST')}
+                  />
+                  <span>
+                    Contato avulso
+                    <small>Não cria cliente automaticamente.</small>
+                  </span>
+                </label>
+              </fieldset>
+              {payerType === 'GUEST' ? (
+                <div className="conversation-pix-form-grid">
+                  <label className="field">
+                    <span>Nome do pagador</span>
+                    <input
+                      value={guestName}
+                      onChange={(event) => setGuestName(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Telefone do pagador</span>
+                    <input
+                      inputMode="tel"
+                      value={guestPhone}
+                      onChange={(event) => setGuestPhone(event.target.value)}
+                    />
+                  </label>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {mode === 'EXISTING' ||
+          (mode === 'MANUAL' && payerType === 'REGISTERED_CLIENT' && !manualChargeCreated) ? (
+            <label className="field conversation-pix-search">
+              <span>
+                {mode === 'MANUAL' ? 'Cliente da cobrança' : 'Pesquisar titular da cobrança'}
+              </span>
+              <div>
+                <Search size={17} />
+                <input
+                  value={search}
+                  placeholder="Nome, telefone ou código"
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </div>
+            </label>
+          ) : null}
+          {clients.length &&
+          (mode === 'EXISTING' || (mode === 'MANUAL' && payerType === 'REGISTERED_CLIENT')) ? (
             <div className="conversation-pix-client-results" role="listbox">
               {clients.map((client) => (
                 <button key={client.id} type="button" onClick={() => void selectClient(client)}>
@@ -278,7 +506,9 @@ export function ConversationPixModal({
             </div>
           ) : null}
 
-          {selectedClient ? (
+          {selectedClient &&
+          mode !== 'CHOICE' &&
+          (mode === 'EXISTING' || payerType === 'REGISTERED_CLIENT') ? (
             <p className="conversation-pix-holder">
               <span>Titular</span>
               <strong>{selectedClient.name}</strong>
@@ -286,7 +516,7 @@ export function ConversationPixModal({
             </p>
           ) : null}
 
-          {selectedClient ? (
+          {selectedClient && mode === 'EXISTING' ? (
             <div className="conversation-pix-receivables">
               <span>Cobranças pendentes</span>
               {eligibleReceivables.length ? (
@@ -313,7 +543,95 @@ export function ConversationPixModal({
             </div>
           ) : null}
 
-          {selectedReceivable ? (
+          {mode === 'MANUAL' && !manualChargeCreated ? (
+            <div className="conversation-pix-form-grid">
+              <label className="field conversation-pix-form-wide">
+                <span>Descrição</span>
+                <input
+                  maxLength={160}
+                  value={manualDescription}
+                  onChange={(event) => setManualDescription(event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Categoria</span>
+                <select
+                  value={manualCategoryId}
+                  onChange={(event) => setManualCategoryId(event.target.value)}
+                >
+                  <option value="">Selecione</option>
+                  {categories.map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {category.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Valor em reais</span>
+                <input
+                  inputMode="decimal"
+                  min="0.01"
+                  step="0.01"
+                  type="number"
+                  value={manualAmount}
+                  onChange={(event) => setManualAmount(event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Vencimento</span>
+                <input
+                  min={todayInSaoPaulo()}
+                  type="date"
+                  value={manualDueDate}
+                  onChange={(event) => setManualDueDate(event.target.value)}
+                />
+              </label>
+              <div className="conversation-pix-recipient">
+                <span>Destinatário da conversa</span>
+                <strong>{conversation.displayName}</strong>
+                <small>{conversation.phone}</small>
+              </div>
+              <button
+                className="primary-button conversation-pix-form-wide"
+                type="button"
+                disabled={loading}
+                onClick={() => void createConversationManualCharge()}
+              >
+                {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />} Criar
+                cobrança
+              </button>
+            </div>
+          ) : null}
+
+          {mode === 'MANUAL' && manualChargeCreated && selectedReceivable ? (
+            <div className="conversation-pix-created-summary">
+              <div className="conversation-pix-stepper active-second">
+                <strong>1. Cobrança criada</strong>
+                <strong>2. Gerar PIX</strong>
+                <span>3. Revisar e enviar</span>
+              </div>
+              <p className="form-success">
+                Cobrança criada e preservada. Fechar este modal não cancela nem duplica o recebível.
+              </p>
+              <dl>
+                <div>
+                  <dt>Descrição</dt>
+                  <dd>{selectedReceivable.description}</dd>
+                </div>
+                <div>
+                  <dt>Valor</dt>
+                  <dd>{formatCurrency(selectedReceivable.amount)}</dd>
+                </div>
+                <div>
+                  <dt>Vencimento</dt>
+                  <dd>{formatDate(selectedReceivable.dueDate)}</dd>
+                </div>
+              </dl>
+            </div>
+          ) : null}
+
+          {selectedReceivable && mode !== 'CHOICE' ? (
             <div className="conversation-pix-actions">
               {!intent ? (
                 <button

@@ -1,9 +1,27 @@
-import { IsBoolean, IsInt, IsOptional, IsString, Matches, Max, Min } from 'class-validator';
+import {
+  IsBoolean,
+  IsDateString,
+  IsInt,
+  IsOptional,
+  IsString,
+  IsUUID,
+  Matches,
+  Max,
+  Min,
+} from 'class-validator';
 
 export class UpdateRecoveryAutomationSettingsDto {
   @IsOptional()
   @IsBoolean()
   enabled?: boolean;
+
+  @IsOptional()
+  @IsUUID('4')
+  canaryDispatchId?: string | null;
+
+  @IsOptional()
+  @IsDateString({ strict: true })
+  canaryExpiresAt?: string | null;
 
   @IsOptional()
   @IsString()

@@ -45,6 +45,9 @@ import { ListWhatsAppPendingContactsDto } from './dto/list-whatsapp-pending-cont
 import { SearchWhatsAppMessagesDto } from './dto/search-whatsapp-messages.dto';
 import { SendWhatsAppConversationMessageDto } from './dto/send-whatsapp-conversation-message.dto';
 import { SendWhatsAppMessageDto } from './dto/send-whatsapp-message.dto';
+import { SendPaymentIntentWhatsAppDto } from './dto/send-payment-intent-whatsapp.dto';
+import { ResolvePixWhatsAppDispatchDto } from './dto/resolve-pix-whatsapp-dispatch.dto';
+import { AuthorizePixWhatsAppResendDto } from './dto/authorize-pix-whatsapp-resend.dto';
 import { SendWhatsAppSavedStickerDto } from './dto/send-whatsapp-saved-sticker.dto';
 import { SetWhatsAppConversationLabelsDto } from './dto/set-whatsapp-conversation-labels.dto';
 import { SetWhatsAppConversationPresenceDto } from './dto/set-whatsapp-conversation-presence.dto';
@@ -56,6 +59,9 @@ import { WhatsAppMessageContextDto } from './dto/whatsapp-message-context.dto';
 import { CreateWhatsAppAttendanceCategoryDto } from './dto/create-whatsapp-attendance-category.dto';
 import { ListWhatsAppAttendancesDto } from './dto/list-whatsapp-attendances.dto';
 import { ResolveWhatsAppAttendanceDto } from './dto/resolve-whatsapp-attendance.dto';
+import { ReconcileWhatsAppConversationContinuityDto } from './dto/reconcile-whatsapp-conversation-continuity.dto';
+import { PrepareWhatsAppConversationSuccessorsDto } from './dto/prepare-whatsapp-conversation-successors.dto';
+import { CancelWhatsAppConversationPreparationDto } from './dto/cancel-whatsapp-conversation-preparation.dto';
 import { UpdateWhatsAppAttendanceCategoryDto } from './dto/update-whatsapp-attendance-category.dto';
 import { WhatsAppAttendanceService } from './whatsapp-attendance.service';
 import { WhatsAppAttendanceAnalyticsService } from './whatsapp-attendance-analytics.service';
@@ -109,6 +115,16 @@ export class WhatsAppController {
   @Get('connections')
   listConnections() {
     return this.whatsAppService.listUsableConnections();
+  }
+
+  @Get('connections/business-identities/diagnostic')
+  diagnoseBusinessIdentities() {
+    return this.whatsAppService.diagnoseBusinessIdentities();
+  }
+
+  @Post('connections/:connectionId/business-identity/refresh')
+  refreshBusinessIdentity(@Param('connectionId', new ParseUUIDPipe()) connectionId: string) {
+    return this.whatsAppService.refreshBusinessIdentity(connectionId);
   }
 
   @Get('auto-replies')
@@ -291,6 +307,30 @@ export class WhatsAppController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.whatsAppService.startConversation(dto, request.user.id);
+  }
+
+  @Post('conversation-continuities/reconcile')
+  reconcileConversationContinuities(
+    @Body() dto: ReconcileWhatsAppConversationContinuityDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.reconcileConversationContinuities(dto, request.user.id);
+  }
+
+  @Post('conversation-successor-preparations/prepare')
+  prepareConversationSuccessors(
+    @Body() dto: PrepareWhatsAppConversationSuccessorsDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.prepareConversationSuccessors(dto, request.user.id);
+  }
+
+  @Post('conversation-successor-preparations/:id/cancel')
+  cancelConversationSuccessorPreparation(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Body() dto: CancelWhatsAppConversationPreparationDto,
+  ) {
+    return this.whatsAppService.cancelConversationSuccessorPreparation(id, dto.reason);
   }
 
   @Get('conversations/:id/messages')
@@ -590,9 +630,51 @@ export class WhatsAppController {
 export class PaymentIntentWhatsAppController {
   constructor(@Inject(WhatsAppService) private readonly whatsAppService: WhatsAppService) {}
 
+  @Get(':id/whatsapp-preview')
+  previewPixWhatsApp(
+    @Param('id') id: string,
+    @Query('conversationId', new ParseUUIDPipe()) conversationId: string,
+  ) {
+    return this.whatsAppService.previewPixPaymentIntentForConversation(id, conversationId);
+  }
+
   @Post(':id/send-whatsapp')
-  sendPixWhatsApp(@Param('id') id: string, @Req() request: AuthenticatedRequest) {
-    return this.whatsAppService.sendPixPaymentIntent(id, request.user.id);
+  sendPixWhatsApp(
+    @Param('id') id: string,
+    @Body() dto: SendPaymentIntentWhatsAppDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.sendPixPaymentIntent(id, request.user.id, dto);
+  }
+
+  @Post(':id/whatsapp-dispatches/:dispatchId/resolve')
+  resolvePixWhatsAppDispatch(
+    @Param('id') id: string,
+    @Param('dispatchId', new ParseUUIDPipe()) dispatchId: string,
+    @Body() dto: ResolvePixWhatsAppDispatchDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.resolveConversationPixDispatch(
+      id,
+      dispatchId,
+      request.user.id,
+      dto,
+    );
+  }
+
+  @Post(':id/whatsapp-dispatches/:dispatchId/authorize-resend')
+  authorizePixWhatsAppResend(
+    @Param('id') id: string,
+    @Param('dispatchId', new ParseUUIDPipe()) dispatchId: string,
+    @Body() dto: AuthorizePixWhatsAppResendDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.whatsAppService.authorizeConversationPixResend(
+      id,
+      dispatchId,
+      request.user.id,
+      dto,
+    );
   }
 }
 

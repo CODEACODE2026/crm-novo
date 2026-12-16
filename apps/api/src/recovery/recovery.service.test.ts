@@ -5,7 +5,6 @@
 /* eslint-disable @typescript-eslint/no-unsafe-return */
 /* eslint-disable @typescript-eslint/require-await */
 /* eslint-disable @typescript-eslint/no-base-to-string */
-/* eslint-disable @typescript-eslint/no-unnecessary-type-assertion */
 import { randomUUID } from 'node:crypto';
 
 import { Prisma, PrismaClient } from '@prisma/client';
@@ -97,6 +96,7 @@ function createService(
     receivables?: Array<ReturnType<typeof receivable>>;
     provider?: { sendText: ReturnType<typeof vi.fn> };
     settings?: Partial<Record<string, unknown>>;
+    preparedSuccessorGuard?: { assertAutomatedOutboundAllowed: ReturnType<typeof vi.fn> };
   } = {},
 ) {
   const templates: Array<Record<string, unknown>> = [
@@ -150,6 +150,9 @@ function createService(
     id: 'recovery-settings-1',
     scope: 'global',
     enabled: false,
+    activationCutoffAt: new Date('2026-01-01T00:00:00.000Z'),
+    canaryDispatchId: null,
+    canaryExpiresAt: null,
     sendTime: '09:00',
     timezone: 'America/Sao_Paulo',
     sendIntervalSeconds: 8,
@@ -175,6 +178,7 @@ function createService(
     createdAt: new Date('2026-01-01T00:00:00.000Z'),
   };
   let id = 1;
+  let transactionTail = Promise.resolve();
   const nextId = (prefix: string) => `${prefix}-${id++}`;
   const includeCampaign = (campaign: Record<string, unknown>) => {
     const campaignReceivable = receivables.find((item) => item.id === campaign.receivableId)!;
@@ -254,9 +258,13 @@ function createService(
         async ({ where }) =>
           receivables.find(
             (item) =>
+              (!where.id || item.id === where.id) &&
               (!where.clientId || item.clientId === where.clientId) &&
               (!where.purpose || item.purpose === where.purpose) &&
-              (!where.status || item.status === where.status),
+              (!where.status || item.status === where.status) &&
+              (!where.dueDate?.lt || item.dueDate < where.dueDate.lt) &&
+              (!where.clientReference?.status?.in ||
+                where.clientReference.status.in.includes(item.clientReference.status)),
           ) ?? null,
       ),
     },
@@ -273,6 +281,9 @@ function createService(
         return recoverySettings;
       }),
     },
+    recoveryActivationPolicyEvent: {
+      create: vi.fn(async ({ data }) => ({ id: nextId('policy-event'), ...data })),
+    },
     whatsAppConnection: {
       findFirst: vi.fn(async () => connection),
     },
@@ -285,7 +296,8 @@ function createService(
           campaigns.find((campaign) => {
             if (where.receivableId && campaign.receivableId !== where.receivableId) return false;
             if (where.clientId && campaign.clientId !== where.clientId) return false;
-            return campaign.status === where.status;
+            if (where.status && campaign.status !== where.status) return false;
+            return true;
           }) ?? null,
       ),
       findMany: vi.fn(async ({ where }) =>
@@ -393,13 +405,21 @@ function createService(
       findMany: vi.fn(async ({ where, take }) =>
         dispatches
           .filter((dispatch) => {
+            if (where.id && dispatch.id !== where.id) return false;
             if (dispatch.origin !== where.origin) return false;
             if (!where.status.in.includes(dispatch.status)) return false;
             if (Number(dispatch.attempts) >= where.attempts.lt) return false;
             const scheduledFor = dispatch.scheduledFor as Date;
+            const createdAt = dispatch.createdAt as Date;
             const nextAttemptAt = dispatch.nextAttemptAt as Date | null;
 
+            if (where.createdAt?.gt && createdAt <= where.createdAt.gt) {
+              return false;
+            }
             if (where.scheduledFor?.lte && scheduledFor > where.scheduledFor.lte) {
+              return false;
+            }
+            if (where.scheduledFor?.gt && scheduledFor <= where.scheduledFor.gt) {
               return false;
             }
             if (where.OR && nextAttemptAt && nextAttemptAt > where.OR[1].nextAttemptAt.lte) {
@@ -421,12 +441,18 @@ function createService(
         let count = 0;
         for (const dispatch of dispatches) {
           const status = dispatch.status as string;
+          const acceptedStatuses = where.status?.in ?? [where.status];
           if (
             (!where.id || dispatch.id === where.id) &&
             (!where.recoveryCampaignId ||
               dispatch.recoveryCampaignId === where.recoveryCampaignId) &&
             dispatch.origin === where.origin &&
-            where.status.in.includes(status) &&
+            acceptedStatuses.includes(status) &&
+            (!where.attempts?.gt || Number(dispatch.attempts) > where.attempts.gt) &&
+            (!where.createdAt?.gt || (dispatch.createdAt as Date) > where.createdAt.gt) &&
+            (!where.scheduledFor?.gt || (dispatch.scheduledFor as Date) > where.scheduledFor.gt) &&
+            (!where.scheduledFor?.lte ||
+              (dispatch.scheduledFor as Date) <= where.scheduledFor.lte) &&
             !(where.AND?.[0]?.OR?.[1]?.errorCode?.notIn as string[] | undefined)?.includes(
               String(dispatch.errorCode),
             )
@@ -435,6 +461,9 @@ function createService(
             Object.assign(dispatch, rest);
             if (attempts?.increment) {
               dispatch.attempts = Number(dispatch.attempts) + attempts.increment;
+            }
+            if (attempts?.decrement) {
+              dispatch.attempts = Number(dispatch.attempts) - attempts.decrement;
             }
             count += 1;
           }
@@ -481,11 +510,24 @@ function createService(
           ) ?? null,
       ),
     },
-    $transaction: vi.fn(async (input) => (Array.isArray(input) ? Promise.all(input) : input(tx))),
+    $queryRaw: vi.fn().mockResolvedValue([]),
+    $transaction: vi.fn(async (input) => {
+      if (Array.isArray(input)) return Promise.all(input);
+
+      const run = transactionTail.then(() => input(tx));
+      transactionTail = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    }),
   };
 
   const provider = input.provider ?? {
     sendText: vi.fn().mockResolvedValue({ providerMessageId: 'msg-1' }),
+  };
+  const preparedSuccessorGuard = input.preparedSuccessorGuard ?? {
+    assertAutomatedOutboundAllowed: vi.fn().mockResolvedValue(undefined),
   };
   const service = new RecoveryService(
     tx as never,
@@ -493,6 +535,7 @@ function createService(
     { decrypt: vi.fn(() => 'instance-token') } as never,
     { get: vi.fn((key: string) => (key === 'RECOVERY_SEND_HOUR' ? '9' : undefined)) } as never,
     new BillingTemplateRenderer(),
+    preparedSuccessorGuard as never,
   );
 
   return {
@@ -510,6 +553,305 @@ function createService(
 }
 
 describe('RecoveryService', () => {
+  it('permanently blocks pre-cutoff dispatches even when they are scheduled for the future', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date('2026-09-21T00:00:00.000Z');
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(
+      dispatches.some((dispatch) => (dispatch.scheduledFor as Date) > settings.activationCutoffAt),
+    ).toBe(true);
+    expect(dispatches.every((dispatch) => dispatch.status === 'SCHEDULED')).toBe(true);
+    expect(dispatches.every((dispatch) => dispatch.attempts === 0)).toBe(true);
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('keeps the creation-time cutoff strict at the exact boundary', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date(dispatches[0]!.createdAt as Date);
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(provider.sendText).not.toHaveBeenCalled();
+    expect(dispatches.every((dispatch) => dispatch.attempts === 0)).toBe(true);
+    vi.useRealTimers();
+  });
+
+  it('allows dispatches legitimately created after the persisted cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service } = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+    });
+    await service.reconcile();
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(2);
+    expect(
+      dispatches
+        .filter((dispatch) => dispatch.status === 'SENT')
+        .every((dispatch) => (dispatch.createdAt as Date) > new Date('2026-09-19T12:00:00.000Z')),
+    ).toBe(true);
+    expect(provider.sendText).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it('allows retries only when the original dispatch was created after the cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const cutoff = new Date('2026-09-19T12:00:00.000Z');
+    const { dispatches, provider, service } = createService({
+      settings: { enabled: true, activationCutoffAt: cutoff },
+    });
+    await service.reconcile();
+    Object.assign(dispatches[2]!, {
+      status: 'FAILED',
+      attempts: 1,
+      nextAttemptAt: new Date('2026-10-20T11:00:00.000Z'),
+    });
+    Object.assign(dispatches[3]!, {
+      status: 'FAILED',
+      attempts: 1,
+      createdAt: cutoff,
+      nextAttemptAt: new Date('2026-10-20T11:00:00.000Z'),
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches[2]).toMatchObject({ status: 'SENT', attempts: 2 });
+    expect(dispatches[3]).toMatchObject({ status: 'FAILED', attempts: 1 });
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('rechecks createdAt atomically during acquisition', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, tx } = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+    });
+    await service.reconcile();
+    const findCandidates = tx.messageDispatch.findMany.getMockImplementation()!;
+    tx.messageDispatch.findMany.mockImplementationOnce(async (args) => {
+      const candidates = await findCandidates(args);
+      dispatches[2]!.createdAt = new Date('2026-09-19T12:00:00.000Z');
+      return candidates;
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(dispatches[2]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('rechecks createdAt immediately before provider.sendText', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const state = { dispatches: null as Array<Record<string, unknown>> | null };
+    const preparedSuccessorGuard = {
+      assertAutomatedOutboundAllowed: vi.fn().mockImplementation(async () => {
+        state.dispatches![2]!.createdAt = new Date('2026-09-19T12:00:00.000Z');
+      }),
+    };
+    const created = createService({
+      settings: {
+        enabled: true,
+        activationCutoffAt: new Date('2026-09-19T12:00:00.000Z'),
+      },
+      preparedSuccessorGuard,
+    });
+    state.dispatches = created.dispatches;
+    await created.service.reconcile();
+
+    await created.service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, {
+      automatic: true,
+    });
+
+    expect(created.provider.sendText).not.toHaveBeenCalled();
+    expect(created.dispatches[2]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    vi.useRealTimers();
+  });
+
+  it('does not re-enable or reschedule pre-cutoff dispatches during reconciliation', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, service, settings } = createService();
+    await service.reconcile();
+    const originalSchedule = new Date(dispatches[0]!.scheduledFor as Date);
+    Object.assign(dispatches[0]!, { status: 'FAILED', errorCode: 'PROVIDER_ERROR' });
+    Object.assign(settings, {
+      activationCutoffAt: new Date('2026-09-21T00:00:00.000Z'),
+      day3OffsetDays: 4,
+    });
+
+    await service.reconcile();
+
+    expect(dispatches[0]).toMatchObject({ status: 'FAILED', errorCode: 'PROVIDER_ERROR' });
+    expect(dispatches[0]!.scheduledFor).toEqual(originalSchedule);
+    vi.useRealTimers();
+  });
+
+  it('does not recreate a missing dispatch for a pre-cutoff campaign', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, service, settings, steps } = createService();
+    await service.reconcile();
+    const removed = dispatches.shift()!;
+    const orphanedStep = steps.find((step) => step.dispatchId === removed.id)!;
+    orphanedStep.dispatchId = null;
+    settings.activationCutoffAt = new Date('2026-09-21T00:00:00.000Z');
+
+    await service.reconcile();
+
+    expect(dispatches).toHaveLength(3);
+    expect(orphanedStep.dispatchId).toBeNull();
+    vi.useRealTimers();
+  });
+
+  it('rejects catch-up dispatches scheduled at or before the persisted activation cutoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    settings.activationCutoffAt = new Date(dispatches[0]!.scheduledFor as Date);
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20);
+
+    expect(dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).toHaveBeenCalledTimes(3);
+    vi.useRealTimers();
+  });
+
+  it('allows only the persisted canary dispatch before lock and before provider send', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[1]!.id,
+      canaryExpiresAt: new Date('2026-10-20T12:05:00.000Z'),
+    });
+
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(dispatches[1]).toMatchObject({ status: 'SENT' });
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(1);
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('keeps an expired canary fail-closed without acquiring or sending', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[0]!.id,
+      canaryExpiresAt: new Date('2026-10-20T11:59:59.000Z'),
+    });
+
+    const result = await service.processDue(new Date(), 20, { automatic: true });
+
+    expect(result).toEqual({
+      processed: 0,
+      results: [],
+      skipped: 'RECOVERY_PROCESSING_POLICY_BLOCKED',
+    });
+    expect(dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
+  it('acquires a persisted canary only once under concurrent ticks', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { dispatches, provider, service, settings } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+    Object.assign(settings, {
+      canaryDispatchId: dispatches[0]!.id,
+      canaryExpiresAt: new Date('2026-10-20T12:05:00.000Z'),
+    });
+    const now = new Date('2026-10-20T12:00:00.000Z');
+
+    await Promise.all([
+      service.processDue(now, 20, { automatic: true }),
+      service.processDue(now, 20, { automatic: true }),
+    ]);
+
+    expect(dispatches.filter((dispatch) => dispatch.status === 'SENT')).toHaveLength(1);
+    expect(provider.sendText).toHaveBeenCalledTimes(1);
+    vi.useRealTimers();
+  });
+
+  it('releases the acquired dispatch without sending when policy changes before the remote call', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const state = { settings: null as Record<string, unknown> | null };
+    const preparedSuccessorGuard = {
+      assertAutomatedOutboundAllowed: vi.fn().mockImplementation(async () => {
+        state.settings!.enabled = false;
+      }),
+    };
+    const created = createService({ settings: { enabled: true }, preparedSuccessorGuard });
+    state.settings = created.settings;
+    await created.service.reconcile();
+
+    await created.service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, {
+      automatic: true,
+    });
+
+    expect(created.provider.sendText).not.toHaveBeenCalled();
+    expect(created.dispatches[0]).toMatchObject({ status: 'SCHEDULED', attempts: 0 });
+    vi.useRealTimers();
+  });
+
+  it('rotates and audits the persisted cutoff when Recovery transitions from disabled to enabled', async () => {
+    vi.useFakeTimers();
+    const activatedAt = new Date('2026-09-20T12:00:00.000Z');
+    vi.setSystemTime(activatedAt);
+    const { service, settings, tx } = createService({ settings: { enabled: false } });
+
+    await service.updateSettings({ enabled: true });
+
+    expect(settings.activationCutoffAt).toEqual(activatedAt);
+    expect(tx.recoveryActivationPolicyEvent.create).toHaveBeenCalledWith({
+      data: expect.objectContaining({
+        previousEnabled: false,
+        nextEnabled: true,
+        activationCutoffAt: activatedAt,
+      }),
+    });
+    vi.useRealTimers();
+  });
+
   it.each([
     [
       'canonical international identity',
@@ -545,7 +887,10 @@ describe('RecoveryService', () => {
     const testClient = { ...baseClient };
     const testReference = reference({ client: testClient });
     const testReceivable = receivable({ client: testClient, clientReference: testReference });
-    const { dispatches, provider, service } = createService({ receivables: [testReceivable] });
+    const { dispatches, provider, service } = createService({
+      receivables: [testReceivable],
+      settings: { enabled: true },
+    });
     await service.reconcile();
     expect(dispatches.length).toBeGreaterThan(0);
 
@@ -567,7 +912,10 @@ describe('RecoveryService', () => {
     const testClient = { ...baseClient };
     const testReference = reference({ client: testClient });
     const testReceivable = receivable({ client: testClient, clientReference: testReference });
-    const { dispatches, provider, service, tx } = createService({ receivables: [testReceivable] });
+    const { dispatches, provider, service, tx } = createService({
+      receivables: [testReceivable],
+      settings: { enabled: true },
+    });
     await service.reconcile();
     expect(dispatches.length).toBeGreaterThan(0);
 
@@ -866,6 +1214,99 @@ describe('RecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it('does not restart a completed recovery cycle while the same receivable remains pending', async () => {
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { campaigns, dispatches, provider, service, steps } = createService({
+      settings: { enabled: true },
+    });
+
+    await service.reconcile();
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'));
+
+    expect(provider.sendText).toHaveBeenCalledTimes(4);
+    expect(campaigns).toHaveLength(1);
+    expect(campaigns[0]).toMatchObject({ status: 'CONCLUIDA' });
+    expect(steps.every((step) => step.status === 'SENT')).toBe(true);
+
+    await service.reconcile();
+    await service.reconcile();
+    await service.processDue(new Date('2026-11-20T12:00:00.000Z'));
+
+    expect(campaigns).toHaveLength(1);
+    expect(dispatches).toHaveLength(4);
+    expect(provider.sendText).toHaveBeenCalledTimes(4);
+    vi.useRealTimers();
+  });
+
+  it('serializes concurrent reconciliation and creates one campaign per receivable cycle', async () => {
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const { campaigns, dispatches, service, tx } = createService();
+
+    await Promise.all([service.reconcile(), service.reconcile()]);
+
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(campaigns).toHaveLength(1);
+    expect(dispatches).toHaveLength(4);
+    vi.useRealTimers();
+  });
+
+  it('cancels an accumulated duplicate campaign before any old dispatch can be sent', async () => {
+    vi.setSystemTime(new Date('2026-10-20T12:00:00.000Z'));
+    const { campaigns, dispatches, provider, service, steps } = createService({
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+
+    const originalCampaign = campaigns[0]!;
+    originalCampaign.status = 'CONCLUIDA';
+    originalCampaign.completedAt = new Date();
+    const duplicateCampaignId = 'campaign-legacy-duplicate';
+    campaigns.push({
+      ...originalCampaign,
+      id: duplicateCampaignId,
+      status: 'ATIVA',
+      completedAt: null,
+      createdAt: new Date('2026-10-01T00:00:00.000Z'),
+    });
+
+    for (const originalStep of [...steps]) {
+      const duplicateDispatchId = `dispatch-legacy-${String(originalStep.stepNumber)}`;
+      const originalDispatch = dispatches.find(
+        (dispatch) => dispatch.id === originalStep.dispatchId,
+      )!;
+      steps.push({
+        ...originalStep,
+        id: `step-legacy-${String(originalStep.stepNumber)}`,
+        campaignId: duplicateCampaignId,
+        dispatchId: duplicateDispatchId,
+        status: 'SCHEDULED',
+      });
+      dispatches.push({
+        ...originalDispatch,
+        id: duplicateDispatchId,
+        recoveryCampaignId: duplicateCampaignId,
+        status: 'SCHEDULED',
+        idempotencyKey: `recovery:${baseClient.id}:receivable-1:${duplicateCampaignId}:${String(originalStep.stepNumber)}`,
+        requestId: `recovery:${baseClient.id}:receivable-1:${duplicateCampaignId}:${String(originalStep.stepNumber)}`,
+      });
+    }
+
+    await service.reconcile();
+    await service.processDue(new Date('2026-10-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(campaigns[1]).toMatchObject({
+      status: 'CANCELADA',
+      cancelReason: 'Outra campanha ja representa este ciclo financeiro.',
+    });
+    expect(
+      dispatches
+        .filter((dispatch) => dispatch.recoveryCampaignId === duplicateCampaignId)
+        .every((dispatch) => dispatch.status === 'CANCELED'),
+    ).toBe(true);
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
   it('cancels only future recovery when a receivable is paid and creates a new campaign for next cycle', async () => {
     vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
     const september = receivable({ id: 'rec-september' });
@@ -938,6 +1379,26 @@ describe('RecoveryService', () => {
     vi.useRealTimers();
   });
 
+  it('blocks recovery provider calls when the destination successor is PREPARED', async () => {
+    vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
+    const provider = { sendText: vi.fn() };
+    const preparedSuccessorGuard = {
+      assertAutomatedOutboundAllowed: vi.fn().mockRejectedValue(new Error('prepared successor')),
+    };
+    const { service } = createService({
+      provider,
+      preparedSuccessorGuard,
+      settings: { enabled: true },
+    });
+    await service.reconcile();
+
+    await service.processDue(new Date('2026-09-20T12:00:00.000Z'), 20, { automatic: true });
+
+    expect(preparedSuccessorGuard.assertAutomatedOutboundAllowed).toHaveBeenCalledTimes(1);
+    expect(provider.sendText).not.toHaveBeenCalled();
+    vi.useRealTimers();
+  });
+
   it.each([
     ['timeout after remote acceptance', 'KIRAGO_TIMEOUT'],
     ['socket reset after remote acceptance', 'KIRAGO_UNAVAILABLE'],
@@ -976,6 +1437,7 @@ describe('RecoveryService', () => {
       { decrypt: vi.fn(() => 'instance-token') } as never,
       { get: vi.fn((key: string) => (key === 'RECOVERY_SEND_HOUR' ? '9' : undefined)) } as never,
       new BillingTemplateRenderer(),
+      { assertAutomatedOutboundAllowed: vi.fn().mockResolvedValue(undefined) } as never,
     );
     await Promise.all([
       restartedService.processDue(new Date('2026-09-21T12:00:00.000Z'), 20, {
@@ -1151,6 +1613,7 @@ describe('RecoveryService', () => {
       { decrypt: vi.fn(() => 'instance-token') } as never,
       { get: vi.fn((key: string) => (key === 'RECOVERY_SEND_HOUR' ? '9' : undefined)) } as never,
       new BillingTemplateRenderer(),
+      { assertAutomatedOutboundAllowed: vi.fn().mockResolvedValue(undefined) } as never,
     );
     await Promise.all([
       restartedService.processDue(new Date('2027-01-20T12:00:00.000Z'), 20, {
@@ -1191,15 +1654,19 @@ describe('RecoveryService', () => {
     vi.useRealTimers();
   });
 
-  it('allows manual recovery processing even when settings are disabled', async () => {
+  it('blocks manual recovery processing when settings are disabled', async () => {
     vi.setSystemTime(new Date('2026-09-20T12:00:00.000Z'));
     const { provider, service } = createService({ settings: { enabled: false } });
     await service.reconcile();
 
     const result = await service.processDue(new Date('2026-09-20T12:00:00.000Z'));
 
-    expect(result.processed).toBe(2);
-    expect(provider.sendText).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({
+      processed: 0,
+      results: [],
+      skipped: 'RECOVERY_AUTOMATION_DISABLED',
+    });
+    expect(provider.sendText).not.toHaveBeenCalled();
     vi.useRealTimers();
   });
 
@@ -1403,6 +1870,7 @@ describe.skipIf(process.env.RUN_DATABASE_TESTS !== '1')(
           { decrypt: vi.fn(() => 'instance-token') } as never,
           { get: vi.fn(() => undefined) } as never,
           new BillingTemplateRenderer(),
+          { assertAutomatedOutboundAllowed: vi.fn().mockResolvedValue(undefined) } as never,
         );
 
       await prisma.recoveryAutomationSettings.update({

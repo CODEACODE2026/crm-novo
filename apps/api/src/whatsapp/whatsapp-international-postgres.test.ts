@@ -35,6 +35,168 @@ describe.skipIf(!runDatabaseTests)('international WhatsApp identity persistence'
     await prisma.$disconnect();
   });
 
+  it('serializes equivalent explicit PIX reservations with the PostgreSQL advisory lock', async () => {
+    const scope = `chat-pix:${randomUUID()}:${randomUUID()}:`;
+    let releaseFirst!: () => void;
+    let notifyFirstLocked!: () => void;
+    let notifySecondStarted!: () => void;
+    let secondAcquired = false;
+    const firstLocked = new Promise<void>((resolve) => {
+      notifyFirstLocked = resolve;
+    });
+    const secondStarted = new Promise<void>((resolve) => {
+      notifySecondStarted = resolve;
+    });
+    const release = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const first = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      notifyFirstLocked();
+      await release;
+    });
+    await firstLocked;
+
+    const second = prisma.$transaction(async (tx) => {
+      notifySecondStarted();
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      secondAcquired = true;
+    });
+    await secondStarted;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(secondAcquired).toBe(false);
+
+    releaseFirst();
+    await Promise.all([first, second]);
+    expect(secondAcquired).toBe(true);
+  });
+
+  it('serializes uncertain PIX resolution without allowing remote uncertainty to become not-sent', async () => {
+    const connection = await createConnection();
+    const conversationId = randomUUID();
+    const paymentIntentId = randomUUID();
+    const scope = `chat-pix:${conversationId}:${paymentIntentId}:`;
+    const uncertain = await prisma.messageDispatch.create({
+      data: {
+        whatsAppConnectionId: connection.id,
+        phone: '5511988887777',
+        body: 'PIX simulado sem provider',
+        origin: 'MANUAL',
+        status: 'FAILED',
+        requestId: `${scope}${randomUUID()}`,
+        errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+        errorMessage: 'Resultado remoto incerto',
+      },
+    });
+    let eligibleTransitions = 0;
+
+    await Promise.all([
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        const current = await tx.messageDispatch.findUniqueOrThrow({ where: { id: uncertain.id } });
+        if (
+          current.status === 'FAILED' &&
+          current.errorCode === 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN'
+        ) {
+          eligibleTransitions += 1;
+          await tx.messageDispatch.update({
+            where: { id: uncertain.id },
+            data: {
+              status: 'IGNORED',
+              errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+              errorMessage: 'Enviado comprovado em teste isolado A',
+            },
+          });
+        }
+      }),
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        const current = await tx.messageDispatch.findUniqueOrThrow({ where: { id: uncertain.id } });
+        if (
+          current.status === 'FAILED' &&
+          current.errorCode === 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN'
+        ) {
+          eligibleTransitions += 1;
+          await tx.messageDispatch.update({
+            where: { id: uncertain.id },
+            data: {
+              status: 'IGNORED',
+              errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
+              errorMessage: 'Enviado comprovado em teste isolado B',
+            },
+          });
+        }
+      }),
+    ]);
+
+    expect(eligibleTransitions).toBe(1);
+    const resolved = await prisma.messageDispatch.findUniqueOrThrow({
+      where: { id: uncertain.id },
+    });
+    expect(resolved.status).toBe('IGNORED');
+    expect(resolved.errorCode).toBe('CHAT_PIX_RESOLVED_CONFIRMED_SENT');
+  });
+
+  it('keeps the provider wait outside transactions and rejects late finalization after resolution', async () => {
+    const connection = await createConnection();
+    const conversationId = randomUUID();
+    const paymentIntentId = randomUUID();
+    const scope = `chat-pix:${conversationId}:${paymentIntentId}:`;
+    const attemptId = randomUUID();
+    const attemptCode = `CHAT_PIX_PROVIDER_ATTEMPT_ACTIVE:${attemptId}`;
+    const active = await prisma.messageDispatch.create({
+      data: {
+        whatsAppConnectionId: connection.id,
+        phone: '5511988887777',
+        body: 'PIX simulado sem provider',
+        origin: 'MANUAL',
+        status: 'PROCESSING',
+        requestId: `${scope}${randomUUID()}`,
+        errorCode: attemptCode,
+        errorMessage: JSON.stringify({ attemptId, remoteOutcomeMayBeUnknown: true }),
+      },
+    });
+    let releaseProvider!: () => void;
+    const release = new Promise<void>((resolve) => {
+      releaseProvider = resolve;
+    });
+
+    const providerAttempt = (async () => {
+      // Simula uma promessa HTTP ativa: nenhuma transacao ou conexao fica retida neste intervalo.
+      await release;
+      return prisma.$transaction(async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+        return tx.messageDispatch.updateMany({
+          where: { id: active.id, status: 'PROCESSING', errorCode: attemptCode },
+          data: { status: 'SENT', providerMessageId: 'late-provider-proof', sentAt: new Date() },
+        });
+      });
+    })();
+
+    const poolProbes = await Promise.all(
+      Array.from(
+        { length: 8 },
+        () => prisma.$queryRaw<Array<{ value: number }>>`SELECT 1 AS value`,
+      ),
+    );
+    expect(poolProbes.every(([row]) => row?.value === 1)).toBe(true);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
+      await tx.messageDispatch.update({
+        where: { id: active.id },
+        data: { status: 'IGNORED', errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT' },
+      });
+    });
+    releaseProvider();
+    const lateFinalization = await providerAttempt;
+    expect(lateFinalization.count).toBe(0);
+    const resolved = await prisma.messageDispatch.findUniqueOrThrow({ where: { id: active.id } });
+    expect(resolved.status).toBe('IGNORED');
+    expect(resolved.providerMessageId).toBeNull();
+  });
+
   it('allows one canonical conversation per connection under concurrent creation', async () => {
     const connection = await createConnection();
     const phoneE164 = '+14076390665';

@@ -29,10 +29,70 @@ describe('validateEnv', () => {
     });
   });
 
+  it('keeps successor preparation apply disabled when the flag is absent', () => {
+    expect(
+      validateEnv({ NODE_ENV: 'test' }).WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED,
+    ).toBeUndefined();
+  });
+
+  it.each(['true', 'false'])('accepts WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED=%s', (value) => {
+    expect(validateEnv({ WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED: value })).toMatchObject({
+      WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED: value,
+    });
+  });
+
+  it.each(['TRUE', '1', 'yes', ''])(
+    'rejects invalid WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED=%j',
+    (value) => {
+      expect(() => validateEnv({ WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED: value })).toThrow(
+        'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED deve ser true ou false.',
+      );
+    },
+  );
+
   it.each(['TRUE', '1', 'yes', ''])('rejects invalid PHONE_INTERNATIONAL_ENABLED=%j', (value) => {
     expect(() => validateEnv({ PHONE_INTERNATIONAL_ENABLED: value })).toThrow(
       'PHONE_INTERNATIONAL_ENABLED deve ser true ou false.',
     );
+  });
+
+  it('keeps the apply predecessor allowlist empty by default and accepts unique UUIDv4 values', () => {
+    const key = 'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST';
+    const value = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    expect(validateEnv({ NODE_ENV: 'test' })[key]).toBeUndefined();
+    expect(validateEnv({ [key]: value })).toMatchObject({ [key]: value });
+  });
+
+  it.each([
+    'not-a-uuid',
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,',
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  ])('rejects invalid apply predecessor allowlist=%j', (value) => {
+    expect(() =>
+      validateEnv({
+        WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST: value,
+      }),
+    ).toThrow('deve conter UUIDv4 unicos');
+  });
+
+  it('keeps the future Billing pilot allowlist disabled when absent and accepts UUIDv4 pairs', () => {
+    const key = 'WHATSAPP_SUCCESSOR_PREPARATION_FUTURE_BILLING_PILOT_ALLOWLIST';
+    const pair = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    expect(validateEnv({ NODE_ENV: 'test' })[key]).toBeUndefined();
+    expect(validateEnv({ [key]: pair })).toMatchObject({ [key]: pair });
+  });
+
+  it.each([
+    'not-a-pair',
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:not-a-uuid',
+    'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb,aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa:bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+  ])('rejects invalid future Billing pilot allowlist=%j', (value) => {
+    expect(() =>
+      validateEnv({
+        WHATSAPP_SUCCESSOR_PREPARATION_FUTURE_BILLING_PILOT_ALLOWLIST: value,
+      }),
+    ).toThrow('deve conter pares UUIDv4');
   });
 
   it.each(['true', 'false'])('accepts PHONE_INTERNATIONAL_CLIENT_WRITE_ENABLED=%s', (value) => {
@@ -227,6 +287,60 @@ describe('validateEnv', () => {
     const env = productionEnv();
 
     expect(validateEnv(env)).toBe(env);
+  });
+
+  it('accepts explicit fail-closed Mercado Pago test configuration', () => {
+    expect(
+      validateEnv({
+        MERCADO_PAGO_ENABLED: 'false',
+        MERCADO_PAGO_ENVIRONMENT: 'TEST',
+        MERCADO_PAGO_HTTP_TIMEOUT_MS: '8000',
+        MERCADO_PAGO_WEBHOOK_MAX_AGE_MS: '86400000',
+        MERCADO_PAGO_WEBHOOK_FUTURE_TOLERANCE_MS: '300000',
+        MERCADO_PAGO_WEBHOOK_LEASE_MS: '120000',
+      }),
+    ).toMatchObject({
+      MERCADO_PAGO_ENABLED: 'false',
+      MERCADO_PAGO_ENVIRONMENT: 'TEST',
+    });
+  });
+
+  it.each([
+    'MERCADO_PAGO_WEBHOOK_MAX_AGE_MS',
+    'MERCADO_PAGO_WEBHOOK_FUTURE_TOLERANCE_MS',
+    'MERCADO_PAGO_WEBHOOK_LEASE_MS',
+  ])('rejects an invalid %s', (key) => {
+    expect(() => validateEnv({ [key]: '999' })).toThrow(`${key} deve ser inteiro`);
+    expect(() => validateEnv({ [key]: 'not-a-number' })).toThrow(`${key} deve ser inteiro`);
+  });
+
+  it('requires an explicit environment when Mercado Pago is enabled', () => {
+    expect(() => validateEnv({ MERCADO_PAGO_ENABLED: 'true' })).toThrow(
+      'MERCADO_PAGO_ENVIRONMENT e obrigatorio',
+    );
+  });
+
+  it.each(['sandbox', 'prod', ''])('rejects invalid Mercado Pago environment %j', (value) => {
+    expect(() => validateEnv({ MERCADO_PAGO_ENVIRONMENT: value })).toThrow();
+  });
+
+  it('allows the official APRO simulator only with an explicit TEST environment', () => {
+    expect(
+      validateEnv({
+        MERCADO_PAGO_ENVIRONMENT: 'TEST',
+        MERCADO_PAGO_SANDBOX_APRO_ENABLED: 'true',
+      }),
+    ).toMatchObject({
+      MERCADO_PAGO_ENVIRONMENT: 'TEST',
+      MERCADO_PAGO_SANDBOX_APRO_ENABLED: 'true',
+    });
+
+    expect(() =>
+      validateEnv({
+        MERCADO_PAGO_ENVIRONMENT: 'PRODUCTION',
+        MERCADO_PAGO_SANDBOX_APRO_ENABLED: 'true',
+      }),
+    ).toThrow('MERCADO_PAGO_SANDBOX_APRO_ENABLED exige MERCADO_PAGO_ENVIRONMENT=TEST.');
   });
 
   it.each([

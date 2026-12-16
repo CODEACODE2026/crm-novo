@@ -185,11 +185,14 @@ export type PaymentIntentStatus =
   | 'CANCELED'
   | 'FAILED'
   | 'REFUNDED';
-export type PaymentProviderCode = 'MOCK' | 'FASTFLOW' | 'FASTPIX' | 'FASTPAY' | 'DEPIX';
+export type PaymentProviderCode =
+  'MOCK' | 'FASTFLOW' | 'FASTPIX' | 'FASTPAY' | 'DEPIX' | 'MERCADO_PAGO';
+export type PaymentProviderEnvironment = 'TEST' | 'PRODUCTION';
 export type ConfigurablePaymentProvider = Extract<
   PaymentProviderCode,
-  'FASTFLOW' | 'FASTPIX' | 'FASTPAY'
+  'FASTFLOW' | 'FASTPIX' | 'FASTPAY' | 'MERCADO_PAGO'
 >;
+export type GroupedPaymentProvider = Exclude<ConfigurablePaymentProvider, 'MERCADO_PAGO'>;
 export type ReferralStatus = 'PENDING' | 'QUALIFIED' | 'REWARDED' | 'CANCELED';
 export type ReferralRewardType = 'FREE_MONTH' | 'CREDIT' | 'CUSTOM';
 export type ReferralOrigin = 'AUTOMATIC' | 'MANUAL';
@@ -244,7 +247,7 @@ export interface Receivable {
   manualChargeIdempotencyKey?: string | null;
   createdAt: string;
   updatedAt: string;
-  client?: Pick<Client, 'id' | 'name' | 'reference' | 'preferredPixProvider'> | null;
+  client?: Pick<Client, 'email' | 'id' | 'name' | 'reference' | 'preferredPixProvider'> | null;
   clientReference?:
     | (Pick<ClientReference, 'id' | 'reference' | 'status'> & {
         planName?: string;
@@ -314,6 +317,38 @@ export interface PixWhatsAppSendResult {
   errorMessage: string | null;
   reused?: boolean;
   idempotent?: boolean;
+}
+
+export interface PixWhatsAppConversationPreview {
+  conversation: { id: string; displayName: string; phoneMasked: string };
+  holder: { id: string | null; name: string };
+  receivable: { id: string | null; description: string; dueDate: string | null };
+  paymentIntent: {
+    id: string;
+    amount: string;
+    expiresAt: string | null;
+    provider: PaymentProviderCode;
+    status: PaymentIntentStatus;
+  };
+  message: { title: string; body: string; buttonLabel: string };
+  lastDispatch: PixWhatsAppDispatchState | null;
+}
+
+export interface PixWhatsAppDispatchState {
+  id: string;
+  status: ClientMessageDispatch['status'];
+  errorCode: string | null;
+  errorMessage: string | null;
+  providerMessageId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  sentAt: string | null;
+  uncertain: boolean;
+  pendingAbandoned: boolean;
+  blocking: boolean;
+  canResolve: boolean;
+  canResolveNotSent: boolean;
+  canResend: boolean;
 }
 
 export interface PaymentIntentPixCopyResult {
@@ -516,6 +551,7 @@ export interface ReferralSummary {
 export interface PaymentProviderCredentialStatus {
   id?: string;
   provider: ConfigurablePaymentProvider;
+  environment?: PaymentProviderEnvironment | null;
   name?: string;
   configured: boolean;
   active?: boolean;
@@ -528,8 +564,12 @@ export interface PaymentProviderCredentialStatus {
   defaultForPix?: boolean;
   validatedAt?: string | null;
   lastValidationStatus?: string | null;
-  status: 'NAO_CONFIGURADO' | 'CONFIGURADO' | 'VALIDO' | 'ERRO';
+  environmentProofStatus?: string | null;
+  environmentProofVerifiedAt?: string | null;
+  environmentProofExpiresAt?: string | null;
+  status: 'NAO_CONFIGURADO' | 'CONFIGURADO' | 'VALIDO' | 'ERRO' | 'DESABILITADO';
   providerLabel?: string | null;
+  whatsappPixMerchantName?: string | null;
   partner?: { id?: string; name?: string; email?: string } | null;
 }
 
@@ -908,6 +948,12 @@ export interface WhatsAppConversation {
   lastAutoReplyAt: string | null;
   labels: WhatsAppConversationLabel[];
   activeAttendance?: WhatsAppAttendanceSummary | null;
+  continuityPreparation?: {
+    id: string;
+    status: 'PREPARED' | 'ACTIVATED' | 'CANCELLED' | 'FAILED';
+    targetConnectionId: string;
+    successorConversationId: string | null;
+  } | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -937,6 +983,8 @@ export interface WhatsAppConversationAvatar {
 
 export interface WhatsAppConversationMessage {
   id: string;
+  conversationId?: string;
+  isHistorical?: boolean;
   direction: WhatsAppConversationMessageDirection;
   type: WhatsAppConversationMessageType;
   text: string | null;
@@ -979,6 +1027,11 @@ export interface WhatsAppConversationMessage {
     paymentIntentId: string;
     amount: string | null;
     buttonLabel: string;
+    format?: 'PIX_PAYMENT' | 'CTA_COPY' | null;
+    merchantName?: string | null;
+    itemName?: string | null;
+    displayText?: string | null;
+    referenceId?: string | null;
   } | null;
   createdAt: string;
 }
@@ -2812,10 +2865,19 @@ export function payReceivables(payload: {
   });
 }
 
-export function createReceivablePix(id: string, provider?: PaymentProviderCode) {
+export function createReceivablePix(
+  id: string,
+  provider?: PaymentProviderCode,
+  payerEmail?: string,
+) {
+  const payload = {
+    ...(provider ? { provider } : {}),
+    ...(payerEmail ? { payerEmail } : {}),
+  };
+
   return apiFetch<PaymentIntent>(`/receivables/${id}/pix`, {
     method: 'POST',
-    ...(provider ? { body: JSON.stringify({ provider }) } : {}),
+    ...(Object.keys(payload).length ? { body: JSON.stringify(payload) } : {}),
   });
 }
 
@@ -2836,6 +2898,7 @@ export function replaceReceivablePix(
     expectedCurrentIntentId: string;
     reason?: string;
     idempotencyKey?: string;
+    payerEmail?: string;
   },
 ) {
   return apiFetch<PaymentIntent>(`/receivables/${id}/pix/replace`, {
@@ -2901,10 +2964,7 @@ export function reconcileReceivablePix(
   });
 }
 
-export function createReceivablesPix(
-  receivableIds: string[],
-  provider?: ConfigurablePaymentProvider,
-) {
+export function createReceivablesPix(receivableIds: string[], provider?: GroupedPaymentProvider) {
   return apiFetch<PaymentIntent>('/receivables/pix', {
     method: 'POST',
     body: JSON.stringify({ receivableIds, ...(provider ? { provider } : {}) }),
@@ -2913,7 +2973,7 @@ export function createReceivablesPix(
 
 export function replaceReceivablesPix(payload: {
   receivableIds: string[];
-  provider: ConfigurablePaymentProvider;
+  provider: GroupedPaymentProvider;
   expectedCurrentIntentId: string;
   reason?: string;
   idempotencyKey?: string;
@@ -2978,10 +3038,52 @@ export function cancelPaymentIntent(id: string) {
   return apiFetch<PaymentIntent>(`/payment-intents/${id}/cancel`, { method: 'POST' });
 }
 
-export function sendPaymentIntentWhatsApp(id: string) {
+export function previewPaymentIntentWhatsAppForConversation(id: string, conversationId: string) {
+  const params = new URLSearchParams({ conversationId });
+  return apiFetch<PixWhatsAppConversationPreview>(
+    `/payment-intents/${id}/whatsapp-preview?${params.toString()}`,
+  );
+}
+
+export function sendPaymentIntentWhatsApp(
+  id: string,
+  payload?: {
+    conversationId: string;
+    requestId: string;
+    additionalMessage?: string;
+    resendAuthorization?: string;
+  },
+) {
   return apiFetch<PixWhatsAppSendResult>(`/payment-intents/${id}/send-whatsapp`, {
     method: 'POST',
+    ...(payload ? { body: JSON.stringify(payload) } : {}),
   });
+}
+
+export function resolvePaymentIntentWhatsAppDispatch(
+  paymentIntentId: string,
+  dispatchId: string,
+  payload: {
+    conversationId: string;
+    resolution: 'CONFIRMED_SENT' | 'CONFIRMED_NOT_SENT' | 'STILL_UNKNOWN';
+    justification: string;
+  },
+) {
+  return apiFetch<PixWhatsAppDispatchState>(
+    `/payment-intents/${paymentIntentId}/whatsapp-dispatches/${dispatchId}/resolve`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
+export function authorizePaymentIntentWhatsAppResend(
+  paymentIntentId: string,
+  dispatchId: string,
+  payload: { conversationId: string; confirmed: true; justification: string },
+) {
+  return apiFetch<{ authorization: string; expiresAt: string; priorDispatchId: string }>(
+    `/payment-intents/${paymentIntentId}/whatsapp-dispatches/${dispatchId}/authorize-resend`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
 }
 
 export function listPaymentProviderCredentials() {
@@ -2992,11 +3094,25 @@ export function savePaymentProviderCredential(payload: {
   provider: ConfigurablePaymentProvider;
   name: string;
   token: string;
+  environment?: PaymentProviderEnvironment;
 }) {
   return apiFetch<PaymentProviderCredentialStatus>('/payment-provider-credentials', {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function savePaymentProviderWhatsAppPixSettings(
+  provider: ConfigurablePaymentProvider,
+  payload: { merchantName: string; environment?: PaymentProviderEnvironment },
+) {
+  return apiFetch<PaymentProviderCredentialStatus>(
+    `/payment-provider-credentials/${provider}/whatsapp-pix-settings`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  );
 }
 
 export function testPaymentProviderCredential(provider: ConfigurablePaymentProvider) {
@@ -3363,7 +3479,12 @@ export function createWhatsAppRealtimeEventSource() {
 
 export function sendWhatsAppConversationMessage(
   id: string,
-  payload: { body: string; requestId: string; replyToMessageId?: string },
+  payload: {
+    body: string;
+    requestId: string;
+    replyToMessageId?: string;
+    continueOnPreparedSuccessor?: boolean;
+  },
 ) {
   return apiFetch<WhatsAppConversationMessage>(`/whatsapp/conversations/${id}/messages`, {
     method: 'POST',

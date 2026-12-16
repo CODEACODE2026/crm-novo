@@ -14,7 +14,9 @@ import {
   classifyContactPixState,
   classifyConversationIncomingFile,
   ConversationContactContent,
+  ConversationMessageText,
   ConversationPixCopyAction,
+  ConversationPixPaymentCard,
   contactDrawerVisibleItems,
   contactReferenceFinancialState,
   contactReferenceActionMatrix,
@@ -36,6 +38,7 @@ import {
   conversationMessageFooterLabel,
   conversationPixCopyButtonLabel,
   conversationPixCardDisplayText,
+  conversationPixPaymentAmount,
   conversationVideoAccept,
   createConversationComposerMedia,
   disposeConversationComposerMedia,
@@ -43,6 +46,8 @@ import {
   conversationMessageDisplayText,
   conversationMediaUnavailableText,
   isConversationPixCopyEligible,
+  isConversationPixPaymentCardRenderable,
+  isConversationPixPaymentPresentation,
   isDeleteEligibleConversationMessage,
   isEditEligibleConversationMessage,
   isForwardEligibleConversationMessage,
@@ -68,6 +73,7 @@ import {
   shouldApplyConversationListResponse,
   shouldReadVisibleConversationOnReturn,
   shouldRetryActiveConversationRead,
+  shouldSuppressPreparedSuccessorPresence,
   sortContactReferences,
   stopConversationPixCopyEvent,
   summarizeConversationReactions,
@@ -121,6 +127,29 @@ const referenceLifecycleModalsSource = readFileSync(
 );
 const globalStylesSource = readFileSync(join(currentDir, '../../app/globals.css'), 'utf8');
 
+describe('WhatsApp history continuity read-only UI', () => {
+  it('marks historical messages and removes every mutable action while preserving source media', () => {
+    expect(whatsAppInboxSource).toContain(
+      'const historicalReadOnly = message.isHistorical === true;',
+    );
+    expect(whatsAppInboxSource).toContain('Histórico anterior · somente leitura');
+    expect(whatsAppInboxSource).toContain('const actionRail = historicalReadOnly ? null');
+    expect(whatsAppInboxSource).toContain(
+      'const mobileActionItems: ActionMenuItem[] = historicalReadOnly',
+    );
+    expect(whatsAppInboxSource).toContain(
+      'conversationId={message.conversationId ?? conversationId}',
+    );
+    expect(whatsAppInboxSource).toContain("!historicalReadOnly && message.retryAction === 'RETRY'");
+    expect(whatsAppInboxSource).toContain(
+      "!historicalReadOnly && message.retryAction === 'SELECT_FILE_AGAIN'",
+    );
+    expect(whatsAppInboxSource).toContain(
+      "!historicalReadOnly && message.retryAction === 'RECORD_AGAIN'",
+    );
+  });
+});
+
 describe('international manual text capability', () => {
   it('identifies international conversations from canonical persisted identity', () => {
     expect(
@@ -160,14 +189,12 @@ describe('international manual text capability', () => {
     expect(whatsAppInboxSource).toContain('globalEnabled: globalManualMediaEnabled');
     expect(whatsAppInboxSource).toContain('globalEnabled: globalManualVoiceEnabled');
     expect(whatsAppInboxSource).toContain('hasLinkedCanonicalGlobalIdentity(');
-    expect(whatsAppInboxSource).toContain(
-      'outboundReplyDisabled={selectedConversationIsInternational && !repliesAllowed}',
-    );
+    expect(whatsAppInboxSource).toContain('selectedConversationIsInternational && !repliesAllowed');
     expect(whatsAppInboxSource).toContain(
       'selectedConversationIsInternational && !messageActionsAllowed',
     );
     expect(whatsAppInboxSource).toContain(
-      'restrictedOutboundActionsDisabled={selectedConversationIsInternational}',
+      'selectedConversationHasPreparedSuccessor || selectedConversationIsInternational',
     );
     expect(whatsAppInboxSource).toContain('textOnly={internationalTextOnly}');
     expect(whatsAppInboxSource).toContain('textBlocked={composerTextBlocked}');
@@ -737,6 +764,179 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
     expect(html).not.toContain('pixCopyPaste');
     expect(html).not.toContain('data-pix');
     expect(onCopyPix).not.toHaveBeenCalled();
+  });
+
+  it('renders PIX_PAYMENT as a localized card with sanitized presentation metadata', () => {
+    const nativeMessage = message({
+      direction: 'OUTBOUND',
+      status: 'DELIVERED',
+      text: 'Pague a cobrança pelo botão abaixo.',
+      pixContext: {
+        amount: '100.00',
+        buttonLabel: 'Copiar Chave PIX',
+        displayText: 'Copiar PIX da cobrança',
+        format: 'PIX_PAYMENT',
+        itemName: 'Mensalidade de novembro',
+        merchantName: 'ATIVO CHECK OUT',
+        paymentIntentId: 'intent-native-1',
+        referenceId: 'reference-safe-1',
+      },
+    });
+    const html = renderToStaticMarkup(
+      createElement('div', null, [
+        createElement(ConversationMessageText, {
+          key: 'text',
+          message: nativeMessage,
+          searchTerm: '',
+          text: nativeMessage.text ?? '',
+        }),
+        createElement(ConversationPixPaymentCard, {
+          key: 'card',
+          message: nativeMessage,
+          onCopyPix: vi.fn(),
+        }),
+      ]),
+    );
+
+    expect(isConversationPixPaymentCardRenderable(nativeMessage)).toBe(true);
+    expect(html).toContain('aria-label="Pagamento PIX"');
+    expect(html).toContain('ATIVO CHECK OUT');
+    expect(html).toContain('R$\u00a0100,00');
+    expect(html).toContain('Mensalidade de novembro');
+    expect(html).toContain('reference-safe-1');
+    expect(html).toContain('Copiar PIX da cobrança');
+    expect(html).not.toContain('Pague a cobrança pelo botão abaixo.');
+    expect(html).not.toContain('pixCopyPaste');
+    expect(html).not.toContain('000201');
+  });
+
+  it('keeps CTA_COPY and messages without a snapshot on the legacy presentation', () => {
+    const ctaCopyMessage = message({
+      direction: 'OUTBOUND',
+      pixContext: {
+        amount: '25.00',
+        buttonLabel: 'Copiar Chave PIX',
+        format: 'CTA_COPY',
+        paymentIntentId: 'intent-cta-copy',
+      },
+    });
+    const legacyMessage = message({
+      direction: 'OUTBOUND',
+      pixContext: {
+        amount: '30.00',
+        buttonLabel: 'Copiar Chave PIX',
+        paymentIntentId: 'intent-legacy',
+      },
+    });
+
+    expect(isConversationPixPaymentPresentation(ctaCopyMessage)).toBe(false);
+    expect(isConversationPixPaymentPresentation(legacyMessage)).toBe(false);
+    expect(isConversationPixPaymentCardRenderable(ctaCopyMessage)).toBe(false);
+    expect(isConversationPixPaymentCardRenderable(legacyMessage)).toBe(false);
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationMessageText, {
+          message: ctaCopyMessage,
+          searchTerm: '',
+          text: 'Texto legado CTA_COPY',
+        }),
+      ),
+    ).toContain('Texto legado CTA_COPY');
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationMessageText, {
+          message: legacyMessage,
+          searchTerm: '',
+          text: 'Texto histórico sem snapshot',
+        }),
+      ),
+    ).toContain('Texto histórico sem snapshot');
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationPixPaymentCard, {
+          message: ctaCopyMessage,
+          onCopyPix: vi.fn(),
+        }),
+      ),
+    ).toBe('');
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationPixPaymentCard, {
+          message: legacyMessage,
+          onCopyPix: vi.fn(),
+        }),
+      ),
+    ).toBe('');
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationPixCopyAction, {
+          message: ctaCopyMessage,
+          onCopyPix: vi.fn(),
+        }),
+      ),
+    ).toContain('conversation-pix-copy-action');
+  });
+
+  it('supports mixed history, partial PIX_PAYMENT metadata and copy feedback states', () => {
+    const nativeMessage = message({
+      direction: 'OUTBOUND',
+      status: 'READ',
+      pixContext: {
+        amount: 'invalid',
+        buttonLabel: 'Copiar Chave PIX',
+        format: 'PIX_PAYMENT',
+        merchantName: null,
+        paymentIntentId: 'intent-native-partial',
+      },
+    });
+    const legacyMessage = message({
+      direction: 'OUTBOUND',
+      status: 'SENT',
+      pixContext: {
+        amount: '10.00',
+        buttonLabel: 'Copiar Chave PIX',
+        paymentIntentId: 'intent-legacy',
+      },
+    });
+    const nativeHtml = renderToStaticMarkup(
+      createElement(ConversationPixPaymentCard, {
+        message: nativeMessage,
+        state: { status: 'success' },
+        onCopyPix: vi.fn(),
+      }),
+    );
+
+    expect(isConversationPixPaymentPresentation(nativeMessage)).toBe(true);
+    expect(isConversationPixPaymentPresentation(legacyMessage)).toBe(false);
+    expect(conversationPixPaymentAmount(nativeMessage)).toBeNull();
+    expect(nativeHtml).toContain('PIX copiado');
+    expect(nativeHtml).not.toContain('NaN');
+    expect(nativeHtml).not.toContain('<dl');
+  });
+
+  it('preserves the external text when a PIX_PAYMENT snapshot cannot render its copy action', () => {
+    const incompleteMessage = message({
+      direction: 'OUTBOUND',
+      text: 'Texto preservado para fallback seguro.',
+      pixContext: {
+        amount: '30.00',
+        buttonLabel: 'Copiar Chave PIX',
+        format: 'PIX_PAYMENT',
+        paymentIntentId: '',
+      },
+    });
+
+    expect(isConversationPixPaymentPresentation(incompleteMessage)).toBe(true);
+    expect(isConversationPixPaymentCardRenderable(incompleteMessage)).toBe(false);
+    expect(
+      renderToStaticMarkup(
+        createElement(ConversationMessageText, {
+          message: incompleteMessage,
+          searchTerm: '',
+          text: incompleteMessage.text ?? '',
+        }),
+      ),
+    ).toContain('Texto preservado para fallback seguro.');
   });
 
   it('does not render a PIX copy action for regular messages or PIX-looking text without pixContext', () => {
@@ -4067,5 +4267,49 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
     expect(globalStylesSource).toContain('text-overflow: ellipsis;');
     expect(globalStylesSource).toContain('min-height: 44px;');
     expect(globalStylesSource).toContain('max-width: min(92%, calc(100% - 52px));');
+  });
+
+  it('requires explicit operator confirmation before activating a prepared successor', () => {
+    expect(whatsAppInboxSource).toContain(
+      "selectedConversation?.continuityPreparation?.status === 'PREPARED'",
+    );
+    expect(whatsAppInboxSource).toContain('Esta conversa possui uma sucessora preparada');
+    expect(whatsAppInboxSource).toContain('continueOnPreparedSuccessor: true');
+    expect(whatsAppInboxSource).toContain('conversa será ativada apenas quando o WhatsApp');
+    expect(whatsAppInboxSource).toContain(
+      'A primeira mensagem da continuidade deve ser um novo texto simples',
+    );
+    expect(globalStylesSource).toContain('.conversation-prepared-continuity-notice {');
+  });
+
+  it('suppresses every presence transition while the predecessor remains PREPARED', () => {
+    expect(
+      shouldSuppressPreparedSuccessorPresence({
+        continuityPreparation: {
+          id: 'preparation-id',
+          status: 'PREPARED',
+          successorConversationId: 'successor-id',
+          targetConnectionId: 'target-id',
+        },
+      }),
+    ).toBe(true);
+    expect(
+      shouldSuppressPreparedSuccessorPresence({
+        continuityPreparation: {
+          id: 'preparation-id',
+          status: 'ACTIVATED',
+          successorConversationId: 'successor-id',
+          targetConnectionId: 'target-id',
+        },
+      }),
+    ).toBe(false);
+    expect(shouldSuppressPreparedSuccessorPresence(null)).toBe(false);
+
+    const presenceBlock = whatsAppInboxSource.slice(
+      whatsAppInboxSource.indexOf('const sendConversationPresence'),
+      whatsAppInboxSource.indexOf('const clearPresencePauseTimer'),
+    );
+    expect(presenceBlock).toContain('shouldSuppressPreparedSuccessorPresence(conversation)');
+    expect(presenceBlock).not.toContain('setSendError');
   });
 });

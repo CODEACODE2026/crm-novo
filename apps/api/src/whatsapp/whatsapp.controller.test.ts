@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AdminGuard } from '../auth/admin.guard';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import {
+  PaymentIntentWhatsAppController,
   WhatsAppController,
   WhatsAppMulterExceptionFilter,
   WhatsAppWebhookController,
@@ -431,5 +432,55 @@ describe('WhatsAppController conversation inbox endpoints', () => {
       limit: 5,
     });
     expect(realtime.subscribe).toHaveBeenCalledWith(request, response);
+  });
+});
+
+describe('PaymentIntentWhatsAppController administrative guards', () => {
+  it('keeps resolve and resend authorization behind JWT and Admin guards', () => {
+    const guards = Reflect.getMetadata(GUARDS_METADATA, PaymentIntentWhatsAppController) as unknown;
+    expect(guards).toEqual([JwtAuthGuard, AdminGuard]);
+    expect(controllerSource).toContain("@Post(':id/whatsapp-dispatches/:dispatchId/resolve')");
+    expect(controllerSource).toContain(
+      "@Post(':id/whatsapp-dispatches/:dispatchId/authorize-resend')",
+    );
+  });
+});
+
+describe('PaymentIntentWhatsAppController conversation PIX endpoints', () => {
+  it('keeps preview and send behind the existing admin guards', () => {
+    expect(Reflect.getMetadata(GUARDS_METADATA, PaymentIntentWhatsAppController)).toEqual([
+      JwtAuthGuard,
+      AdminGuard,
+    ]);
+  });
+
+  it('routes preview and explicit-conversation sends without changing finance ownership', async () => {
+    const service = {
+      previewPixPaymentIntentForConversation: vi.fn().mockResolvedValue({
+        conversation: { id: 'conversation-id' },
+      }),
+      sendPixPaymentIntent: vi.fn().mockResolvedValue({ success: true }),
+    };
+    const subject = new PaymentIntentWhatsAppController(service as never);
+    const dto = {
+      conversationId: '66666666-6666-4666-8666-666666666666',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      additionalMessage: 'Mensagem opcional',
+    };
+
+    await expect(
+      subject.previewPixWhatsApp('payment-intent-id', dto.conversationId),
+    ).resolves.toEqual({ conversation: { id: 'conversation-id' } });
+    await expect(
+      subject.sendPixWhatsApp('payment-intent-id', dto, {
+        user: { id: 'user-id' },
+      } as never),
+    ).resolves.toEqual({ success: true });
+
+    expect(service.previewPixPaymentIntentForConversation).toHaveBeenCalledWith(
+      'payment-intent-id',
+      dto.conversationId,
+    );
+    expect(service.sendPixPaymentIntent).toHaveBeenCalledWith('payment-intent-id', 'user-id', dto);
   });
 });

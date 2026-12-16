@@ -8,11 +8,12 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, timingSafeEqual } from 'crypto';
 import {
   FinancialTransactionOrigin,
   FinancialTransactionType,
   PaymentProviderCode,
+  PaymentProviderEnvironment,
   PaymentIntentStatus,
   Prisma,
   ReceivablePurpose,
@@ -37,6 +38,7 @@ import { CreateFinancialCategoryDto } from './dto/create-financial-category.dto'
 import { CreateManualChargeDto, ManualChargePayerType } from './dto/create-manual-charge.dto';
 import { CreateManualTransactionDto } from './dto/create-manual-transaction.dto';
 import {
+  CreateReceivablePixDto,
   CreateReceivablesPixDto,
   ReplaceReceivablesPixDto,
 } from './dto/create-receivables-pix.dto';
@@ -138,6 +140,27 @@ type IgnoredPaymentWebhook = {
   reason: string;
 };
 
+type PaymentWebhookRequestMetadata = {
+  requestId?: string;
+  dataId?: string;
+  topic?: string;
+};
+
+type VerifiedMercadoPagoWebhookSignature = {
+  signatureDigest: string;
+  timestampMilliseconds: number;
+};
+
+type MercadoPagoWebhookDeliveryIdentity = {
+  accountIdHash: string;
+  environment: 'TEST';
+  paymentIntentId: string;
+  requestId: string;
+  resourceId: string;
+  signatureDigest: string;
+  signatureTimestamp: bigint;
+};
+
 type PixReconciliationBlocker = {
   code: string;
   message: string;
@@ -146,6 +169,14 @@ type PixReconciliationBlocker = {
 type PixReplacementBlocker = {
   code: string;
   message: string;
+};
+
+type PixRecoveryCredentialIdentity = {
+  credentialId: string;
+  environment: PaymentProviderEnvironment;
+  credentialFingerprint: string | null;
+  accountIdHash: string | null;
+  proofExpiresAt: Date | null;
 };
 
 type GroupReceivable = Prisma.ReceivableGetPayload<{
@@ -602,9 +633,13 @@ export class FinanceService {
   async createReceivablePix(
     id: string,
     actorUserId: string | null,
-    dto: { provider?: PaymentProviderCode } = {},
+    dto: CreateReceivablePixDto = {},
     authorization: { allowInternationalManual?: boolean; automatedBilling?: boolean } = {},
   ) {
+    if (dto.provider === 'MERCADO_PAGO') {
+      await this.paymentCredentials.ensureEligiblePixCreationProvider('MERCADO_PAGO');
+    }
+
     try {
       const reservation = await this.prisma.$transaction(async (tx) => {
         await this.acquirePixCreationLocks(tx, [id]);
@@ -685,6 +720,7 @@ export class FinanceService {
         return this.presentPaymentIntent(reservation.intent);
       }
 
+      const payerEmail = dto.payerEmail ?? reservation.receivable.client?.email ?? undefined;
       const providerPix = await this.paymentProvider.createPix({
         ...(reservation.provider ? { provider: reservation.provider } : {}),
         receivableId: reservation.receivable.id,
@@ -692,9 +728,12 @@ export class FinanceService {
         description: reservation.receivable.description,
         expiresAt: reservation.expiresAt,
         clientName: reservation.pixPayer.name,
+        ...(payerEmail ? { payerEmail } : {}),
         ...(reservation.pixPayer.providerPhone
           ? { payerPhone: reservation.pixPayer.providerPhone }
           : {}),
+        idempotencyKey: reservation.intent.id,
+        externalReference: reservation.intent.id,
         notificationUrl: this.getPaymentNotificationUrl(),
       });
 
@@ -703,9 +742,18 @@ export class FinanceService {
           where: { id: reservation.intent.id },
           data: {
             provider: providerPix.provider,
+            providerEnvironment: providerPix.providerEnvironment ?? null,
+            providerCredentialId: providerPix.providerCredentialId ?? null,
+            providerCredentialFingerprint: providerPix.providerCredentialFingerprint ?? null,
+            providerAccountIdHash: providerPix.providerAccountIdHash ?? null,
+            providerApplicationId: providerPix.providerApplicationId ?? null,
             providerTransactionId: this.normalizeCreatedProviderTransactionId(
               providerPix.providerTransactionId,
             ),
+            providerExternalReference:
+              providerPix.provider === 'MERCADO_PAGO'
+                ? (providerPix.externalReference ?? reservation.intent.id)
+                : null,
             externalStatus: providerPix.externalStatus,
             externalDepixId: providerPix.externalDepixId,
             blockchainTxId: providerPix.blockchainTxId,
@@ -802,7 +850,9 @@ export class FinanceService {
     authorization: { allowInternationalManual?: boolean } = {},
   ) {
     try {
-      const intent = await this.prisma.$transaction(async (tx) => {
+      const replacementReference =
+        dto.idempotencyKey?.trim() || `pix-replace-${dto.expectedCurrentIntentId}-${dto.provider}`;
+      const reservation = await this.prisma.$transaction(async (tx) => {
         await this.acquirePixCreationLocks(tx, [id]);
 
         const inspection = await this.inspectReceivableForPixReplacement(tx, id);
@@ -812,6 +862,17 @@ export class FinanceService {
         }
 
         const { receivable, currentIntent } = inspection;
+        const existingReservation = await tx.paymentIntent.findFirst({
+          where: {
+            receivableId: id,
+            provider: dto.provider,
+            providerExternalReference: replacementReference,
+          },
+        });
+        if (existingReservation) {
+          return { created: false as const, intent: existingReservation };
+        }
+
         if (dto.idempotencyKey) {
           const existingPaymentIntentId =
             receivable.purpose === 'MANUAL_CHARGE'
@@ -829,7 +890,12 @@ export class FinanceService {
                   dto.idempotencyKey,
                 );
           if (existingPaymentIntentId) {
-            return tx.paymentIntent.findUniqueOrThrow({ where: { id: existingPaymentIntentId } });
+            return {
+              created: false as const,
+              intent: await tx.paymentIntent.findUniqueOrThrow({
+                where: { id: existingPaymentIntentId },
+              }),
+            };
           }
         }
 
@@ -839,34 +905,96 @@ export class FinanceService {
 
         this.throwPixReplacementBlockers(inspection.blockers);
 
+        const credentialIdentity = await this.resolvePixRecoveryCredentialIdentity(
+          dto.provider,
+          tx,
+        );
+
         const expiresAt = new Date(Date.now() + pixExpirationMinutes * 60 * 1000);
         const pixPayer = this.resolveReceivablePixPayer(
           receivable,
           authorization.allowInternationalManual === true,
         );
-        const providerPix = await this.paymentProvider.createPix({
-          provider: dto.provider,
-          receivableId: receivable.id,
-          amount: receivable.amount,
-          description: receivable.description,
-          expiresAt,
-          clientName: pixPayer.name,
-          ...(pixPayer.providerPhone ? { payerPhone: pixPayer.providerPhone } : {}),
-          notificationUrl: this.getPaymentNotificationUrl(),
-        });
+        const payerEmail = dto.payerEmail ?? receivable.client?.email ?? undefined;
 
         await tx.paymentIntent.update({
           where: { id: currentIntent.id },
           data: { status: 'SUPERSEDED' },
         });
 
-        const created = await tx.paymentIntent.create({
+        const reserved = await tx.paymentIntent.create({
           data: {
             receivableId: receivable.id,
+            provider: dto.provider,
+            providerEnvironment: credentialIdentity?.environment ?? null,
+            providerCredentialId: credentialIdentity?.credentialId ?? null,
+            providerCredentialFingerprint: credentialIdentity?.credentialFingerprint ?? null,
+            providerAccountIdHash: credentialIdentity?.accountIdHash ?? null,
+            providerExternalReference: replacementReference,
+            status: 'CREATED',
+            amount: receivable.amount,
+            expiresAt,
+          },
+        });
+
+        return {
+          created: true as const,
+          intent: reserved,
+          previousIntent: currentIntent,
+          receivable,
+          pixPayer,
+          payerEmail,
+          expiresAt,
+        };
+      });
+
+      if (!reservation.created) {
+        if (reservation.intent.status === 'CREATED') {
+          const resolved = await this.waitForPixReservation(reservation.intent.id);
+          if (resolved) return this.presentPaymentIntent(resolved);
+          throw new ConflictException(
+            'Existe uma substituicao PIX com resultado remoto desconhecido. Reconcilie antes de tentar novamente.',
+          );
+        }
+        return this.presentPaymentIntent(reservation.intent);
+      }
+
+      const providerPix = await this.paymentProvider.createPix({
+        provider: dto.provider,
+        receivableId: reservation.receivable.id,
+        amount: reservation.receivable.amount,
+        description: reservation.receivable.description,
+        expiresAt: reservation.expiresAt,
+        clientName: reservation.pixPayer.name,
+        ...(reservation.payerEmail ? { payerEmail: reservation.payerEmail } : {}),
+        ...(reservation.pixPayer.providerPhone
+          ? { payerPhone: reservation.pixPayer.providerPhone }
+          : {}),
+        idempotencyKey: reservation.intent.id,
+        externalReference: replacementReference,
+        notificationUrl: this.getPaymentNotificationUrl(),
+      });
+
+      const intent = await this.prisma.$transaction(async (tx) => {
+        const created = await tx.paymentIntent.update({
+          where: { id: reservation.intent.id },
+          data: {
             provider: providerPix.provider,
+            providerEnvironment:
+              providerPix.providerEnvironment ?? reservation.intent.providerEnvironment,
+            providerCredentialId:
+              providerPix.providerCredentialId ?? reservation.intent.providerCredentialId,
+            providerCredentialFingerprint:
+              providerPix.providerCredentialFingerprint ??
+              reservation.intent.providerCredentialFingerprint,
+            providerAccountIdHash:
+              providerPix.providerAccountIdHash ?? reservation.intent.providerAccountIdHash,
+            providerApplicationId: providerPix.providerApplicationId ?? null,
             providerTransactionId: this.normalizeCreatedProviderTransactionId(
               providerPix.providerTransactionId,
             ),
+            providerExternalReference:
+              providerPix.externalReference ?? reservation.intent.providerExternalReference,
             externalStatus: providerPix.externalStatus,
             externalDepixId: providerPix.externalDepixId,
             blockchainTxId: providerPix.blockchainTxId,
@@ -880,46 +1008,47 @@ export class FinanceService {
         });
 
         await this.createReceivableAuditEvent(tx, {
-          receivableId: receivable.id,
+          receivableId: reservation.receivable.id,
           paymentIntentId: created.id,
           eventType: 'PIX_REPLACED',
           actorUserId,
           provider: created.provider,
           providerTransactionId: created.providerTransactionId,
-          payerNameSnapshot: receivable.payerName ?? receivable.client?.name ?? null,
+          payerNameSnapshot:
+            reservation.receivable.payerName ?? reservation.receivable.client?.name ?? null,
           payerPhoneMasked: this.maskPhone(
-            receivable.payerPhoneNormalized ?? pixPayer.phoneNormalized,
+            reservation.receivable.payerPhoneNormalized ?? reservation.pixPayer.phoneNormalized,
           ),
           metadata: {
             paymentIntentId: created.id,
-            previousPaymentIntentId: currentIntent.id,
-            previousProvider: currentIntent.provider,
-            previousProviderTransactionId: currentIntent.providerTransactionId,
+            previousPaymentIntentId: reservation.previousIntent.id,
+            previousProvider: reservation.previousIntent.provider,
+            previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
             replacement: true,
             idempotencyKey: dto.idempotencyKey ?? null,
           },
         });
 
-        if (receivable.clientId) {
+        if (reservation.receivable.clientId) {
           await tx.clientEvent.create({
             data: {
-              clientId: receivable.clientId,
+              clientId: reservation.receivable.clientId,
               type: 'PIX_PAYMENT_INTENT_CREATED',
               title: 'Novo PIX gerado para substituir tentativa anterior.',
               description:
                 dto.reason?.trim() ||
                 'Operador gerou nova tentativa de PIX sem cancelar a transacao anterior no provider.',
               metadata: {
-                receivableId: receivable.id,
-                previousPaymentIntentId: currentIntent.id,
-                previousProvider: currentIntent.provider,
-                previousProviderTransactionId: currentIntent.providerTransactionId,
+                receivableId: reservation.receivable.id,
+                previousPaymentIntentId: reservation.previousIntent.id,
+                previousProvider: reservation.previousIntent.provider,
+                previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
                 paymentIntentId: created.id,
                 provider: created.provider,
                 providerTransactionId: created.providerTransactionId,
                 replacement: true,
                 idempotencyKey: dto.idempotencyKey ?? null,
-                purpose: receivable.purpose,
+                purpose: reservation.receivable.purpose,
               },
               createdByUserId: actorUserId,
             },
@@ -932,6 +1061,18 @@ export class FinanceService {
       return this.presentPaymentIntent(intent);
     } catch (error) {
       if (this.isUniqueConstraint(error)) {
+        const activeIntent = await this.prisma.paymentIntent.findFirst({
+          where: { receivableId: id, status: { in: [...activePixStatuses] } },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (activeIntent?.status === 'CREATED') {
+          const resolved = await this.waitForPixReservation(activeIntent.id);
+          if (resolved) return this.presentPaymentIntent(resolved);
+          throw new ConflictException(
+            'Existe uma substituicao PIX com resultado remoto desconhecido. Reconcilie antes de tentar novamente.',
+          );
+        }
+        if (activeIntent) return this.presentPaymentIntent(activeIntent);
         throw new ConflictException('Ja existe um PIX ativo para esta conta a receber.');
       }
 
@@ -962,7 +1103,7 @@ export class FinanceService {
     const transaction = existing
       ? null
       : await this.fetchProviderTransaction(dto.provider, providerTransactionId);
-    const blockers = this.validateProviderTransactionForReplacementRecovery(
+    const blockers = await this.validateProviderTransactionForReplacementRecovery(
       inspection.receivable,
       inspection.currentIntent,
       dto.provider,
@@ -1017,7 +1158,7 @@ export class FinanceService {
         dto.provider,
         providerTransactionId,
       );
-      const recoveryBlockers = this.validateProviderTransactionForReplacementRecovery(
+      const recoveryBlockers = await this.validateProviderTransactionForReplacementRecovery(
         inspection.receivable,
         inspection.currentIntent,
         dto.provider,
@@ -1036,7 +1177,13 @@ export class FinanceService {
         data: {
           receivableId: id,
           provider: dto.provider,
+          providerEnvironment: providerTransaction.environment ?? null,
+          providerCredentialId: providerTransaction.providerCredentialId ?? null,
+          providerCredentialFingerprint: providerTransaction.providerCredentialFingerprint ?? null,
+          providerAccountIdHash: providerTransaction.providerAccountIdHash ?? null,
+          providerApplicationId: providerTransaction.providerApplicationId ?? null,
           providerTransactionId,
+          providerExternalReference: providerTransaction.externalReference ?? null,
           externalStatus: providerTransaction.externalStatus,
           externalDepixId: providerTransaction.externalDepixId,
           blockchainTxId: providerTransaction.blockchainTxId,
@@ -1096,6 +1243,7 @@ export class FinanceService {
     actorUserId: string | null,
     authorization: { allowInternationalManual?: boolean; automatedBilling?: boolean } = {},
   ) {
+    this.assertMercadoPagoGroupPhase(dto.provider);
     const receivableIds = this.uniqueReceivableIds(dto.receivableIds);
 
     try {
@@ -1125,6 +1273,7 @@ export class FinanceService {
           explicitProvider: dto.provider,
           client,
         });
+        this.assertMercadoPagoGroupPhase(provider);
 
         const paymentGroup = await tx.paymentGroup.create({
           data: {
@@ -1274,6 +1423,7 @@ export class FinanceService {
     actorUserId: string,
     authorization: { allowInternationalManual?: boolean } = {},
   ) {
+    this.assertMercadoPagoGroupPhase(dto.provider);
     const receivableIds = this.uniqueReceivableIds(dto.receivableIds);
 
     try {
@@ -1585,11 +1735,16 @@ export class FinanceService {
     }
 
     const transaction = await this.fetchProviderTransaction(dto.provider, providerTransactionId);
+    const credentialIdentity = local.unknownReservation
+      ? await this.resolvePixRecoveryCredentialIdentity(dto.provider)
+      : null;
     const blockers = this.validateProviderTransactionForReconciliation(
       local.receivable,
       dto.provider,
       providerTransactionId,
       transaction,
+      local.unknownReservation,
+      credentialIdentity,
     );
 
     return this.presentPixReconciliationPreview({
@@ -1630,18 +1785,42 @@ export class FinanceService {
       );
       this.throwPixReconciliationBlockers(local.blockers);
 
+      const credentialIdentity = local.unknownReservation
+        ? await this.resolvePixRecoveryCredentialIdentity(dto.provider, tx)
+        : null;
       const blockers = this.validateProviderTransactionForReconciliation(
         local.receivable,
         dto.provider,
         providerTransactionId,
         providerTransaction,
+        local.unknownReservation,
+        credentialIdentity,
       );
       this.throwPixReconciliationBlockers(blockers);
 
       const intentData = {
         receivableId,
         provider: dto.provider,
+        providerEnvironment:
+          providerTransaction.environment ?? local.unknownReservation?.providerEnvironment ?? null,
+        providerCredentialId:
+          providerTransaction.providerCredentialId ??
+          local.unknownReservation?.providerCredentialId ??
+          null,
+        providerCredentialFingerprint:
+          providerTransaction.providerCredentialFingerprint ??
+          local.unknownReservation?.providerCredentialFingerprint ??
+          null,
+        providerAccountIdHash:
+          providerTransaction.providerAccountIdHash ??
+          local.unknownReservation?.providerAccountIdHash ??
+          null,
+        providerApplicationId: providerTransaction.providerApplicationId ?? null,
         providerTransactionId,
+        providerExternalReference:
+          providerTransaction.externalReference ??
+          local.unknownReservation?.providerExternalReference ??
+          null,
         externalStatus: providerTransaction.externalStatus,
         externalDepixId: providerTransaction.externalDepixId,
         blockchainTxId: providerTransaction.blockchainTxId,
@@ -1717,11 +1896,19 @@ export class FinanceService {
       throw new ConflictException('Intencao de pagamento sem transacao do provider.');
     }
 
+    if (intent.provider === 'MERCADO_PAGO') {
+      const transaction = await this.fetchProviderTransaction(
+        intent.provider,
+        intent.providerTransactionId,
+      );
+      this.validateMercadoPagoTransaction(intent, transaction);
+      return this.applyProviderStatus(intent.id, transaction, actorUserId);
+    }
+
     const providerStatus = await this.paymentProvider.getPixStatus(
       intent.providerTransactionId,
       intent.provider,
     );
-
     return this.applyProviderStatus(intent.id, providerStatus, actorUserId);
   }
 
@@ -1789,8 +1976,13 @@ export class FinanceService {
     signature: string | undefined,
     rawBody: Buffer | undefined,
     payload: unknown,
+    metadata: PaymentWebhookRequestMetadata = {},
   ) {
     this.ensureWebhookProvider(provider);
+
+    if (provider === 'MERCADO_PAGO') {
+      return this.processMercadoPagoWebhook(signature, payload, metadata);
+    }
 
     if (!rawBody?.length) {
       throw new BadRequestException('Raw body obrigatorio para validar webhook.');
@@ -2084,6 +2276,19 @@ export class FinanceService {
         current.providerTransactionId !== providerStatus.providerTransactionId
       ) {
         throw new ConflictException('Status do provider nao corresponde a intencao de pagamento.');
+      }
+
+      if (
+        current.provider === 'MERCADO_PAGO' &&
+        ((current.status === 'PAID' &&
+          providerStatus.status !== 'PAID' &&
+          providerStatus.status !== 'REFUNDED') ||
+          (current.status === 'REFUNDED' && providerStatus.status === 'PAID'))
+      ) {
+        return tx.paymentIntent.update({
+          where: { id },
+          data: { lastSyncAt: new Date() },
+        });
       }
 
       if (providerStatus.status !== 'PAID') {
@@ -3710,7 +3915,12 @@ export class FinanceService {
   }
 
   private ensureWebhookProvider(provider: PaymentProviderCode) {
-    if (provider !== 'FASTFLOW' && provider !== 'FASTPIX' && provider !== 'FASTPAY') {
+    if (
+      provider !== 'FASTFLOW' &&
+      provider !== 'FASTPIX' &&
+      provider !== 'FASTPAY' &&
+      provider !== 'MERCADO_PAGO'
+    ) {
       throw new BadRequestException('Provider de webhook de pagamento nao suportado.');
     }
   }
@@ -3769,6 +3979,13 @@ export class FinanceService {
       activeIntent?.status === 'CREATED' && !activeIntent.providerTransactionId
         ? activeIntent
         : null;
+
+    if (unknownReservation && unknownReservation.provider !== provider) {
+      blockers.push({
+        code: 'RESERVATION_PROVIDER_MISMATCH',
+        message: 'Provider informado diverge da reserva local de resultado incerto.',
+      });
+    }
 
     if (activeIntent && !unknownReservation) {
       blockers.push({
@@ -3955,7 +4172,7 @@ export class FinanceService {
     throw new ConflictException(blockers.map((blocker) => blocker.message).join(' '));
   }
 
-  private validateProviderTransactionForReplacementRecovery(
+  private async validateProviderTransactionForReplacementRecovery(
     receivable: Pick<ReceivableWithRelations, 'amount'>,
     currentIntent: Prisma.PaymentIntentGetPayload<object>,
     provider: PaymentProviderCode,
@@ -3988,12 +4205,15 @@ export class FinanceService {
       });
     }
 
+    const credentialIdentity = await this.resolvePixRecoveryCredentialIdentity(provider);
     blockers.push(
       ...this.validateProviderTransactionForReconciliation(
         receivable,
         provider,
         providerTransactionId,
         transaction,
+        currentIntent,
+        credentialIdentity,
       ),
     );
 
@@ -4076,11 +4296,51 @@ export class FinanceService {
     return this.paymentProvider.getPixTransaction(providerTransactionId, provider);
   }
 
+  private async resolvePixRecoveryCredentialIdentity(
+    provider: PaymentProviderCode,
+    prisma: Pick<Prisma.TransactionClient, 'paymentProviderCredential'> = this.prisma,
+  ): Promise<PixRecoveryCredentialIdentity | null> {
+    if (provider === 'MOCK') return null;
+
+    if (provider === 'MERCADO_PAGO') {
+      const access = await this.paymentCredentials.getActiveMercadoPagoAccess();
+      return {
+        credentialId: access.credentialId,
+        environment: access.environment,
+        credentialFingerprint: access.credentialFingerprint,
+        accountIdHash: access.accountIdHash,
+        proofExpiresAt: access.proofExpiresAt,
+      };
+    }
+
+    const credential = await prisma.paymentProviderCredential.findFirst({
+      where: { provider, active: true, companyId: null },
+      orderBy: { createdAt: 'desc' },
+      select: { id: true, environment: true },
+    });
+
+    if (!credential) {
+      throw new ConflictException(
+        'Identidade da credencial do provider nao pode ser comprovada. Revise manualmente antes de reconciliar.',
+      );
+    }
+
+    return {
+      credentialId: credential.id,
+      environment: credential.environment,
+      credentialFingerprint: null,
+      accountIdHash: null,
+      proofExpiresAt: null,
+    };
+  }
+
   private validateProviderTransactionForReconciliation(
     receivable: Pick<ReceivableWithRelations, 'amount'>,
     provider: PaymentProviderCode,
     providerTransactionId: string,
     transaction: PaymentProviderTransaction,
+    expectedIntent?: Prisma.PaymentIntentGetPayload<object> | null,
+    credentialIdentity?: PixRecoveryCredentialIdentity | null,
   ) {
     const blockers: PixReconciliationBlocker[] = [];
 
@@ -4105,10 +4365,21 @@ export class FinanceService {
       });
     }
 
-    if (!this.isKnownExternalPaymentStatus(transaction.externalStatus, transaction.status)) {
+    if (
+      provider !== 'MERCADO_PAGO' &&
+      !this.isKnownExternalPaymentStatus(transaction.externalStatus, transaction.status)
+    ) {
       blockers.push({
         code: 'UNKNOWN_PROVIDER_STATUS',
         message: 'Status externo desconhecido. Reconciliacao bloqueada.',
+      });
+    }
+
+    if (provider === 'MERCADO_PAGO' && !expectedIntent) {
+      blockers.push({
+        code: 'PROVIDER_IDENTITY_NOT_PROVEN',
+        message:
+          'Mercado Pago exige uma reserva local com prova de ambiente e conta antes da reconciliacao.',
       });
     }
 
@@ -4119,7 +4390,110 @@ export class FinanceService {
       });
     }
 
+    if (expectedIntent) {
+      blockers.push(
+        ...this.validatePixRecoveryIdentity(
+          expectedIntent,
+          provider,
+          transaction,
+          credentialIdentity ?? null,
+        ),
+      );
+    }
+
     return blockers;
+  }
+
+  private validatePixRecoveryIdentity(
+    expectedIntent: Prisma.PaymentIntentGetPayload<object>,
+    provider: PaymentProviderCode,
+    transaction: PaymentProviderTransaction,
+    credentialIdentity: PixRecoveryCredentialIdentity | null,
+  ): PixReconciliationBlocker[] {
+    if (provider === 'MOCK') return [];
+
+    if (expectedIntent.provider !== provider) {
+      return [
+        {
+          code: 'RESERVATION_PROVIDER_MISMATCH',
+          message: 'Provider informado diverge da reserva local de resultado incerto.',
+        },
+      ];
+    }
+
+    if (
+      !credentialIdentity ||
+      !expectedIntent.providerCredentialId ||
+      !expectedIntent.providerEnvironment
+    ) {
+      return [
+        {
+          code: 'PROVIDER_IDENTITY_NOT_PROVEN',
+          message:
+            'Ambiente e conta do provider nao podem ser comprovados para esta reserva. Revise manualmente antes de reconciliar.',
+        },
+      ];
+    }
+
+    if (
+      credentialIdentity.credentialId !== expectedIntent.providerCredentialId ||
+      credentialIdentity.environment !== expectedIntent.providerEnvironment
+    ) {
+      return [
+        {
+          code: 'PROVIDER_CREDENTIAL_MISMATCH',
+          message: 'Credencial ou ambiente ativo diverge da identidade registrada na reserva PIX.',
+        },
+      ];
+    }
+
+    if (provider !== 'MERCADO_PAGO') return [];
+
+    if (
+      transaction.status === 'WAITING_PAYMENT' &&
+      !['action_required', 'processing', 'created'].includes(
+        transaction.orderStatus?.toLowerCase() ?? '',
+      )
+    ) {
+      return [
+        {
+          code: 'MERCADO_PAGO_STATUS_MISMATCH',
+          message: 'Status pendente da order Mercado Pago divergente.',
+        },
+      ];
+    }
+
+    try {
+      this.validateMercadoPagoTransaction(
+        {
+          id: expectedIntent.id,
+          provider: expectedIntent.provider,
+          providerEnvironment: expectedIntent.providerEnvironment,
+          providerTransactionId: transaction.providerTransactionId,
+          providerExternalReference: expectedIntent.providerExternalReference,
+          providerCredentialId: expectedIntent.providerCredentialId,
+          providerCredentialFingerprint: expectedIntent.providerCredentialFingerprint,
+          providerAccountIdHash: expectedIntent.providerAccountIdHash,
+          providerApplicationId: transaction.providerApplicationId ?? null,
+          externalDepixId: transaction.externalDepixId,
+          paymentGroupId: expectedIntent.paymentGroupId,
+          amount: expectedIntent.amount,
+        },
+        transaction,
+      );
+    } catch (error) {
+      return [
+        {
+          code: 'MERCADO_PAGO_IDENTITY_MISMATCH',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Identidade da transacao Mercado Pago nao pode ser comprovada.',
+        },
+      ];
+    }
+
+    return [];
   }
 
   private throwPixReconciliationBlockers(blockers: PixReconciliationBlocker[]) {
@@ -4222,6 +4596,418 @@ export class FinanceService {
 
     const normalized = externalStatus?.trim().toLowerCase();
     return normalized === 'pending' || normalized === 'approved' || normalized === 'under_review';
+  }
+
+  private async processMercadoPagoWebhook(
+    signature: string | undefined,
+    payload: unknown,
+    metadata: PaymentWebhookRequestMetadata,
+  ) {
+    const requestId = metadata.requestId?.trim();
+    const orderId = metadata.dataId?.trim();
+    const topic = metadata.topic?.trim().toLowerCase();
+
+    if (!requestId || !orderId || topic !== 'order') {
+      throw new BadRequestException('Webhook Mercado Pago sem identificadores obrigatorios.');
+    }
+
+    const secret = await this.getConfiguredWebhookSecret('MERCADO_PAGO');
+    const verifiedSignature = this.verifyMercadoPagoWebhookSignature(
+      signature,
+      requestId,
+      orderId,
+      secret,
+    );
+
+    const body = this.asRecord(payload);
+    const data = this.asRecord(body?.data);
+    const payloadOrderId = this.stringFrom(data?.id)?.trim();
+    const payloadType = this.stringFrom(body?.type)?.trim().toLowerCase();
+    const action = this.stringFrom(body?.action)?.trim().toLowerCase();
+    const liveMode = body?.live_mode;
+    const expectedEnvironment = this.currentMercadoPagoEnvironment();
+
+    if (
+      !body ||
+      payloadOrderId !== orderId ||
+      payloadType !== 'order' ||
+      !action?.startsWith('order.')
+    ) {
+      throw new BadRequestException('Payload de webhook Mercado Pago invalido.');
+    }
+
+    if (typeof liveMode === 'boolean' && liveMode !== (expectedEnvironment === 'PRODUCTION')) {
+      throw new BadRequestException('Ambiente do webhook Mercado Pago divergente.');
+    }
+
+    const intent = await this.prisma.paymentIntent.findFirst({
+      where: { provider: 'MERCADO_PAGO', providerTransactionId: orderId },
+    });
+
+    if (!intent) {
+      throw new NotFoundException('Intencao de pagamento nao encontrada para webhook.');
+    }
+
+    if (intent.paymentGroupId) {
+      throw new ConflictException('Mercado Pago agrupado nao esta habilitado nesta fase.');
+    }
+
+    if (intent.providerEnvironment !== expectedEnvironment) {
+      throw new ConflictException('Ambiente da intencao Mercado Pago divergente.');
+    }
+
+    if (expectedEnvironment !== 'TEST') {
+      throw new ConflictException(
+        'Liquidacao Mercado Pago PRODUCTION bloqueada ate homologacao especifica.',
+      );
+    }
+
+    const credentialAccess = await this.paymentCredentials.getActiveMercadoPagoAccess();
+
+    if (
+      credentialAccess.environment !== 'TEST' ||
+      credentialAccess.credentialId !== intent.providerCredentialId ||
+      credentialAccess.credentialFingerprint !== intent.providerCredentialFingerprint ||
+      credentialAccess.accountIdHash !== intent.providerAccountIdHash
+    ) {
+      throw new ConflictException('Prova de ambiente TEST Mercado Pago invalida ou expirada.');
+    }
+
+    const deliveryIdentity: MercadoPagoWebhookDeliveryIdentity = {
+      accountIdHash: credentialAccess.accountIdHash,
+      environment: 'TEST',
+      paymentIntentId: intent.id,
+      requestId,
+      resourceId: orderId,
+      signatureDigest: verifiedSignature.signatureDigest,
+      signatureTimestamp: BigInt(verifiedSignature.timestampMilliseconds),
+    };
+    const delivery = await this.reserveMercadoPagoWebhookDelivery(deliveryIdentity);
+
+    if (delivery.status === 'COMPLETED') {
+      return this.prisma.paymentIntent.findUniqueOrThrow({ where: { id: intent.id } });
+    }
+
+    if (delivery.status !== 'PROCESSING') {
+      throw new ConflictException('Webhook Mercado Pago ja esta em processamento.');
+    }
+
+    try {
+      const transaction = await this.fetchProviderTransaction('MERCADO_PAGO', orderId);
+      this.validateMercadoPagoTransaction(intent, transaction);
+      const settled = await this.applyProviderStatus(intent.id, transaction, null);
+      const eventKey = `mercado-pago:${action}`;
+
+      try {
+        await this.prisma.paymentWebhookEvent.create({
+          data: {
+            provider: 'MERCADO_PAGO',
+            providerTransactionId: orderId,
+            status: transaction.externalStatus ?? transaction.status,
+            eventKey,
+            paymentIntentId: intent.id,
+          },
+        });
+      } catch (error) {
+        if (!this.isUniqueConstraint(error)) throw error;
+      }
+
+      await this.completeMercadoPagoWebhookDelivery(delivery.id);
+      return settled;
+    } catch (error) {
+      await this.failMercadoPagoWebhookDelivery(delivery.id, error);
+      throw error;
+    }
+  }
+
+  private async reserveMercadoPagoWebhookDelivery(identity: MercadoPagoWebhookDeliveryIdentity) {
+    const now = new Date();
+    const leaseExpiresAt = new Date(now.getTime() + this.mercadoPagoWebhookLeaseMs());
+
+    return this.prisma.$transaction(async (transaction) => {
+      await transaction.paymentWebhookDelivery.upsert({
+        where: {
+          provider_environment_accountIdHash_requestId_resourceId: {
+            provider: 'MERCADO_PAGO',
+            environment: identity.environment,
+            accountIdHash: identity.accountIdHash,
+            requestId: identity.requestId,
+            resourceId: identity.resourceId,
+          },
+        },
+        create: {
+          provider: 'MERCADO_PAGO',
+          environment: identity.environment,
+          accountIdHash: identity.accountIdHash,
+          requestId: identity.requestId,
+          resourceId: identity.resourceId,
+          signatureTimestamp: identity.signatureTimestamp,
+          signatureDigest: identity.signatureDigest,
+          paymentIntentId: identity.paymentIntentId,
+          status: 'RECEIVED',
+        },
+        update: {},
+      });
+
+      const claimed = await transaction.paymentWebhookDelivery.updateMany({
+        where: {
+          provider: 'MERCADO_PAGO',
+          environment: identity.environment,
+          accountIdHash: identity.accountIdHash,
+          requestId: identity.requestId,
+          resourceId: identity.resourceId,
+          paymentIntentId: identity.paymentIntentId,
+          OR: [
+            { status: { in: ['RECEIVED', 'FAILED'] } },
+            { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+          ],
+        },
+        data: {
+          status: 'PROCESSING',
+          attemptCount: { increment: 1 },
+          signatureTimestamp: identity.signatureTimestamp,
+          signatureDigest: identity.signatureDigest,
+          leaseExpiresAt,
+          lastErrorCode: null,
+          lastErrorAt: null,
+        },
+      });
+
+      const delivery = await transaction.paymentWebhookDelivery.findFirstOrThrow({
+        where: {
+          provider: 'MERCADO_PAGO',
+          environment: identity.environment,
+          accountIdHash: identity.accountIdHash,
+          requestId: identity.requestId,
+          resourceId: identity.resourceId,
+        },
+      });
+
+      if (claimed.count === 1) return delivery;
+      if (delivery.status === 'COMPLETED') return delivery;
+
+      return { ...delivery, status: 'RECEIVED' as const };
+    });
+  }
+
+  private async completeMercadoPagoWebhookDelivery(deliveryId: string) {
+    const completed = await this.prisma.paymentWebhookDelivery.updateMany({
+      where: { id: deliveryId, status: 'PROCESSING' },
+      data: {
+        status: 'COMPLETED',
+        leaseExpiresAt: null,
+        completedAt: new Date(),
+        lastErrorCode: null,
+        lastErrorAt: null,
+      },
+    });
+
+    if (completed.count !== 1) {
+      throw new ConflictException('Lease do webhook Mercado Pago nao esta mais vigente.');
+    }
+  }
+
+  private async failMercadoPagoWebhookDelivery(deliveryId: string, error: unknown) {
+    await this.prisma.paymentWebhookDelivery.updateMany({
+      where: { id: deliveryId, status: 'PROCESSING' },
+      data: {
+        status: 'FAILED',
+        leaseExpiresAt: null,
+        lastErrorCode: error instanceof Error ? error.constructor.name : 'UnknownError',
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private validateMercadoPagoTransaction(
+    intent: {
+      id: string;
+      provider: PaymentProviderCode;
+      providerEnvironment: 'TEST' | 'PRODUCTION' | null;
+      providerTransactionId: string | null;
+      providerExternalReference: string | null;
+      providerCredentialId: string | null;
+      providerCredentialFingerprint: string | null;
+      providerAccountIdHash: string | null;
+      providerApplicationId: string | null;
+      externalDepixId: string | null;
+      paymentGroupId: string | null;
+      amount: Prisma.Decimal;
+    },
+    transaction: PaymentProviderTransaction,
+  ) {
+    if (intent.paymentGroupId) {
+      throw new ConflictException('Mercado Pago agrupado nao esta habilitado nesta fase.');
+    }
+
+    if (
+      transaction.provider !== 'MERCADO_PAGO' ||
+      intent.provider !== 'MERCADO_PAGO' ||
+      transaction.providerTransactionId !== intent.providerTransactionId
+    ) {
+      throw new ConflictException('Order Mercado Pago nao corresponde a intencao de pagamento.');
+    }
+
+    if (
+      !transaction.externalDepixId ||
+      !intent.externalDepixId ||
+      transaction.externalDepixId !== intent.externalDepixId
+    ) {
+      throw new ConflictException('Payment ID Mercado Pago divergente.');
+    }
+
+    if (
+      !transaction.externalReference ||
+      !intent.providerExternalReference ||
+      transaction.externalReference !== intent.providerExternalReference
+    ) {
+      throw new ConflictException('Referencia externa Mercado Pago divergente.');
+    }
+
+    if (!transaction.amount.equals(intent.amount)) {
+      throw new ConflictException('Valor da order Mercado Pago divergente.');
+    }
+
+    if (transaction.paymentCount !== 1 || !transaction.orderTotalAmount?.equals(intent.amount)) {
+      throw new ConflictException('Total da order Mercado Pago divergente.');
+    }
+
+    if (
+      transaction.status === 'PAID' &&
+      (!transaction.orderTotalPaidAmount?.equals(intent.amount) ||
+        transaction.orderStatus?.toLowerCase() !== 'processed' ||
+        transaction.orderStatusDetail?.toLowerCase() !== 'accredited' ||
+        transaction.paymentStatus?.toLowerCase() !== 'processed' ||
+        transaction.paymentStatusDetail?.toLowerCase() !== 'accredited')
+    ) {
+      throw new ConflictException('Confirmacao canonica da order Mercado Pago divergente.');
+    }
+
+    if (transaction.currency !== 'BRL') {
+      throw new ConflictException('Moeda da order Mercado Pago divergente.');
+    }
+
+    if (transaction.countryCode !== 'BRA') {
+      throw new ConflictException('Pais da order Mercado Pago divergente.');
+    }
+
+    if (
+      transaction.environment !== this.currentMercadoPagoEnvironment() ||
+      intent.providerEnvironment !== transaction.environment
+    ) {
+      throw new ConflictException('Ambiente da order Mercado Pago divergente.');
+    }
+
+    if (intent.providerEnvironment !== 'TEST') {
+      throw new ConflictException(
+        'Liquidacao Mercado Pago PRODUCTION bloqueada ate homologacao especifica.',
+      );
+    }
+
+    if (
+      !intent.providerCredentialId ||
+      !intent.providerCredentialFingerprint ||
+      !intent.providerAccountIdHash ||
+      !intent.providerApplicationId ||
+      !transaction.providerCredentialId ||
+      !transaction.providerCredentialFingerprint ||
+      !transaction.providerAccountIdHash ||
+      !transaction.providerApplicationId ||
+      !transaction.environmentProofExpiresAt ||
+      transaction.environmentProofExpiresAt <= new Date() ||
+      transaction.providerCredentialId !== intent.providerCredentialId ||
+      transaction.providerCredentialFingerprint !== intent.providerCredentialFingerprint ||
+      transaction.providerAccountIdHash !== intent.providerAccountIdHash ||
+      transaction.providerApplicationId !== intent.providerApplicationId
+    ) {
+      throw new ConflictException('Prova de ambiente TEST Mercado Pago invalida ou expirada.');
+    }
+
+    if (transaction.liveMode === true) {
+      throw new ConflictException('Modo da order Mercado Pago divergente.');
+    }
+
+    if (
+      transaction.paymentMethodId !== 'pix' ||
+      transaction.paymentMethodType !== 'bank_transfer'
+    ) {
+      throw new ConflictException('Meio de pagamento da order Mercado Pago divergente.');
+    }
+  }
+
+  private verifyMercadoPagoWebhookSignature(
+    signature: string | undefined,
+    requestId: string,
+    dataId: string,
+    secret: string,
+  ): VerifiedMercadoPagoWebhookSignature {
+    const parts = new Map(
+      signature
+        ?.split(',')
+        .map((part) => part.trim().split('=', 2))
+        .filter((part): part is [string, string] => part.length === 2) ?? [],
+    );
+    const timestamp = parts.get('ts');
+    const versionOne = parts.get('v1');
+
+    if (
+      !timestamp ||
+      !/^(?:\d{10}|\d{13})$/.test(timestamp) ||
+      !versionOne ||
+      !/^[a-fA-F0-9]{64}$/.test(versionOne)
+    ) {
+      throw new UnauthorizedException('Assinatura do webhook Mercado Pago invalida.');
+    }
+
+    const timestampMilliseconds =
+      timestamp.length === 10 ? Number(timestamp) * 1_000 : Number(timestamp);
+    const now = Date.now();
+
+    if (
+      !Number.isSafeInteger(timestampMilliseconds) ||
+      timestampMilliseconds > now + this.mercadoPagoWebhookFutureToleranceMs() ||
+      timestampMilliseconds < now - this.mercadoPagoWebhookMaxAgeMs()
+    ) {
+      throw new UnauthorizedException('Timestamp do webhook Mercado Pago invalido ou expirado.');
+    }
+
+    const manifest = `id:${dataId};request-id:${requestId};ts:${timestamp};`;
+    const received = Buffer.from(versionOne, 'hex');
+    const expected = createHmac('sha256', secret).update(manifest).digest();
+
+    if (received.length !== expected.length || !timingSafeEqual(received, expected)) {
+      throw new UnauthorizedException('Assinatura do webhook Mercado Pago invalida.');
+    }
+
+    return {
+      signatureDigest: createHash('sha256')
+        .update(signature ?? '')
+        .digest('hex'),
+      timestampMilliseconds,
+    };
+  }
+
+  private mercadoPagoWebhookMaxAgeMs() {
+    return this.configuredMilliseconds('MERCADO_PAGO_WEBHOOK_MAX_AGE_MS', 86_400_000);
+  }
+
+  private mercadoPagoWebhookFutureToleranceMs() {
+    return this.configuredMilliseconds('MERCADO_PAGO_WEBHOOK_FUTURE_TOLERANCE_MS', 300_000);
+  }
+
+  private mercadoPagoWebhookLeaseMs() {
+    return this.configuredMilliseconds('MERCADO_PAGO_WEBHOOK_LEASE_MS', 120_000);
+  }
+
+  private configuredMilliseconds(key: string, fallback: number) {
+    const value = Number(this.config.get<string>(key));
+    return Number.isInteger(value) && value >= 1_000 ? value : fallback;
+  }
+
+  private currentMercadoPagoEnvironment() {
+    return this.config.get<string>('MERCADO_PAGO_ENVIRONMENT') === 'PRODUCTION'
+      ? ('PRODUCTION' as const)
+      : ('TEST' as const);
   }
 
   private verifyWebhookSignature(signature: string | undefined, rawBody: Buffer, secret: string) {
@@ -4641,8 +5427,10 @@ export class FinanceService {
           .map((intent) => this.presentPaymentIntent(intent))[0] ?? null,
       client: receivable.client
         ? {
+            email: receivable.client.email,
             id: receivable.client.id,
             name: receivable.client.name,
+            preferredPixProvider: receivable.client.preferredPixProvider,
             reference: receivable.clientReference?.reference ?? receivable.client.reference,
           }
         : null,
@@ -4820,6 +5608,14 @@ export class FinanceService {
     }
 
     return null;
+  }
+
+  private assertMercadoPagoGroupPhase(provider: PaymentProviderCode | undefined) {
+    if (provider === 'MERCADO_PAGO') {
+      throw new BadRequestException(
+        'Pix agrupado Mercado Pago sera habilitado somente na fase MERCADOPAGO-PIX-GROUP1.',
+      );
+    }
   }
 
   private optionalTrim(value: string | undefined) {

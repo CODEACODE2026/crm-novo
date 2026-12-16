@@ -61,6 +61,7 @@ import {
   previewLegacyClients,
   previewLegacyCutover,
   previewLegacyPayments,
+  previewPaymentIntentWhatsAppForConversation,
   previewReceivablePixReplacement,
   previewReceivablePixReplacementRecovery,
   previewRenewalReversal,
@@ -90,8 +91,9 @@ import {
   updateMessageTemplate,
 } from './crm-api';
 
-function latestJsonBody(fetchMock: ReturnType<typeof vi.fn>) {
-  const call = fetchMock.mock.calls[0] as [RequestInfo | URL, RequestInit | undefined] | undefined;
+function latestJsonBody(fetchMock: ReturnType<typeof vi.fn>, index = 0) {
+  const call = fetchMock.mock.calls[index] as
+    [RequestInfo | URL, RequestInit | undefined] | undefined;
   const body = call?.[1]?.body;
 
   expect(typeof body).toBe('string');
@@ -396,6 +398,63 @@ describe('CRM UI formatters', () => {
     );
   });
 
+  it('previews and sends a PIX to an explicit conversation with an idempotency key', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            conversation: {
+              id: '66666666-6666-4666-8666-666666666666',
+              displayName: 'Contato terceiro',
+              phoneMasked: '5511*****7777',
+            },
+            holder: { id: 'client-1', name: 'Titular original' },
+            receivable: { id: 'receivable-1', description: 'Mensalidade', dueDate: '15/12/2026' },
+            paymentIntent: {
+              id: 'intent-1',
+              amount: '100',
+              expiresAt: '2026-12-16T00:00:00.000Z',
+              provider: 'FASTFLOW',
+              status: 'WAITING_PAYMENT',
+            },
+            message: { title: 'PIX', body: 'Mensagem PIX', buttonLabel: 'Copiar Chave PIX' },
+          }),
+          { status: 200 },
+        ),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ success: true, destinationMasked: '5511*****7777' }), {
+          status: 200,
+        }),
+      );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await previewPaymentIntentWhatsAppForConversation(
+      'intent-1',
+      '66666666-6666-4666-8666-666666666666',
+    );
+    await sendPaymentIntentWhatsApp('intent-1', {
+      conversationId: '66666666-6666-4666-8666-666666666666',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      additionalMessage: 'Mensagem adicional',
+    });
+
+    expect(fetchMock.mock.calls[0]?.[0]).toEqual(
+      expect.stringContaining(
+        '/payment-intents/intent-1/whatsapp-preview?conversationId=66666666-6666-4666-8666-666666666666',
+      ),
+    );
+    expect(fetchMock.mock.calls[1]?.[0]).toEqual(
+      expect.stringContaining('/payment-intents/intent-1/send-whatsapp'),
+    );
+    expect(latestJsonBody(fetchMock, 1)).toEqual({
+      conversationId: '66666666-6666-4666-8666-666666666666',
+      requestId: '11111111-1111-4111-8111-111111111111',
+      additionalMessage: 'Mensagem adicional',
+    });
+  });
+
   it('gets a PIX copy payload by payment intent without mutating it', async () => {
     const fetchMock = vi.fn().mockResolvedValue(
       new Response(
@@ -471,6 +530,22 @@ describe('CRM UI formatters', () => {
       expect.objectContaining({ method: 'POST' }),
     );
     expect(latestJsonBody(fetchMock)).toEqual({ provider: 'FASTPAY' });
+  });
+
+  it('posts transient payer email only for the requested individual PIX', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ id: 'intent-1', provider: 'MERCADO_PAGO' }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await createReceivablePix('receivable-1', 'MERCADO_PAGO', 'cliente@example.com');
+
+    expect(latestJsonBody(fetchMock)).toEqual({
+      provider: 'MERCADO_PAGO',
+      payerEmail: 'cliente@example.com',
+    });
   });
 
   it('posts selected provider when creating grouped PIX', async () => {
@@ -1708,6 +1783,7 @@ describe('CRM UI formatters', () => {
     await sendWhatsAppConversationMessage('conversation-id', {
       body: 'Oi',
       requestId: '2f419d6d-d81a-4ed8-9f38-c6ff02d37390',
+      continueOnPreparedSuccessor: true,
     });
     await sendWhatsAppConversationMedia('conversation-id', {
       file: new File(['ogg'], 'recado.ogg', { type: 'audio/ogg' }),
@@ -1775,6 +1851,7 @@ describe('CRM UI formatters', () => {
         body: JSON.stringify({
           body: 'Oi',
           requestId: '2f419d6d-d81a-4ed8-9f38-c6ff02d37390',
+          continueOnPreparedSuccessor: true,
         }),
       }),
     );

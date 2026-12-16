@@ -72,6 +72,7 @@ import {
 } from './WhatsAppSearch';
 import { WhatsAppImageLightbox } from './WhatsAppImageLightbox';
 import { WhatsAppImageAnnotationEditor } from './WhatsAppImageAnnotationEditor';
+import { ConversationPixModal } from './ConversationPixModal';
 import {
   ApiError,
   createClient,
@@ -457,6 +458,38 @@ export function isConversationPixCopyEligible(message: WhatsAppConversationMessa
   return Boolean(message.pixContext?.paymentIntentId);
 }
 
+export function isConversationPixPaymentPresentation(message: WhatsAppConversationMessage) {
+  return message.pixContext?.format === 'PIX_PAYMENT';
+}
+
+export function isConversationPixPaymentCardRenderable(message: WhatsAppConversationMessage) {
+  return isConversationPixPaymentPresentation(message) && isConversationPixCopyEligible(message);
+}
+
+export function ConversationMessageText({
+  message,
+  searchTerm,
+  text,
+}: {
+  message: WhatsAppConversationMessage;
+  searchTerm: string;
+  text: string;
+}) {
+  if (!text || isConversationPixPaymentCardRenderable(message)) {
+    return null;
+  }
+
+  return <p>{renderHighlightedSearchText(text, searchTerm)}</p>;
+}
+
+export function conversationPixPaymentAmount(message: WhatsAppConversationMessage) {
+  const amount = message.pixContext?.amount?.trim();
+  if (!amount) return null;
+
+  const numericAmount = Number(amount);
+  return Number.isFinite(numericAmount) && numericAmount >= 0 ? formatCurrency(amount) : null;
+}
+
 export function savedStickerPreviewKind(mimeType: string): SavedStickerPreviewKind {
   const normalized = savedStickerPreviewMimeType(mimeType);
 
@@ -675,6 +708,7 @@ export function WhatsAppInbox({
   const [globalManualMediaEnabled, setGlobalManualMediaEnabled] = useState(false);
   const [globalManualVoiceEnabled, setGlobalManualVoiceEnabled] = useState(false);
   const [selectedMedia, setSelectedMedia] = useState<ConversationComposerMedia | null>(null);
+  const [pixModalConversationId, setPixModalConversationId] = useState<string | null>(null);
   const [pendingImageAnnotation, setPendingImageAnnotation] = useState<File | null>(null);
   const [dropOverlayVisible, setDropOverlayVisible] = useState(false);
   const [replyTarget, setReplyTarget] = useState<WhatsAppConversationMessage | null>(null);
@@ -826,6 +860,8 @@ export function WhatsAppInbox({
   const selectedConversationCountry = selectedConversation?.phoneCountry ?? null;
   const selectedConversationHasGlobalIdentity =
     hasLinkedCanonicalGlobalIdentity(selectedConversation);
+  const selectedConversationHasPreparedSuccessor =
+    selectedConversation?.continuityPreparation?.status === 'PREPARED';
   const manualTextAllowed = resolveManualOperationAvailability({
     globalEnabled: globalManualTextEnabled,
     legacyEnabled: internationalManualTextSendEnabled,
@@ -866,8 +902,12 @@ export function WhatsAppInbox({
     manualTextAllowed &&
     !internationalMediaAllowed &&
     !internationalVoiceAllowed;
-  const composerMediaBlocked = selectedConversationIsInternational && !internationalMediaAllowed;
-  const composerVoiceBlocked = selectedConversationIsInternational && !internationalVoiceAllowed;
+  const composerMediaBlocked =
+    selectedConversationHasPreparedSuccessor ||
+    (selectedConversationIsInternational && !internationalMediaAllowed);
+  const composerVoiceBlocked =
+    selectedConversationHasPreparedSuccessor ||
+    (selectedConversationIsInternational && !internationalVoiceAllowed);
   const composerTextBlocked = selectedConversationIsInternational && !manualTextAllowed;
   const internationalComposerBlocked =
     composerTextBlocked && composerMediaBlocked && composerVoiceBlocked;
@@ -1149,6 +1189,12 @@ export function WhatsAppInbox({
       media?: 'audio',
       { force = false }: { force?: boolean } = {},
     ) => {
+      const conversation =
+        selectedConversationRef.current?.id === conversationId
+          ? selectedConversationRef.current
+          : conversationsRef.current.find((item) => item.id === conversationId);
+      if (shouldSuppressPreparedSuccessorPresence(conversation)) return;
+
       const nextState: ConversationPresenceState =
         state === 'paused' ? 'paused' : media === 'audio' ? 'composing:audio' : 'composing:text';
       const transition = force
@@ -2943,6 +2989,20 @@ export function WhatsAppInbox({
       }
     }
     if (!body && !mediaToSend) return false;
+    if (selectedConversationHasPreparedSuccessor) {
+      if (mediaToSend || replyToSend) {
+        setSendError(
+          'A primeira mensagem da continuidade deve ser um novo texto simples, sem anexo ou resposta.',
+        );
+        return false;
+      }
+      const confirmed = window.confirm(
+        'Esta conversa possui uma sucessora preparada na conexão ativa.\n\n' +
+          'Ao confirmar, o texto será enviado pela nova conversa. O vínculo só será ativado se o WhatsApp confirmar o envio.\n\n' +
+          'Deseja continuar?',
+      );
+      if (!confirmed) return false;
+    }
     if (replyToSend && mediaToSend && mediaToSend.kind !== 'STICKER') {
       setSendError('Resposta com anexo ainda não está disponível. Envie uma resposta em texto.');
       return false;
@@ -2981,6 +3041,9 @@ export function WhatsAppInbox({
         : await sendWhatsAppConversationMessage(selectedConversation.id, {
             body,
             requestId,
+            ...(selectedConversationHasPreparedSuccessor
+              ? { continueOnPreparedSuccessor: true }
+              : {}),
             ...(replyToSend ? { replyToMessageId: replyToSend.id } : {}),
           });
       pendingSendScrollConversationRef.current = selectedConversation.id;
@@ -4453,10 +4516,16 @@ export function WhatsAppInbox({
               <ConversationMessages
                 conversationId={selectedConversation.id}
                 outboundActionsDisabled={
-                  selectedConversationIsInternational && !messageActionsAllowed
+                  selectedConversationHasPreparedSuccessor ||
+                  (selectedConversationIsInternational && !messageActionsAllowed)
                 }
-                outboundReplyDisabled={selectedConversationIsInternational && !repliesAllowed}
-                restrictedOutboundActionsDisabled={selectedConversationIsInternational}
+                outboundReplyDisabled={
+                  selectedConversationHasPreparedSuccessor ||
+                  (selectedConversationIsInternational && !repliesAllowed)
+                }
+                restrictedOutboundActionsDisabled={
+                  selectedConversationHasPreparedSuccessor || selectedConversationIsInternational
+                }
                 messages={messages}
                 hasOlder={hasOlderMessages}
                 loading={messagesLoading}
@@ -4505,6 +4574,20 @@ export function WhatsAppInbox({
                 onOpenSharedContactClient={openSharedContactClient}
               />
 
+              {selectedConversationHasPreparedSuccessor ? (
+                <div
+                  className="conversation-prepared-continuity-notice"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <strong>Continuidade preparada</strong>
+                  <span>
+                    O primeiro texto será enviado pela conexão ativa somente após sua confirmação. A
+                    conversa será ativada apenas quando o WhatsApp confirmar o envio.
+                  </span>
+                </div>
+              ) : null}
+
               <ConversationComposer
                 composerRef={composerRef}
                 conversationId={selectedConversation.id}
@@ -4528,7 +4611,11 @@ export function WhatsAppInbox({
                 textOnly={internationalTextOnly}
                 mediaBlocked={composerMediaBlocked}
                 voiceBlocked={composerVoiceBlocked}
-                stickersBlocked={selectedConversationIsInternational}
+                stickersBlocked={
+                  selectedConversationHasPreparedSuccessor || selectedConversationIsInternational
+                }
+                pixBlocked={selectedConversationHasPreparedSuccessor}
+                onOpenPix={() => setPixModalConversationId(selectedConversation.id)}
                 onChange={(value) => {
                   setDrafts((current) => ({
                     ...current,
@@ -4609,6 +4696,18 @@ export function WhatsAppInbox({
           lifecyclePlansLoading={contactLifecyclePlansLoading}
         />
       </div>
+      {selectedConversation && pixModalConversationId === selectedConversation.id ? (
+        <ConversationPixModal
+          key={selectedConversation.id}
+          conversation={selectedConversation}
+          onClose={() => setPixModalConversationId(null)}
+          onSent={() => {
+            setPixModalConversationId(null);
+            void loadLatestMessages();
+            void loadConversations({ preserveLoaded: true, silent: true });
+          }}
+        />
+      ) : null}
       {pendingImageAnnotation ? (
         <WhatsAppImageAnnotationEditor
           key={`${pendingImageAnnotation.name}:${pendingImageAnnotation.size}:${pendingImageAnnotation.lastModified}`}
@@ -6487,6 +6586,12 @@ export function conversationComposerActionMode(
   return draft.trim() || selectedMedia || sending ? 'SEND' : 'VOICE';
 }
 
+export function shouldSuppressPreparedSuccessorPresence(
+  conversation: Pick<WhatsAppConversation, 'continuityPreparation'> | null | undefined,
+) {
+  return conversation?.continuityPreparation?.status === 'PREPARED';
+}
+
 function conversationFileExtension(fileName: string) {
   const cleanName = fileName.split(/[\\/]/).pop()?.trim() ?? '';
   const lastDot = cleanName.lastIndexOf('.');
@@ -6590,10 +6695,11 @@ function ConversationBubble({
   onOpenSharedContactClient: SharedContactAction;
 }) {
   const outbound = message.direction === 'OUTBOUND';
+  const historicalReadOnly = message.isHistorical === true;
   const reactionTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const deleteEligible = isDeleteEligibleConversationMessage(message);
-  const editEligible = isEditEligibleConversationMessage(message);
-  const forwardEligible = isForwardEligibleConversationMessage(message);
+  const deleteEligible = !historicalReadOnly && isDeleteEligibleConversationMessage(message);
+  const editEligible = !historicalReadOnly && isEditEligibleConversationMessage(message);
+  const forwardEligible = !historicalReadOnly && isForwardEligibleConversationMessage(message);
 
   if (!isRenderableConversationMessage(message)) {
     return null;
@@ -6603,71 +6709,74 @@ function ConversationBubble({
     (message.type === 'IMAGE' || message.type === 'STICKER') && message.mediaAvailable;
   const hasAvailableInlineMedia = isAvailableInlineConversationMedia(message);
   const canSaveSticker =
+    !historicalReadOnly &&
     message.type === 'STICKER' &&
     message.mediaAvailable &&
     !message.deleted &&
     message.mediaMimeType?.toLowerCase() === 'image/webp';
   const text = hasAvailableInlineMedia ? '' : conversationMessageDisplayText(message);
   const caption = conversationMessageCaption(message);
-  const mobileActionItems: ActionMenuItem[] = [
-    {
-      label: 'Responder',
-      icon: Reply,
-      disabled: outboundReplyDisabled,
-      onSelect: () => onReply(message),
-    },
-    ...(canSaveSticker
-      ? [
-          {
-            label: savingSticker ? 'Salvando figurinha...' : 'Salvar figurinha',
-            icon: Download,
-            disabled: savingSticker,
-            onSelect: () => onSaveSticker(message),
-          },
-        ]
-      : []),
-    ...(forwardEligible
-      ? [
-          {
-            label: 'Encaminhar',
-            icon: ForwardIcon,
-            disabled: restrictedOutboundActionsDisabled,
-            onSelect: () => onForward(message),
-          },
-        ]
-      : []),
-    ...(editEligible
-      ? [
-          {
-            label: savingEdit ? 'Salvando edição...' : 'Editar',
-            icon: Pencil,
-            disabled: outboundActionsDisabled || savingEdit,
-            onSelect: () => onEdit(message),
-          },
-        ]
-      : []),
-    ...(!message.deleted
-      ? allowedWhatsAppReactionEmojis.map((emoji) => ({
-          label: `Reagir com ${emoji}`,
-          disabled: outboundActionsDisabled || reacting,
-          onSelect: () => onReaction(message, emoji),
-          section: 'Reagir',
-        }))
-      : []),
-    ...(deleteEligible
-      ? [
-          {
-            label: deleting ? 'Apagando...' : 'Apagar',
-            icon: Trash2,
-            danger: true,
-            disabled: outboundActionsDisabled || deleting,
-            onSelect: () => onDeleteConfirmChange(message.id),
-            section: 'Mensagem',
-          },
-        ]
-      : []),
-  ];
-  const actionRail = (
+  const mobileActionItems: ActionMenuItem[] = historicalReadOnly
+    ? []
+    : [
+        {
+          label: 'Responder',
+          icon: Reply,
+          disabled: outboundReplyDisabled,
+          onSelect: () => onReply(message),
+        },
+        ...(canSaveSticker
+          ? [
+              {
+                label: savingSticker ? 'Salvando figurinha...' : 'Salvar figurinha',
+                icon: Download,
+                disabled: savingSticker,
+                onSelect: () => onSaveSticker(message),
+              },
+            ]
+          : []),
+        ...(forwardEligible
+          ? [
+              {
+                label: 'Encaminhar',
+                icon: ForwardIcon,
+                disabled: restrictedOutboundActionsDisabled,
+                onSelect: () => onForward(message),
+              },
+            ]
+          : []),
+        ...(editEligible
+          ? [
+              {
+                label: savingEdit ? 'Salvando edição...' : 'Editar',
+                icon: Pencil,
+                disabled: outboundActionsDisabled || savingEdit,
+                onSelect: () => onEdit(message),
+              },
+            ]
+          : []),
+        ...(!message.deleted
+          ? allowedWhatsAppReactionEmojis.map((emoji) => ({
+              label: `Reagir com ${emoji}`,
+              disabled: outboundActionsDisabled || reacting,
+              onSelect: () => onReaction(message, emoji),
+              section: 'Reagir',
+            }))
+          : []),
+        ...(deleteEligible
+          ? [
+              {
+                label: deleting ? 'Apagando...' : 'Apagar',
+                icon: Trash2,
+                danger: true,
+                disabled: outboundActionsDisabled || deleting,
+                onSelect: () => onDeleteConfirmChange(message.id),
+                section: 'Mensagem',
+              },
+            ]
+          : []),
+      ];
+  const actionRail = historicalReadOnly ? null : (
     <div
       className={`conversation-message-actions ${outbound ? 'outbound' : 'inbound'}`}
       aria-label="Acoes da mensagem"
@@ -6811,6 +6920,9 @@ function ConversationBubble({
         }`}
       >
         <ConversationQuote message={message} onClick={() => onQuoteClick(message)} />
+        {historicalReadOnly ? (
+          <span className="conversation-forwarded-label">Histórico anterior · somente leitura</span>
+        ) : null}
         {message.isForwarded ? (
           <span className="conversation-forwarded-label">Encaminhada</span>
         ) : null}
@@ -6856,9 +6968,9 @@ function ConversationBubble({
           </div>
         ) : message.deleted ? (
           <p className="conversation-message-deleted">Mensagem apagada</p>
-        ) : text ? (
-          <p>{renderHighlightedSearchText(text, searchTerm)}</p>
-        ) : null}
+        ) : (
+          <ConversationMessageText message={message} searchTerm={searchTerm} text={text} />
+        )}
         {!message.deleted ? (
           <ConversationContactContent
             message={message}
@@ -6867,11 +6979,26 @@ function ConversationBubble({
           />
         ) : null}
         {!message.deleted ? (
-          <ConversationMediaContent conversationId={conversationId} message={message} />
+          <ConversationMediaContent
+            conversationId={message.conversationId ?? conversationId}
+            message={message}
+          />
         ) : null}
         {caption ? <span className="conversation-caption">{caption}</span> : null}
         {!message.deleted ? (
-          <ConversationPixCopyAction message={message} state={pixCopyState} onCopyPix={onCopyPix} />
+          isConversationPixPaymentCardRenderable(message) ? (
+            <ConversationPixPaymentCard
+              message={message}
+              state={pixCopyState}
+              onCopyPix={onCopyPix}
+            />
+          ) : (
+            <ConversationPixCopyAction
+              message={message}
+              state={pixCopyState}
+              onCopyPix={onCopyPix}
+            />
+          )
         ) : null}
         {!message.deleted ? <ConversationReactionSummary reactions={message.reactions} /> : null}
         {reactionError ? (
@@ -6900,7 +7027,7 @@ function ConversationBubble({
           <div className="conversation-message-failure">
             <strong>Falhou ao enviar</strong>
             {retryError ? <span>{retryError}</span> : null}
-            {message.retryAction === 'RETRY' ? (
+            {!historicalReadOnly && message.retryAction === 'RETRY' ? (
               <button
                 className="conversation-message-retry"
                 disabled={restrictedOutboundActionsDisabled || retrying}
@@ -6910,10 +7037,12 @@ function ConversationBubble({
                 {retrying ? 'Tentando...' : 'Tentar novamente'}
               </button>
             ) : null}
-            {message.retryAction === 'SELECT_FILE_AGAIN' ? (
+            {!historicalReadOnly && message.retryAction === 'SELECT_FILE_AGAIN' ? (
               <span>Selecionar arquivo novamente</span>
             ) : null}
-            {message.retryAction === 'RECORD_AGAIN' ? <span>Gravar novamente</span> : null}
+            {!historicalReadOnly && message.retryAction === 'RECORD_AGAIN' ? (
+              <span>Gravar novamente</span>
+            ) : null}
           </div>
         ) : null}
       </div>
@@ -7337,9 +7466,15 @@ export function ConversationPixCopyAction({
   const loading = state?.status === 'loading';
   const feedback =
     state && state.status !== 'idle' && state.status !== 'loading'
-      ? conversationPixCopyButtonLabel(message.pixContext?.buttonLabel, state)
+      ? conversationPixCopyButtonLabel(
+          message.pixContext?.displayText ?? message.pixContext?.buttonLabel,
+          state,
+        )
       : '';
-  const label = conversationPixCopyButtonLabel(message.pixContext?.buttonLabel, state);
+  const label = conversationPixCopyButtonLabel(
+    message.pixContext?.displayText ?? message.pixContext?.buttonLabel,
+    state,
+  );
 
   return (
     <div className="conversation-pix-copy">
@@ -7362,6 +7497,64 @@ export function ConversationPixCopyAction({
         </span>
       ) : null}
     </div>
+  );
+}
+
+export function ConversationPixPaymentCard({
+  message,
+  state,
+  onCopyPix,
+}: {
+  message: WhatsAppConversationMessage;
+  state?: ConversationPixCopyState | undefined;
+  onCopyPix: (message: WhatsAppConversationMessage) => void;
+}) {
+  if (!isConversationPixPaymentPresentation(message)) {
+    return null;
+  }
+
+  const context = message.pixContext;
+  const merchantName = context?.merchantName?.trim();
+  const itemName = context?.itemName?.trim();
+  const referenceId = context?.referenceId?.trim();
+  const amount = conversationPixPaymentAmount(message);
+
+  return (
+    <section className="conversation-pix-payment" aria-label="Pagamento PIX">
+      <header className="conversation-pix-payment-header">
+        <span className="conversation-pix-payment-mark" aria-hidden="true">
+          <QrCode size={18} />
+        </span>
+        <span>
+          <small>Pagamento</small>
+          <strong>PIX</strong>
+        </span>
+        {amount ? <strong className="conversation-pix-payment-amount">{amount}</strong> : null}
+      </header>
+      {merchantName || itemName || referenceId ? (
+        <dl className="conversation-pix-payment-details">
+          {merchantName ? (
+            <div>
+              <dt>Recebedor</dt>
+              <dd>{merchantName}</dd>
+            </div>
+          ) : null}
+          {itemName ? (
+            <div>
+              <dt>Descrição</dt>
+              <dd>{itemName}</dd>
+            </div>
+          ) : null}
+          {referenceId ? (
+            <div>
+              <dt>Referência</dt>
+              <dd>{referenceId}</dd>
+            </div>
+          ) : null}
+        </dl>
+      ) : null}
+      <ConversationPixCopyAction message={message} state={state} onCopyPix={onCopyPix} />
+    </section>
   );
 }
 
@@ -8230,6 +8423,7 @@ function ConversationComposer({
   mediaBlocked,
   voiceBlocked,
   stickersBlocked,
+  pixBlocked,
   onChange,
   onBlur,
   onCancelReply,
@@ -8241,6 +8435,7 @@ function ConversationComposer({
   onSend,
   onSendSavedSticker,
   onSendVoice,
+  onOpenPix,
   onVoiceRecordingChange,
 }: {
   blocked: boolean;
@@ -8266,6 +8461,7 @@ function ConversationComposer({
   mediaBlocked: boolean;
   voiceBlocked: boolean;
   stickersBlocked: boolean;
+  pixBlocked: boolean;
   onChange: (value: string) => void;
   onBlur: () => void;
   onCancelReply: () => void;
@@ -8277,6 +8473,7 @@ function ConversationComposer({
   onSend: () => void;
   onSendSavedSticker: (sticker: WhatsAppSavedSticker) => void;
   onSendVoice: (voice: ConversationVoiceDraft) => Promise<void>;
+  onOpenPix: () => void;
   onVoiceRecordingChange: (recording: boolean) => void;
 }) {
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false);
@@ -9176,6 +9373,12 @@ function ConversationComposer({
             }}
           />
         </div>
+        <IconButton
+          icon={QrCode}
+          label="Enviar PIX de uma cobrança"
+          disabled={blocked || pixBlocked || recording || sending}
+          onClick={onOpenPix}
+        />
       </div>
       {savedStickerPickerOpen ? (
         <div ref={savedStickerPickerRef} className="conversation-saved-sticker-picker">

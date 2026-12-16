@@ -4,12 +4,14 @@ import { ServiceUnavailableException } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FinanceService } from './finance.service';
+import { ManualChargePayerType } from './dto/create-manual-charge.dto';
 
 const runDatabaseTests = process.env.RUN_DATABASE_TESTS === '1';
 
 describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
   const prisma = new PrismaClient();
   const created = {
+    categories: new Set<string>(),
     users: new Set<string>(),
     plans: new Set<string>(),
     clients: new Set<string>(),
@@ -40,6 +42,7 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     await prisma.receivable.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.clientReference.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
+    await prisma.financialCategory.deleteMany({ where: { id: { in: [...created.categories] } } });
     await prisma.user.deleteMany({ where: { id: { in: [...created.users] } } });
     await prisma.plan.deleteMany({ where: { id: { in: [...created.plans] } } });
     for (const ids of Object.values(created)) ids.clear();
@@ -279,6 +282,47 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     await expect(
       prisma.receivable.findUniqueOrThrow({ where: { id: fixture.firstReceivableId } }),
     ).resolves.toMatchObject({ status: 'PENDENTE' });
+  });
+
+  it('serializes concurrent manual charge creation and rejects divergent replay', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const category = await prisma.financialCategory.create({
+      data: {
+        name: `CHAT PIX AVULSO ${randomUUID()}`,
+        type: 'ENTRADA',
+      },
+    });
+    created.categories.add(category.id);
+    const idempotencyKey = `chat-pix-avulso-pg12-${randomUUID()}`;
+    const dto = {
+      amount: 47.9,
+      categoryId: category.id,
+      description: 'Cobranca concorrente PostgreSQL',
+      dueDate: '2026-12-16',
+      idempotencyKey,
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+
+    const [first, second] = await Promise.all([
+      createService(createProvider()).createManualCharge(dto, fixture.userId),
+      createService(createProvider()).createManualCharge(dto, fixture.userId),
+    ]);
+
+    expect(second.id).toBe(first.id);
+    await expect(
+      prisma.receivable.count({ where: { manualChargeIdempotencyKey: idempotencyKey } }),
+    ).resolves.toBe(1);
+    await expect(
+      createService(createProvider()).createManualCharge(
+        { ...dto, description: 'Payload divergente' },
+        fixture.userId,
+      ),
+    ).rejects.toThrow('ja pertence a outra cobranca avulsa');
   });
 
   it('reuses the exact active grouped PIX for automated Billing', async () => {

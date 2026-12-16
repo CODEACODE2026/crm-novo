@@ -567,6 +567,7 @@ export class FinanceService {
 
     const dueDate = parseBusinessDate(dto.dueDate);
     const receivableId = await this.prisma.$transaction(async (tx) => {
+      await this.acquireManualChargeIdempotencyLock(tx, idempotencyKey);
       const existing = await tx.receivable.findFirst({
         where: {
           purpose: 'MANUAL_CHARGE',
@@ -575,6 +576,7 @@ export class FinanceService {
       });
 
       if (existing) {
+        this.assertManualChargeReplayCompatible(existing, dto, description, dueDate);
         return existing.id;
       }
 
@@ -5225,6 +5227,58 @@ export class FinanceService {
       await executable.$executeRawUnsafe(
         'SELECT c.id FROM clients c JOIN receivables r ON r."clientId" = c.id WHERE r.id = $1::uuid FOR UPDATE OF c',
         receivableId,
+      );
+    }
+  }
+
+  private async acquireManualChargeIdempotencyLock(
+    tx: Prisma.TransactionClient,
+    idempotencyKey: string,
+  ) {
+    const executable = tx as Prisma.TransactionClient & {
+      $executeRawUnsafe?: (query: string, ...values: unknown[]) => Promise<unknown>;
+    };
+
+    await executable.$executeRawUnsafe?.(
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      `manual-charge:${idempotencyKey}`,
+    );
+  }
+
+  private assertManualChargeReplayCompatible(
+    existing: {
+      amount: Prisma.Decimal;
+      clientId: string | null;
+      description: string;
+      dueDate: Date;
+      financialCategoryId: string | null;
+      payerName: string | null;
+      payerPhoneNormalized: string | null;
+    },
+    dto: CreateManualChargeDto,
+    description: string,
+    dueDate: Date,
+  ) {
+    const registeredClientMatches =
+      dto.payerType === ManualChargePayerType.REGISTERED_CLIENT &&
+      Boolean(dto.clientId) &&
+      existing.clientId === dto.clientId;
+    const guestMatches =
+      dto.payerType === ManualChargePayerType.GUEST &&
+      existing.clientId === null &&
+      existing.payerName === dto.payerName?.trim() &&
+      existing.payerPhoneNormalized ===
+        this.requireExplicitFinancialPhone(dto.payerPhone?.trim() ?? '');
+    const matches =
+      existing.description === description &&
+      existing.amount.equals(new Prisma.Decimal(dto.amount)) &&
+      formatBusinessDate(existing.dueDate) === formatBusinessDate(dueDate) &&
+      existing.financialCategoryId === dto.categoryId &&
+      (registeredClientMatches || guestMatches);
+
+    if (!matches) {
+      throw new ConflictException(
+        'A chave de idempotencia ja pertence a outra cobranca avulsa. Inicie uma nova cobranca.',
       );
     }
   }

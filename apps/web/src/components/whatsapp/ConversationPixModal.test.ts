@@ -1,6 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  initialManualChargeIdempotencyKey,
+  manualChargeDraftStorageKey,
+  newManualChargeIdempotencyKey,
+  readManualChargeDraft,
+  type StoredManualChargeDraft,
+  writeManualChargeDraft,
+} from './ConversationPixModal';
 
 const componentSource = readFileSync(join(__dirname, 'ConversationPixModal.tsx'), 'utf8');
 const inboxSource = readFileSync(join(__dirname, 'WhatsAppInbox.tsx'), 'utf8');
@@ -29,7 +37,7 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('Criar cobrança avulsa');
     expect(componentSource).toContain('createConversationManualCharge');
     expect(componentSource).toContain('createManualCharge({');
-    expect(componentSource).toContain('manualChargeIdempotencyKeyRef.current');
+    expect(componentSource).toContain('idempotencyKey: manualChargeIdempotencyKey');
     expect(componentSource).toContain('createReceivablePix(');
     expect(componentSource).toContain('Cobrança criada e preservada');
     expect(componentSource).toContain("conversation.client ? 'REGISTERED_CLIENT' : 'GUEST'");
@@ -47,7 +55,7 @@ describe('ConversationPixModal contract', () => {
   it('preserves drafts and closes the PIX flow when the selected conversation changes', () => {
     expect(inboxSource).toContain('pixModalConversationId === selectedConversation.id');
     expect(inboxSource).toContain('setDrafts((current) => ({');
-    expect(componentSource).not.toContain('draft');
+    expect(componentSource).toContain('manualChargeDraftStorageKey(operatorId, conversation.id)');
   });
 
   it('blocks legacy imports and paid charges and provides responsive modal styles', () => {
@@ -70,5 +78,50 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('resendAuthorization');
     expect(componentSource).toContain('Confirmar reenvio nesta conversa');
     expect(componentSource).toContain('requestIdRef.current = null');
+  });
+
+  it('persists one manual charge identity across refresh, reopen and tabs by operator and conversation', () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      removeItem: (key: string) => values.delete(key),
+      setItem: (key: string, value: string) => values.set(key, value),
+    };
+    const key = manualChargeDraftStorageKey('operator-a', 'conversation-a');
+    const draft: StoredManualChargeDraft = {
+      additionalMessage: '',
+      amount: '75.50',
+      categoryId: 'category-a',
+      createdReceivableId: null,
+      description: 'Setup premium',
+      dueDate: '2026-12-16',
+      guestName: 'Contato',
+      guestPhone: '5511999999999',
+      idempotencyKey: 'chat-manual-charge:stable-id',
+      payerType: 'GUEST',
+      selectedClient: null,
+      submissionAttempted: true,
+      version: 1,
+    };
+
+    writeManualChargeDraft(storage, key, draft);
+
+    expect(readManualChargeDraft(storage, key)).toEqual(draft);
+    expect(readManualChargeDraft(storage, key)?.idempotencyKey).toBe(
+      'chat-manual-charge:stable-id',
+    );
+    expect(manualChargeDraftStorageKey('operator-b', 'conversation-a')).not.toBe(key);
+    expect(manualChargeDraftStorageKey('operator-a', 'conversation-b')).not.toBe(key);
+    expect(initialManualChargeIdempotencyKey('operator-a', 'conversation-a')).toBe(
+      initialManualChargeIdempotencyKey('operator-a', 'conversation-a'),
+    );
+    expect(newManualChargeIdempotencyKey('operator-a', 'conversation-a')).not.toBe(
+      initialManualChargeIdempotencyKey('operator-a', 'conversation-a'),
+    );
+    expect(componentSource).toContain("window.addEventListener('storage'");
+    expect(componentSource).toContain('manualDraftRemoteSyncRef.current = true');
+    expect(componentSource).toContain('manualDraftRemoteSyncRef.current = false');
+    expect(componentSource).toContain('Iniciar nova cobrança');
+    expect(componentSource).toContain('disabled={manualSubmissionAttempted}');
   });
 });

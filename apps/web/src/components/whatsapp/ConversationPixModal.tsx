@@ -9,6 +9,7 @@ import {
   formatCurrency,
   formatDate,
   getClient,
+  getReceivable,
   listFinancialCategories,
   listClientOptions,
   listReceivables,
@@ -45,6 +46,60 @@ function pixState(receivable: Receivable) {
 type PixModalMode = 'CHOICE' | 'EXISTING' | 'MANUAL';
 type ManualPayerType = 'REGISTERED_CLIENT' | 'GUEST';
 
+export type StoredManualChargeDraft = {
+  additionalMessage: string;
+  amount: string;
+  categoryId: string;
+  createdReceivableId: string | null;
+  description: string;
+  dueDate: string;
+  guestName: string;
+  guestPhone: string;
+  idempotencyKey: string;
+  payerType: ManualPayerType;
+  selectedClient: ClientOption | null;
+  submissionAttempted: boolean;
+  version: 1;
+};
+
+export function manualChargeDraftStorageKey(operatorId: string, conversationId: string) {
+  return `crm:chat-pix-manual-draft:v1:${operatorId}:${conversationId}`;
+}
+
+export function initialManualChargeIdempotencyKey(operatorId: string, conversationId: string) {
+  return `chat-manual-charge:${operatorId}:${conversationId}`;
+}
+
+export function newManualChargeIdempotencyKey(operatorId: string, conversationId: string) {
+  return `chat-manual-charge:${operatorId.slice(0, 8)}:${conversationId.slice(0, 8)}:${crypto.randomUUID()}`;
+}
+
+export function readManualChargeDraft(
+  storage: Pick<Storage, 'getItem' | 'removeItem'>,
+  key: string,
+) {
+  const raw = storage.getItem(key);
+  if (!raw) return null;
+  try {
+    const draft = JSON.parse(raw) as Partial<StoredManualChargeDraft>;
+    if (draft.version !== 1 || typeof draft.idempotencyKey !== 'string') {
+      throw new Error('invalid manual charge draft');
+    }
+    return draft as StoredManualChargeDraft;
+  } catch {
+    storage.removeItem(key);
+    return null;
+  }
+}
+
+export function writeManualChargeDraft(
+  storage: Pick<Storage, 'setItem'>,
+  key: string,
+  draft: StoredManualChargeDraft,
+) {
+  storage.setItem(key, JSON.stringify(draft));
+}
+
 function todayInSaoPaulo() {
   const parts = new Intl.DateTimeFormat('en-US', {
     day: '2-digit',
@@ -62,10 +117,12 @@ function todayInSaoPaulo() {
 
 export function ConversationPixModal({
   conversation,
+  operatorId,
   onClose,
   onSent,
 }: {
   conversation: WhatsAppConversation;
+  operatorId: string;
   onClose: () => void;
   onSent: () => void;
 }) {
@@ -87,10 +144,14 @@ export function ConversationPixModal({
   const [resolutionJustification, setResolutionJustification] = useState('');
   const [resendAuthorization, setResendAuthorization] = useState<string | null>(null);
   const requestIdRef = useRef<string | null>(null);
-  const manualChargeIdempotencyKeyRef = useRef(
-    `chat-manual-charge:${conversation.id}:${crypto.randomUUID()}`,
+  const [manualChargeIdempotencyKey, setManualChargeIdempotencyKey] = useState(() =>
+    initialManualChargeIdempotencyKey(operatorId, conversation.id),
   );
   const manualChargeActionRef = useRef(false);
+  const manualDraftRemoteSyncRef = useRef(false);
+  const [manualDraftHydrated, setManualDraftHydrated] = useState(false);
+  const [manualSubmissionAttempted, setManualSubmissionAttempted] = useState(false);
+  const [createdReceivableId, setCreatedReceivableId] = useState<string | null>(null);
   const [categories, setCategories] = useState<FinancialCategory[]>([]);
   const [payerType, setPayerType] = useState<ManualPayerType>(
     conversation.client ? 'REGISTERED_CLIENT' : 'GUEST',
@@ -104,6 +165,127 @@ export function ConversationPixModal({
   );
   const [guestPhone, setGuestPhone] = useState(conversation.phone);
   const [manualChargeCreated, setManualChargeCreated] = useState(false);
+
+  const manualDraftStorageKey = useMemo(
+    () => manualChargeDraftStorageKey(operatorId, conversation.id),
+    [conversation.id, operatorId],
+  );
+
+  useEffect(() => {
+    const draft = readManualChargeDraft(window.localStorage, manualDraftStorageKey);
+    if (!draft) {
+      setManualDraftHydrated(true);
+      return;
+    }
+
+    try {
+      setMode('MANUAL');
+      setAdditionalMessage(draft.additionalMessage ?? '');
+      setManualAmount(draft.amount ?? '');
+      setManualCategoryId(draft.categoryId ?? '');
+      setManualDescription(draft.description ?? '');
+      setManualDueDate(draft.dueDate ?? todayInSaoPaulo());
+      setGuestName(draft.guestName ?? conversation.contactName ?? conversation.displayName ?? '');
+      setGuestPhone(draft.guestPhone ?? conversation.phone);
+      setManualChargeIdempotencyKey(draft.idempotencyKey);
+      setPayerType(draft.payerType === 'REGISTERED_CLIENT' ? 'REGISTERED_CLIENT' : 'GUEST');
+      setSelectedClient(draft.selectedClient ?? null);
+      setManualSubmissionAttempted(Boolean(draft.submissionAttempted));
+      setCreatedReceivableId(draft.createdReceivableId ?? null);
+      if (draft.createdReceivableId) {
+        void getReceivable(draft.createdReceivableId)
+          .then((receivable) => {
+            setSelectedReceivable(receivable);
+            setManualChargeCreated(true);
+          })
+          .catch(() => {
+            setError('A cobrança criada não pôde ser recuperada. Verifique o financeiro.');
+          });
+      }
+    } finally {
+      setManualDraftHydrated(true);
+    }
+  }, [
+    conversation.contactName,
+    conversation.displayName,
+    conversation.phone,
+    manualDraftStorageKey,
+  ]);
+
+  useEffect(() => {
+    function synchronizeManualDraft(event: StorageEvent) {
+      if (event.storageArea !== window.localStorage || event.key !== manualDraftStorageKey) return;
+      const draft = readManualChargeDraft(window.localStorage, manualDraftStorageKey);
+      if (!draft) return;
+      manualDraftRemoteSyncRef.current = true;
+      setMode('MANUAL');
+      setAdditionalMessage(draft.additionalMessage);
+      setManualAmount(draft.amount);
+      setManualCategoryId(draft.categoryId);
+      setManualDescription(draft.description);
+      setManualDueDate(draft.dueDate);
+      setGuestName(draft.guestName);
+      setGuestPhone(draft.guestPhone);
+      setManualChargeIdempotencyKey(draft.idempotencyKey);
+      setPayerType(draft.payerType);
+      setSelectedClient(draft.selectedClient);
+      setManualSubmissionAttempted(draft.submissionAttempted);
+      setCreatedReceivableId(draft.createdReceivableId);
+      if (draft.createdReceivableId) {
+        void getReceivable(draft.createdReceivableId).then((receivable) => {
+          setSelectedReceivable(receivable);
+          setManualChargeCreated(true);
+        });
+      } else {
+        setSelectedReceivable(null);
+        setManualChargeCreated(false);
+        setIntent(null);
+      }
+    }
+
+    window.addEventListener('storage', synchronizeManualDraft);
+    return () => window.removeEventListener('storage', synchronizeManualDraft);
+  }, [manualDraftStorageKey]);
+
+  useEffect(() => {
+    if (!manualDraftHydrated || mode !== 'MANUAL') return;
+    if (manualDraftRemoteSyncRef.current) {
+      manualDraftRemoteSyncRef.current = false;
+      return;
+    }
+    const draft: StoredManualChargeDraft = {
+      additionalMessage,
+      amount: manualAmount,
+      categoryId: manualCategoryId,
+      createdReceivableId,
+      description: manualDescription,
+      dueDate: manualDueDate,
+      guestName,
+      guestPhone,
+      idempotencyKey: manualChargeIdempotencyKey,
+      payerType,
+      selectedClient,
+      submissionAttempted: manualSubmissionAttempted,
+      version: 1,
+    };
+    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, draft);
+  }, [
+    additionalMessage,
+    createdReceivableId,
+    guestName,
+    guestPhone,
+    manualAmount,
+    manualCategoryId,
+    manualChargeIdempotencyKey,
+    manualDescription,
+    manualDraftHydrated,
+    manualDueDate,
+    manualDraftStorageKey,
+    manualSubmissionAttempted,
+    mode,
+    payerType,
+    selectedClient,
+  ]);
 
   useEffect(() => {
     if (mode !== 'MANUAL' || categories.length) return;
@@ -240,6 +422,67 @@ export function ConversationPixModal({
     }
   }
 
+  function writeManualDraft(overrides: Partial<StoredManualChargeDraft> = {}) {
+    const draft: StoredManualChargeDraft = {
+      additionalMessage,
+      amount: manualAmount,
+      categoryId: manualCategoryId,
+      createdReceivableId,
+      description: manualDescription,
+      dueDate: manualDueDate,
+      guestName,
+      guestPhone,
+      idempotencyKey: manualChargeIdempotencyKey,
+      payerType,
+      selectedClient,
+      submissionAttempted: manualSubmissionAttempted,
+      version: 1,
+      ...overrides,
+    };
+    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, draft);
+  }
+
+  function startNewManualCharge() {
+    const nextPayerType: ManualPayerType = conversation.client ? 'REGISTERED_CLIENT' : 'GUEST';
+    const nextClient = conversation.client ? selectedClient : null;
+    const nextIdempotencyKey = newManualChargeIdempotencyKey(operatorId, conversation.id);
+    const nextDraft: StoredManualChargeDraft = {
+      additionalMessage: '',
+      amount: '',
+      categoryId: categories[0]?.id ?? '',
+      createdReceivableId: null,
+      description: '',
+      dueDate: todayInSaoPaulo(),
+      guestName: conversation.contactName ?? conversation.displayName ?? '',
+      guestPhone: conversation.phone,
+      idempotencyKey: nextIdempotencyKey,
+      payerType: nextPayerType,
+      selectedClient: nextClient,
+      submissionAttempted: false,
+      version: 1,
+    };
+    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, nextDraft);
+    setMode('MANUAL');
+    setManualChargeIdempotencyKey(nextIdempotencyKey);
+    setManualDescription('');
+    setManualAmount('');
+    setManualCategoryId(categories[0]?.id ?? '');
+    setManualDueDate(todayInSaoPaulo());
+    setPayerType(nextPayerType);
+    setSelectedClient(nextClient);
+    setGuestName(conversation.contactName ?? conversation.displayName ?? '');
+    setGuestPhone(conversation.phone);
+    setAdditionalMessage('');
+    setManualSubmissionAttempted(false);
+    setCreatedReceivableId(null);
+    setManualChargeCreated(false);
+    setSelectedReceivable(null);
+    setIntent(null);
+    setPreview(null);
+    setReviewing(false);
+    setError('');
+  }
+
   async function createConversationManualCharge() {
     if (manualChargeActionRef.current || loading) return;
     const amount = Number(manualAmount.replace(',', '.'));
@@ -264,6 +507,8 @@ export function ConversationPixModal({
     }
 
     manualChargeActionRef.current = true;
+    setManualSubmissionAttempted(true);
+    writeManualDraft({ submissionAttempted: true });
     setLoading(true);
     setError('');
     try {
@@ -272,13 +517,15 @@ export function ConversationPixModal({
         categoryId: manualCategoryId,
         description,
         dueDate: manualDueDate,
-        idempotencyKey: manualChargeIdempotencyKeyRef.current,
+        idempotencyKey: manualChargeIdempotencyKey,
         payerType,
         ...(payerType === 'REGISTERED_CLIENT'
           ? { clientId: selectedClient!.id }
           : { payerName: guestName.trim(), payerPhone: guestPhone.trim() }),
       });
       setSelectedReceivable(receivable);
+      setCreatedReceivableId(receivable.id);
+      writeManualDraft({ createdReceivableId: receivable.id, submissionAttempted: true });
       setIntent(currentPix(receivable));
       setManualChargeCreated(true);
       setPreview(null);
@@ -435,6 +682,7 @@ export function ConversationPixModal({
                 <label className={payerType === 'REGISTERED_CLIENT' ? 'active' : ''}>
                   <input
                     checked={payerType === 'REGISTERED_CLIENT'}
+                    disabled={manualSubmissionAttempted}
                     name="conversation-pix-payer"
                     type="radio"
                     onChange={() => setPayerType('REGISTERED_CLIENT')}
@@ -444,6 +692,7 @@ export function ConversationPixModal({
                 <label className={payerType === 'GUEST' ? 'active' : ''}>
                   <input
                     checked={payerType === 'GUEST'}
+                    disabled={manualSubmissionAttempted}
                     name="conversation-pix-payer"
                     type="radio"
                     onChange={() => setPayerType('GUEST')}
@@ -459,6 +708,7 @@ export function ConversationPixModal({
                   <label className="field">
                     <span>Nome do pagador</span>
                     <input
+                      disabled={manualSubmissionAttempted}
                       value={guestName}
                       onChange={(event) => setGuestName(event.target.value)}
                     />
@@ -466,6 +716,7 @@ export function ConversationPixModal({
                   <label className="field">
                     <span>Telefone do pagador</span>
                     <input
+                      disabled={manualSubmissionAttempted}
                       inputMode="tel"
                       value={guestPhone}
                       onChange={(event) => setGuestPhone(event.target.value)}
@@ -485,6 +736,7 @@ export function ConversationPixModal({
               <div>
                 <Search size={17} />
                 <input
+                  disabled={mode === 'MANUAL' && manualSubmissionAttempted}
                   value={search}
                   placeholder="Nome, telefone ou código"
                   onChange={(event) => setSearch(event.target.value)}
@@ -496,7 +748,12 @@ export function ConversationPixModal({
           (mode === 'EXISTING' || (mode === 'MANUAL' && payerType === 'REGISTERED_CLIENT')) ? (
             <div className="conversation-pix-client-results" role="listbox">
               {clients.map((client) => (
-                <button key={client.id} type="button" onClick={() => void selectClient(client)}>
+                <button
+                  key={client.id}
+                  type="button"
+                  disabled={mode === 'MANUAL' && manualSubmissionAttempted}
+                  onClick={() => void selectClient(client)}
+                >
                   <strong>{client.name}</strong>
                   <span>
                     {client.reference} · {client.phoneNormalized}
@@ -548,6 +805,7 @@ export function ConversationPixModal({
               <label className="field conversation-pix-form-wide">
                 <span>Descrição</span>
                 <input
+                  disabled={manualSubmissionAttempted}
                   maxLength={160}
                   value={manualDescription}
                   onChange={(event) => setManualDescription(event.target.value)}
@@ -556,6 +814,7 @@ export function ConversationPixModal({
               <label className="field">
                 <span>Categoria</span>
                 <select
+                  disabled={manualSubmissionAttempted}
                   value={manualCategoryId}
                   onChange={(event) => setManualCategoryId(event.target.value)}
                 >
@@ -570,6 +829,7 @@ export function ConversationPixModal({
               <label className="field">
                 <span>Valor em reais</span>
                 <input
+                  disabled={manualSubmissionAttempted}
                   inputMode="decimal"
                   min="0.01"
                   step="0.01"
@@ -581,6 +841,7 @@ export function ConversationPixModal({
               <label className="field">
                 <span>Vencimento</span>
                 <input
+                  disabled={manualSubmissionAttempted}
                   min={todayInSaoPaulo()}
                   type="date"
                   value={manualDueDate}
@@ -595,12 +856,23 @@ export function ConversationPixModal({
               <button
                 className="primary-button conversation-pix-form-wide"
                 type="button"
-                disabled={loading}
+                disabled={loading || !manualDraftHydrated}
                 onClick={() => void createConversationManualCharge()}
               >
-                {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />} Criar
-                cobrança
+                {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />}{' '}
+                {manualSubmissionAttempted ? 'Recuperar cobrança' : 'Criar cobrança'}
               </button>
+              {manualSubmissionAttempted ? (
+                <div className="conversation-pix-form-wide">
+                  <p className="form-warning" role="status">
+                    Esta tentativa está vinculada ao rascunho salvo. Os dados ficam bloqueados até a
+                    cobrança ser recuperada ou você iniciar uma nova cobrança explicitamente.
+                  </p>
+                  <button className="secondary-button" type="button" onClick={startNewManualCharge}>
+                    Iniciar nova cobrança
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -628,6 +900,9 @@ export function ConversationPixModal({
                   <dd>{formatDate(selectedReceivable.dueDate)}</dd>
                 </div>
               </dl>
+              <button className="secondary-button" type="button" onClick={startNewManualCharge}>
+                Iniciar nova cobrança
+              </button>
             </div>
           ) : null}
 

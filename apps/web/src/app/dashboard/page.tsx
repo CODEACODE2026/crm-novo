@@ -1533,6 +1533,7 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
         ) : null}
         {view === 'conversations' ? (
           <WhatsAppInbox
+            operatorId={user.id}
             restoreRequest={whatsAppRestoreRequest}
             onBackToConversationList={handleBackToWhatsAppConversationList}
             onBackToDashboard={handleBackToDashboard}

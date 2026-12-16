@@ -15,6 +15,8 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     users: new Set<string>(),
     plans: new Set<string>(),
     clients: new Set<string>(),
+    connections: new Set<string>(),
+    conversations: new Set<string>(),
   };
 
   beforeAll(async () => {
@@ -23,6 +25,24 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
 
   afterEach(async () => {
     const clientIds = [...created.clients];
+    const conversationIds = [...created.conversations];
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRawUnsafe(
+        'ALTER TABLE "manual_charge_conversation_attempt_events" DISABLE TRIGGER "manual_charge_attempt_events_append_only"',
+      );
+      await tx.manualChargeConversationAttemptEvent.deleteMany({
+        where: { attempt: { conversationId: { in: conversationIds } } },
+      });
+      await tx.manualChargeConversationAttempt.deleteMany({
+        where: { conversationId: { in: conversationIds } },
+      });
+      await tx.$executeRawUnsafe(
+        'ALTER TABLE "manual_charge_conversation_attempt_events" ENABLE TRIGGER "manual_charge_attempt_events_append_only"',
+      );
+    });
+    await prisma.messageDispatch.deleteMany({
+      where: { receivable: { clientId: { in: clientIds } } },
+    });
     await prisma.receivableAuditEvent.deleteMany({
       where: { receivable: { clientId: { in: clientIds } } },
     });
@@ -41,6 +61,8 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     await prisma.clientEvent.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.receivable.deleteMany({ where: { clientId: { in: clientIds } } });
     await prisma.clientReference.deleteMany({ where: { clientId: { in: clientIds } } });
+    await prisma.whatsAppConversation.deleteMany({ where: { id: { in: conversationIds } } });
+    await prisma.whatsAppConnection.deleteMany({ where: { id: { in: [...created.connections] } } });
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
     await prisma.financialCategory.deleteMany({ where: { id: { in: [...created.categories] } } });
     await prisma.user.deleteMany({ where: { id: { in: [...created.users] } } });
@@ -325,6 +347,191 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     ).rejects.toThrow('ja pertence a outra cobranca avulsa');
   });
 
+  it('serializes conversation attempts across operators and recovers a committed charge', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { conversationId } = await createConversationFixture(fixture.clientId);
+    const secondUser = await prisma.user.create({
+      data: {
+        name: 'Second CHAT PIX operator',
+        email: `chat-pix-second-${randomUUID()}@example.test`,
+        passwordHash: 'not-used-by-test',
+      },
+    });
+    created.users.add(secondUser.id);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX ATTEMPT ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const firstService = createService(createProvider());
+    const secondService = createService(createProvider());
+
+    const [firstAttempt, secondAttempt] = await Promise.all([
+      firstService.beginManualChargeConversationAttempt({ conversationId }, fixture.userId),
+      secondService.beginManualChargeConversationAttempt({ conversationId }, secondUser.id),
+    ]);
+    expect(secondAttempt.id).toBe(firstAttempt.id);
+
+    const dto = {
+      amount: 91.25,
+      categoryId: category.id,
+      description: 'Cobranca conversacional persistente',
+      dueDate: '2026-12-16',
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+    const [firstCharge, replayedCharge] = await Promise.all([
+      firstService.createConversationManualCharge(firstAttempt.id, dto, fixture.userId),
+      secondService.createConversationManualCharge(firstAttempt.id, dto, secondUser.id),
+    ]);
+    expect(replayedCharge.id).toBe(firstCharge.id);
+
+    const recovered = await createService(createProvider()).beginManualChargeConversationAttempt(
+      { conversationId },
+      secondUser.id,
+    );
+    expect(recovered).toMatchObject({ id: firstAttempt.id, status: 'CHARGE_CREATED' });
+    expect(recovered.receivable?.id).toBe(firstCharge.id);
+    await expect(
+      firstService.createConversationManualCharge(
+        firstAttempt.id,
+        { ...dto, amount: 92.25 },
+        fixture.userId,
+      ),
+    ).rejects.toThrow('outro payload');
+    await expect(
+      prisma.receivable.count({
+        where: { manualChargeConversationAttempt: { id: firstAttempt.id } },
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      prisma.manualChargeConversationAttemptEvent.count({
+        where: { attemptId: firstAttempt.id, type: 'CHARGE_BOUND' },
+      }),
+    ).resolves.toBe(1);
+    const boundEvent = await prisma.manualChargeConversationAttemptEvent.findFirstOrThrow({
+      where: { attemptId: firstAttempt.id, type: 'CHARGE_BOUND' },
+      select: { id: true },
+    });
+    await expect(
+      prisma.$executeRaw`UPDATE "manual_charge_conversation_attempt_events" SET "metadata" = '{}'::jsonb WHERE "id" = ${boundEvent.id}::uuid`,
+    ).rejects.toThrow('append-only');
+    await expect(
+      prisma.$executeRaw`DELETE FROM "manual_charge_conversation_attempt_events" WHERE "id" = ${boundEvent.id}::uuid`,
+    ).rejects.toThrow('append-only');
+
+    const authorizations = await Promise.allSettled([
+      firstService.authorizeNextManualChargeConversationAttempt(
+        firstAttempt.id,
+        { confirmed: true, justification: 'Primeira cobranca concluida; nova venda distinta.' },
+        fixture.userId,
+      ),
+      secondService.authorizeNextManualChargeConversationAttempt(
+        firstAttempt.id,
+        { confirmed: true, justification: 'Concorrencia controlada entre operadores.' },
+        secondUser.id,
+      ),
+    ]);
+    expect(authorizations.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(authorizations.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    const authorized = authorizations.find((result) => result.status === 'fulfilled');
+    if (!authorized || authorized.status !== 'fulfilled') {
+      throw new Error('Expected one authorized successor attempt.');
+    }
+    await expect(
+      firstService.createConversationManualCharge(authorized.value.id, dto, fixture.userId),
+    ).rejects.toThrow('equivalente');
+    const distinct = await firstService.createConversationManualCharge(
+      authorized.value.id,
+      { ...dto, description: 'Segunda venda comprovadamente distinta' },
+      fixture.userId,
+    );
+    expect(distinct.id).not.toBe(firstCharge.id);
+    await expect(
+      prisma.manualChargeConversationAttempt.count({
+        where: { conversationId, status: { in: ['DRAFT', 'CHARGE_CREATED'] } },
+      }),
+    ).resolves.toBe(1);
+  });
+
+  it('keeps PIX generation and FIX4 remote uncertainty blocking a next attempt', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { connectionId, conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX BLOCKER ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const service = createService(createProvider());
+    const attempt = await service.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const charge = await service.createConversationManualCharge(
+      attempt.id,
+      {
+        amount: 38.4,
+        categoryId: category.id,
+        description: 'Cobranca com resultado incerto',
+        dueDate: '2026-12-16',
+        payerType: ManualChargePayerType.REGISTERED_CLIENT,
+        clientId: fixture.clientId,
+      },
+      fixture.userId,
+    );
+    const intent = await prisma.paymentIntent.create({
+      data: {
+        receivableId: charge.id,
+        provider: 'FASTFLOW',
+        status: 'CREATED',
+        amount: new Prisma.Decimal('38.40'),
+      },
+    });
+    await expect(
+      service.authorizeNextManualChargeConversationAttempt(
+        attempt.id,
+        { confirmed: true, justification: 'Tentativa indevida durante PIX incerto.' },
+        fixture.userId,
+      ),
+    ).rejects.toThrow('resultado incerto');
+    await prisma.paymentIntent.update({
+      where: { id: intent.id },
+      data: { status: 'WAITING_PAYMENT', pixCopyPaste: 'PIX-SAFE' },
+    });
+    await prisma.messageDispatch.create({
+      data: {
+        clientId: fixture.clientId,
+        receivableId: charge.id,
+        whatsAppConnectionId: connectionId,
+        phone: '5511999991234',
+        body: 'PIX',
+        origin: 'MANUAL',
+        status: 'FAILED',
+        requestId: `chat-pix-unknown-${randomUUID()}`,
+        errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+        errorMessage: 'resultado remoto desconhecido',
+      },
+    });
+    await expect(
+      createService(createProvider()).authorizeNextManualChargeConversationAttempt(
+        attempt.id,
+        { confirmed: true, justification: 'Tentativa indevida durante envio incerto.' },
+        fixture.userId,
+      ),
+    ).rejects.toThrow('resultado incerto');
+    await expect(
+      prisma.manualChargeConversationAttemptEvent.count({
+        where: { attemptId: attempt.id, type: 'NEXT_ATTEMPT_BLOCKED' },
+      }),
+    ).resolves.toBe(2);
+  });
+
   it('reuses the exact active grouped PIX for automated Billing', async () => {
     const fixture = await createFixture(
       {
@@ -485,5 +692,29 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     }
 
     return { userId: user.id, clientId: client.id, receivableIds, firstReceivableId };
+  }
+
+  async function createConversationFixture(clientId: string) {
+    const connection = await prisma.whatsAppConnection.create({
+      data: {
+        name: `CHAT PIX ATTEMPT ${randomUUID()}`,
+        providerTokenEncrypted: 'not-used-by-test',
+        status: 'CONNECTED',
+        connected: true,
+        loggedIn: true,
+      },
+    });
+    created.connections.add(connection.id);
+    const conversation = await prisma.whatsAppConversation.create({
+      data: {
+        whatsAppConnectionId: connection.id,
+        clientId,
+        phone: '+55 11 99999-1234',
+        phoneNormalized: '5511999991234',
+        phoneE164: '+5511999991234',
+      },
+    });
+    created.conversations.add(conversation.id);
+    return { connectionId: connection.id, conversationId: conversation.id };
   }
 });

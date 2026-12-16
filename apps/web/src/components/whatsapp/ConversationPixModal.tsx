@@ -1,15 +1,16 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, FilePlus2, Loader2, QrCode, ReceiptText, Search, X } from 'lucide-react';
 import {
-  createManualCharge,
+  authorizeNextManualChargeConversationAttempt,
+  beginManualChargeConversationAttempt,
+  createConversationManualCharge,
   createReceivablePix,
   authorizePaymentIntentWhatsAppResend,
   formatCurrency,
   formatDate,
   getClient,
-  getReceivable,
   listFinancialCategories,
   listClientOptions,
   listReceivables,
@@ -20,6 +21,7 @@ import {
   sendPaymentIntentWhatsApp,
   type ClientOption,
   type FinancialCategory,
+  type ManualChargeConversationAttempt,
   type PaymentIntent,
   type PixWhatsAppConversationPreview,
   type Receivable,
@@ -46,58 +48,59 @@ function pixState(receivable: Receivable) {
 type PixModalMode = 'CHOICE' | 'EXISTING' | 'MANUAL';
 type ManualPayerType = 'REGISTERED_CLIENT' | 'GUEST';
 
-export type StoredManualChargeDraft = {
-  additionalMessage: string;
-  amount: string;
-  categoryId: string;
-  createdReceivableId: string | null;
-  description: string;
-  dueDate: string;
-  guestName: string;
-  guestPhone: string;
-  idempotencyKey: string;
-  payerType: ManualPayerType;
-  selectedClient: ClientOption | null;
-  submissionAttempted: boolean;
-  version: 1;
+export type StoredManualChargeAttemptRef = {
+  attemptId: string;
+  operatorId: string;
+  version: 2;
 };
 
-export function manualChargeDraftStorageKey(operatorId: string, conversationId: string) {
-  return `crm:chat-pix-manual-draft:v1:${operatorId}:${conversationId}`;
+const manualChargeAttemptStoragePrefix = 'crm:chat-pix-manual-attempt:v2:';
+
+export function manualChargeAttemptStorageKey(operatorId: string, conversationId: string) {
+  return `${manualChargeAttemptStoragePrefix}${operatorId}:${conversationId}`;
 }
 
-export function initialManualChargeIdempotencyKey(operatorId: string, conversationId: string) {
-  return `chat-manual-charge:${operatorId}:${conversationId}`;
-}
-
-export function newManualChargeIdempotencyKey(operatorId: string, conversationId: string) {
-  return `chat-manual-charge:${operatorId.slice(0, 8)}:${conversationId.slice(0, 8)}:${crypto.randomUUID()}`;
-}
-
-export function readManualChargeDraft(
+export function readManualChargeAttemptRef(
   storage: Pick<Storage, 'getItem' | 'removeItem'>,
   key: string,
 ) {
   const raw = storage.getItem(key);
   if (!raw) return null;
   try {
-    const draft = JSON.parse(raw) as Partial<StoredManualChargeDraft>;
-    if (draft.version !== 1 || typeof draft.idempotencyKey !== 'string') {
-      throw new Error('invalid manual charge draft');
+    const reference = JSON.parse(raw) as Partial<StoredManualChargeAttemptRef>;
+    if (
+      reference.version !== 2 ||
+      typeof reference.attemptId !== 'string' ||
+      typeof reference.operatorId !== 'string'
+    ) {
+      throw new Error('invalid manual charge attempt reference');
     }
-    return draft as StoredManualChargeDraft;
+    return reference as StoredManualChargeAttemptRef;
   } catch {
     storage.removeItem(key);
     return null;
   }
 }
 
-export function writeManualChargeDraft(
+export function writeManualChargeAttemptRef(
   storage: Pick<Storage, 'setItem'>,
   key: string,
-  draft: StoredManualChargeDraft,
+  reference: StoredManualChargeAttemptRef,
 ) {
-  storage.setItem(key, JSON.stringify(draft));
+  storage.setItem(key, JSON.stringify(reference));
+}
+
+export function clearManualChargeAttemptRefsForOtherOperators(
+  storage: Pick<Storage, 'key' | 'length' | 'removeItem'>,
+  operatorId: string,
+) {
+  const ownPrefix = `${manualChargeAttemptStoragePrefix}${operatorId}:`;
+  for (let index = storage.length - 1; index >= 0; index -= 1) {
+    const key = storage.key(index);
+    if (key?.startsWith(manualChargeAttemptStoragePrefix) && !key.startsWith(ownPrefix)) {
+      storage.removeItem(key);
+    }
+  }
 }
 
 function todayInSaoPaulo() {
@@ -144,14 +147,10 @@ export function ConversationPixModal({
   const [resolutionJustification, setResolutionJustification] = useState('');
   const [resendAuthorization, setResendAuthorization] = useState<string | null>(null);
   const requestIdRef = useRef<string | null>(null);
-  const [manualChargeIdempotencyKey, setManualChargeIdempotencyKey] = useState(() =>
-    initialManualChargeIdempotencyKey(operatorId, conversation.id),
-  );
   const manualChargeActionRef = useRef(false);
-  const manualDraftRemoteSyncRef = useRef(false);
-  const [manualDraftHydrated, setManualDraftHydrated] = useState(false);
+  const [manualAttemptId, setManualAttemptId] = useState<string | null>(null);
+  const [manualAttemptHydrated, setManualAttemptHydrated] = useState(false);
   const [manualSubmissionAttempted, setManualSubmissionAttempted] = useState(false);
-  const [createdReceivableId, setCreatedReceivableId] = useState<string | null>(null);
   const [categories, setCategories] = useState<FinancialCategory[]>([]);
   const [payerType, setPayerType] = useState<ManualPayerType>(
     conversation.client ? 'REGISTERED_CLIENT' : 'GUEST',
@@ -166,126 +165,73 @@ export function ConversationPixModal({
   const [guestPhone, setGuestPhone] = useState(conversation.phone);
   const [manualChargeCreated, setManualChargeCreated] = useState(false);
 
-  const manualDraftStorageKey = useMemo(
-    () => manualChargeDraftStorageKey(operatorId, conversation.id),
+  const manualAttemptStorageKey = useMemo(
+    () => manualChargeAttemptStorageKey(operatorId, conversation.id),
     [conversation.id, operatorId],
   );
 
-  useEffect(() => {
-    const draft = readManualChargeDraft(window.localStorage, manualDraftStorageKey);
-    if (!draft) {
-      setManualDraftHydrated(true);
-      return;
-    }
-
-    try {
-      setMode('MANUAL');
-      setAdditionalMessage(draft.additionalMessage ?? '');
-      setManualAmount(draft.amount ?? '');
-      setManualCategoryId(draft.categoryId ?? '');
-      setManualDescription(draft.description ?? '');
-      setManualDueDate(draft.dueDate ?? todayInSaoPaulo());
-      setGuestName(draft.guestName ?? conversation.contactName ?? conversation.displayName ?? '');
-      setGuestPhone(draft.guestPhone ?? conversation.phone);
-      setManualChargeIdempotencyKey(draft.idempotencyKey);
-      setPayerType(draft.payerType === 'REGISTERED_CLIENT' ? 'REGISTERED_CLIENT' : 'GUEST');
-      setSelectedClient(draft.selectedClient ?? null);
-      setManualSubmissionAttempted(Boolean(draft.submissionAttempted));
-      setCreatedReceivableId(draft.createdReceivableId ?? null);
-      if (draft.createdReceivableId) {
-        void getReceivable(draft.createdReceivableId)
-          .then((receivable) => {
-            setSelectedReceivable(receivable);
-            setManualChargeCreated(true);
-          })
-          .catch(() => {
-            setError('A cobrança criada não pôde ser recuperada. Verifique o financeiro.');
-          });
-      }
-    } finally {
-      setManualDraftHydrated(true);
-    }
-  }, [
-    conversation.contactName,
-    conversation.displayName,
-    conversation.phone,
-    manualDraftStorageKey,
-  ]);
-
-  useEffect(() => {
-    function synchronizeManualDraft(event: StorageEvent) {
-      if (event.storageArea !== window.localStorage || event.key !== manualDraftStorageKey) return;
-      const draft = readManualChargeDraft(window.localStorage, manualDraftStorageKey);
-      if (!draft) return;
-      manualDraftRemoteSyncRef.current = true;
-      setMode('MANUAL');
-      setAdditionalMessage(draft.additionalMessage);
-      setManualAmount(draft.amount);
-      setManualCategoryId(draft.categoryId);
-      setManualDescription(draft.description);
-      setManualDueDate(draft.dueDate);
-      setGuestName(draft.guestName);
-      setGuestPhone(draft.guestPhone);
-      setManualChargeIdempotencyKey(draft.idempotencyKey);
-      setPayerType(draft.payerType);
-      setSelectedClient(draft.selectedClient);
-      setManualSubmissionAttempted(draft.submissionAttempted);
-      setCreatedReceivableId(draft.createdReceivableId);
-      if (draft.createdReceivableId) {
-        void getReceivable(draft.createdReceivableId).then((receivable) => {
-          setSelectedReceivable(receivable);
-          setManualChargeCreated(true);
-        });
+  const applyManualAttempt = useCallback(
+    (attempt: ManualChargeConversationAttempt) => {
+      setManualAttemptId(attempt.id);
+      writeManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey, {
+        attemptId: attempt.id,
+        operatorId,
+        version: 2,
+      });
+      if (attempt.receivable) {
+        setSelectedReceivable(attempt.receivable);
+        setIntent(currentPix(attempt.receivable));
+        setManualChargeCreated(true);
+        setManualSubmissionAttempted(true);
       } else {
         setSelectedReceivable(null);
-        setManualChargeCreated(false);
         setIntent(null);
+        setManualChargeCreated(false);
+        setManualSubmissionAttempted(false);
       }
-    }
-
-    window.addEventListener('storage', synchronizeManualDraft);
-    return () => window.removeEventListener('storage', synchronizeManualDraft);
-  }, [manualDraftStorageKey]);
+    },
+    [manualAttemptStorageKey, operatorId],
+  );
 
   useEffect(() => {
-    if (!manualDraftHydrated || mode !== 'MANUAL') return;
-    if (manualDraftRemoteSyncRef.current) {
-      manualDraftRemoteSyncRef.current = false;
-      return;
+    clearManualChargeAttemptRefsForOtherOperators(window.localStorage, operatorId);
+    const reference = readManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey);
+    if (reference?.operatorId === operatorId) {
+      setManualAttemptId(reference.attemptId);
+      setMode('MANUAL');
     }
-    const draft: StoredManualChargeDraft = {
-      additionalMessage,
-      amount: manualAmount,
-      categoryId: manualCategoryId,
-      createdReceivableId,
-      description: manualDescription,
-      dueDate: manualDueDate,
-      guestName,
-      guestPhone,
-      idempotencyKey: manualChargeIdempotencyKey,
-      payerType,
-      selectedClient,
-      submissionAttempted: manualSubmissionAttempted,
-      version: 1,
-    };
-    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, draft);
-  }, [
-    additionalMessage,
-    createdReceivableId,
-    guestName,
-    guestPhone,
-    manualAmount,
-    manualCategoryId,
-    manualChargeIdempotencyKey,
-    manualDescription,
-    manualDraftHydrated,
-    manualDueDate,
-    manualDraftStorageKey,
-    manualSubmissionAttempted,
-    mode,
-    payerType,
-    selectedClient,
-  ]);
+  }, [manualAttemptStorageKey, operatorId]);
+
+  useEffect(() => {
+    if (mode !== 'MANUAL') return;
+    setManualAttemptHydrated(false);
+    setLoading(true);
+    setError('');
+    void beginManualChargeConversationAttempt(conversation.id)
+      .then(applyManualAttempt)
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao recuperar a tentativa.'),
+      )
+      .finally(() => {
+        setManualAttemptHydrated(true);
+        setLoading(false);
+      });
+  }, [applyManualAttempt, conversation.id, mode]);
+
+  useEffect(() => {
+    function synchronizeManualAttempt(event: StorageEvent) {
+      if (event.storageArea !== window.localStorage || event.key !== manualAttemptStorageKey)
+        return;
+      const reference = readManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey);
+      if (!reference || reference.operatorId !== operatorId) return;
+      setManualAttemptId(reference.attemptId);
+      setMode('MANUAL');
+      void beginManualChargeConversationAttempt(conversation.id).then(applyManualAttempt);
+    }
+
+    window.addEventListener('storage', synchronizeManualAttempt);
+    return () => window.removeEventListener('storage', synchronizeManualAttempt);
+  }, [applyManualAttempt, conversation.id, manualAttemptStorageKey, operatorId]);
 
   useEffect(() => {
     if (mode !== 'MANUAL' || categories.length) return;
@@ -422,48 +368,39 @@ export function ConversationPixModal({
     }
   }
 
-  function writeManualDraft(overrides: Partial<StoredManualChargeDraft> = {}) {
-    const draft: StoredManualChargeDraft = {
-      additionalMessage,
-      amount: manualAmount,
-      categoryId: manualCategoryId,
-      createdReceivableId,
-      description: manualDescription,
-      dueDate: manualDueDate,
-      guestName,
-      guestPhone,
-      idempotencyKey: manualChargeIdempotencyKey,
-      payerType,
-      selectedClient,
-      submissionAttempted: manualSubmissionAttempted,
-      version: 1,
-      ...overrides,
-    };
-    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, draft);
-  }
+  async function startNewManualCharge() {
+    if (!manualAttemptId || loading || manualChargeActionRef.current) return;
+    if (
+      !window.confirm(
+        'Iniciar uma nova cobrança? A API verificará PIX e envios pendentes antes de autorizar.',
+      )
+    ) {
+      return;
+    }
+    manualChargeActionRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const nextAttempt = await authorizeNextManualChargeConversationAttempt(
+        manualAttemptId,
+        'Operador confirmou explicitamente uma nova cobrança pela conversa.',
+      );
+      applyManualAttempt(nextAttempt);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'A tentativa atual ainda não permite iniciar outra cobrança.',
+      );
+      return;
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
+    }
 
-  function startNewManualCharge() {
     const nextPayerType: ManualPayerType = conversation.client ? 'REGISTERED_CLIENT' : 'GUEST';
     const nextClient = conversation.client ? selectedClient : null;
-    const nextIdempotencyKey = newManualChargeIdempotencyKey(operatorId, conversation.id);
-    const nextDraft: StoredManualChargeDraft = {
-      additionalMessage: '',
-      amount: '',
-      categoryId: categories[0]?.id ?? '',
-      createdReceivableId: null,
-      description: '',
-      dueDate: todayInSaoPaulo(),
-      guestName: conversation.contactName ?? conversation.displayName ?? '',
-      guestPhone: conversation.phone,
-      idempotencyKey: nextIdempotencyKey,
-      payerType: nextPayerType,
-      selectedClient: nextClient,
-      submissionAttempted: false,
-      version: 1,
-    };
-    writeManualChargeDraft(window.localStorage, manualDraftStorageKey, nextDraft);
     setMode('MANUAL');
-    setManualChargeIdempotencyKey(nextIdempotencyKey);
     setManualDescription('');
     setManualAmount('');
     setManualCategoryId(categories[0]?.id ?? '');
@@ -474,7 +411,6 @@ export function ConversationPixModal({
     setGuestPhone(conversation.phone);
     setAdditionalMessage('');
     setManualSubmissionAttempted(false);
-    setCreatedReceivableId(null);
     setManualChargeCreated(false);
     setSelectedReceivable(null);
     setIntent(null);
@@ -483,8 +419,8 @@ export function ConversationPixModal({
     setError('');
   }
 
-  async function createConversationManualCharge() {
-    if (manualChargeActionRef.current || loading) return;
+  async function submitConversationManualCharge() {
+    if (manualChargeActionRef.current || loading || !manualAttemptId) return;
     const amount = Number(manualAmount.replace(',', '.'));
     const description = manualDescription.trim();
     if (
@@ -508,24 +444,20 @@ export function ConversationPixModal({
 
     manualChargeActionRef.current = true;
     setManualSubmissionAttempted(true);
-    writeManualDraft({ submissionAttempted: true });
     setLoading(true);
     setError('');
     try {
-      const receivable = await createManualCharge({
+      const receivable = await createConversationManualCharge(manualAttemptId, {
         amount,
         categoryId: manualCategoryId,
         description,
         dueDate: manualDueDate,
-        idempotencyKey: manualChargeIdempotencyKey,
         payerType,
         ...(payerType === 'REGISTERED_CLIENT'
           ? { clientId: selectedClient!.id }
           : { payerName: guestName.trim(), payerPhone: guestPhone.trim() }),
       });
       setSelectedReceivable(receivable);
-      setCreatedReceivableId(receivable.id);
-      writeManualDraft({ createdReceivableId: receivable.id, submissionAttempted: true });
       setIntent(currentPix(receivable));
       setManualChargeCreated(true);
       setPreview(null);
@@ -856,8 +788,8 @@ export function ConversationPixModal({
               <button
                 className="primary-button conversation-pix-form-wide"
                 type="button"
-                disabled={loading || !manualDraftHydrated}
-                onClick={() => void createConversationManualCharge()}
+                disabled={loading || !manualAttemptHydrated || !manualAttemptId}
+                onClick={() => void submitConversationManualCharge()}
               >
                 {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />}{' '}
                 {manualSubmissionAttempted ? 'Recuperar cobrança' : 'Criar cobrança'}
@@ -868,7 +800,11 @@ export function ConversationPixModal({
                     Esta tentativa está vinculada ao rascunho salvo. Os dados ficam bloqueados até a
                     cobrança ser recuperada ou você iniciar uma nova cobrança explicitamente.
                   </p>
-                  <button className="secondary-button" type="button" onClick={startNewManualCharge}>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => void startNewManualCharge()}
+                  >
                     Iniciar nova cobrança
                   </button>
                 </div>
@@ -900,7 +836,11 @@ export function ConversationPixModal({
                   <dd>{formatDate(selectedReceivable.dueDate)}</dd>
                 </div>
               </dl>
-              <button className="secondary-button" type="button" onClick={startNewManualCharge}>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => void startNewManualCharge()}
+              >
                 Iniciar nova cobrança
               </button>
             </div>

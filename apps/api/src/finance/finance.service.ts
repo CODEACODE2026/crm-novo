@@ -8,7 +8,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { createHash, createHmac, timingSafeEqual } from 'crypto';
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'crypto';
 import {
   FinancialTransactionOrigin,
   FinancialTransactionType,
@@ -36,6 +36,11 @@ import { getReceivableDisplayStatus } from '../renewals/receivable-presenter';
 import { CancelReceivableDto } from './dto/cancel-receivable.dto';
 import { CreateFinancialCategoryDto } from './dto/create-financial-category.dto';
 import { CreateManualChargeDto, ManualChargePayerType } from './dto/create-manual-charge.dto';
+import {
+  AuthorizeNextManualChargeAttemptDto,
+  BeginManualChargeConversationAttemptDto,
+  CreateConversationManualChargeDto,
+} from './dto/manual-charge-conversation-attempt.dto';
 import { CreateManualTransactionDto } from './dto/create-manual-transaction.dto';
 import {
   CreateReceivablePixDto,
@@ -566,70 +571,217 @@ export class FinanceService {
     }
 
     const dueDate = parseBusinessDate(dto.dueDate);
-    const receivableId = await this.prisma.$transaction(async (tx) => {
-      await this.acquireManualChargeIdempotencyLock(tx, idempotencyKey);
-      const existing = await tx.receivable.findFirst({
-        where: {
-          purpose: 'MANUAL_CHARGE',
-          manualChargeIdempotencyKey: idempotencyKey,
-        },
-      });
+    const receivableId = await this.prisma.$transaction((tx) =>
+      this.createManualChargeRecord(tx, dto, actorUserId, idempotencyKey, description, dueDate),
+    );
 
+    return this.loadPresentedManualCharge(receivableId);
+  }
+
+  async beginManualChargeConversationAttempt(
+    dto: BeginManualChargeConversationAttemptDto,
+    actorUserId: string,
+  ) {
+    const attemptId = await this.prisma.$transaction(async (tx) => {
+      await this.acquireManualChargeConversationLock(tx, dto.conversationId);
+      const conversation = await tx.whatsAppConversation.findUnique({
+        where: { id: dto.conversationId },
+        select: { id: true, status: true },
+      });
+      if (!conversation) throw new NotFoundException('Conversa WhatsApp nao encontrada.');
+      if (conversation.status !== 'OPEN') {
+        throw new ConflictException('Conversa encerrada nao pode iniciar cobranca avulsa.');
+      }
+
+      const existing = await tx.manualChargeConversationAttempt.findFirst({
+        where: { conversationId: dto.conversationId, status: { in: ['DRAFT', 'CHARGE_CREATED'] } },
+        orderBy: { createdAt: 'desc' },
+      });
       if (existing) {
-        this.assertManualChargeReplayCompatible(existing, dto, description, dueDate);
+        await tx.manualChargeConversationAttemptEvent.create({
+          data: {
+            attemptId: existing.id,
+            actorUserId,
+            type: 'ATTEMPT_RECOVERED',
+            metadata: { previousOperatorUserId: existing.operatorUserId },
+          },
+        });
         return existing.id;
       }
 
-      const category = await this.ensureActiveCategory(tx, dto.categoryId, 'ENTRADA');
-      const payer = await this.resolveManualChargePayer(tx, dto);
-
-      const created = await tx.receivable.create({
+      const created = await tx.manualChargeConversationAttempt.create({
         data: {
-          purpose: 'MANUAL_CHARGE',
-          status: 'PENDENTE',
-          description,
-          amount: dto.amount,
-          dueDate,
-          clientId: payer.clientId,
-          clientReferenceId: null,
-          payerName: payer.payerName,
-          payerPhone: payer.payerPhone,
-          payerPhoneNormalized: payer.payerPhoneNormalized,
-          financialCategoryId: category.id,
-          manualChargeIdempotencyKey: idempotencyKey,
+          operatorUserId: actorUserId,
+          conversationId: dto.conversationId,
+          idempotencyKey: `chat-manual-charge:${randomUUID()}`,
         },
       });
-
-      await this.createReceivableAuditEvent(tx, {
-        receivableId: created.id,
-        eventType: 'MANUAL_CHARGE_CREATED',
-        actorUserId,
-        payerNameSnapshot: payer.payerName,
-        payerPhoneMasked: this.maskPhone(payer.payerPhoneNormalized),
-        metadata: {
-          amount: dto.amount.toFixed(2),
-          dueDate: formatBusinessDate(dueDate),
-          categoryId: category.id,
-          payerType: dto.payerType,
-        },
+      await tx.manualChargeConversationAttemptEvent.create({
+        data: { attemptId: created.id, actorUserId, type: 'ATTEMPT_CREATED' },
       });
-
       return created.id;
     });
 
-    const receivable = await this.prisma.receivable.findUniqueOrThrow({
-      where: { id: receivableId },
-      include: {
-        client: true,
-        clientReference: { include: { plan: true } },
-        financialCategory: true,
-        renewal: true,
-        paymentTransaction: true,
-        paymentIntents: { orderBy: { createdAt: 'desc' } },
-      },
+    return this.loadPresentedManualChargeAttempt(attemptId);
+  }
+
+  async createConversationManualCharge(
+    attemptId: string,
+    dto: CreateConversationManualChargeDto,
+    actorUserId: string,
+  ) {
+    const description = dto.description.trim();
+    if (!description) throw new BadRequestException('Descricao obrigatoria para cobranca avulsa.');
+    const dueDate = parseBusinessDate(dto.dueDate);
+    const receivableId = await this.prisma.$transaction(async (tx) => {
+      const attempt = await tx.manualChargeConversationAttempt.findUnique({
+        where: { id: attemptId },
+      });
+      if (!attempt) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      await this.acquireManualChargeConversationLock(tx, attempt.conversationId);
+      const lockedAttempt = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
+        where: { id: attemptId },
+      });
+      if (lockedAttempt.status === 'CLOSED') {
+        throw new ConflictException('Tentativa encerrada. Recupere a tentativa ativa da conversa.');
+      }
+
+      const fullDto: CreateManualChargeDto = {
+        ...dto,
+        idempotencyKey: lockedAttempt.idempotencyKey,
+      };
+      const fingerprint = this.manualChargePayloadFingerprint(fullDto, description, dueDate);
+      if (lockedAttempt.payloadFingerprint && lockedAttempt.payloadFingerprint !== fingerprint) {
+        throw new ConflictException(
+          'A tentativa ja pertence a outro payload. Recupere a cobranca ou autorize uma nova.',
+        );
+      }
+      if (lockedAttempt.predecessorId) {
+        const predecessor = await tx.manualChargeConversationAttempt.findUnique({
+          where: { id: lockedAttempt.predecessorId },
+          select: { payloadFingerprint: true },
+        });
+        if (predecessor?.payloadFingerprint === fingerprint) {
+          throw new ConflictException(
+            'A nova cobranca e equivalente a anterior. Altere os dados da venda legitima.',
+          );
+        }
+      }
+
+      const createdId = await this.createManualChargeRecord(
+        tx,
+        fullDto,
+        actorUserId,
+        lockedAttempt.idempotencyKey,
+        description,
+        dueDate,
+      );
+      if (lockedAttempt.receivableId && lockedAttempt.receivableId !== createdId) {
+        throw new ConflictException('Tentativa vinculada a outra cobranca avulsa.');
+      }
+      if (!lockedAttempt.receivableId) {
+        await tx.manualChargeConversationAttempt.update({
+          where: { id: lockedAttempt.id },
+          data: {
+            operatorUserId: actorUserId,
+            payloadFingerprint: fingerprint,
+            receivableId: createdId,
+            status: 'CHARGE_CREATED',
+          },
+        });
+        await tx.manualChargeConversationAttemptEvent.create({
+          data: {
+            attemptId: lockedAttempt.id,
+            actorUserId,
+            type: 'CHARGE_BOUND',
+            metadata: { receivableId: createdId, payloadFingerprint: fingerprint },
+          },
+        });
+      }
+      return createdId;
     });
 
-    return this.presentReceivable(receivable);
+    return this.loadPresentedManualCharge(receivableId);
+  }
+
+  async authorizeNextManualChargeConversationAttempt(
+    attemptId: string,
+    dto: AuthorizeNextManualChargeAttemptDto,
+    actorUserId: string,
+  ) {
+    const result = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.manualChargeConversationAttempt.findUnique({
+        where: { id: attemptId },
+      });
+      if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      await this.acquireManualChargeConversationLock(tx, current.conversationId);
+      const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
+        where: { id: attemptId },
+        include: {
+          receivable: {
+            include: {
+              paymentIntents: { orderBy: { createdAt: 'desc' } },
+              messageDispatches: { orderBy: { createdAt: 'desc' } },
+            },
+          },
+        },
+      });
+      if (locked.status !== 'CHARGE_CREATED' || !locked.receivable) {
+        throw new ConflictException(
+          'A cobranca atual precisa ser recuperada antes de iniciar outra.',
+        );
+      }
+
+      const blockers = this.manualChargeNextAttemptBlockers(locked.receivable);
+      if (blockers.length) {
+        await tx.manualChargeConversationAttemptEvent.create({
+          data: {
+            attemptId: locked.id,
+            actorUserId,
+            type: 'NEXT_ATTEMPT_BLOCKED',
+            metadata: { blockers, justification: dto.justification },
+          },
+        });
+        return { blocked: blockers } as const;
+      }
+
+      await tx.manualChargeConversationAttempt.update({
+        where: { id: locked.id },
+        data: { status: 'CLOSED', closedAt: new Date() },
+      });
+      const next = await tx.manualChargeConversationAttempt.create({
+        data: {
+          operatorUserId: actorUserId,
+          conversationId: locked.conversationId,
+          predecessorId: locked.id,
+          idempotencyKey: `chat-manual-charge:${randomUUID()}`,
+        },
+      });
+      await tx.manualChargeConversationAttemptEvent.createMany({
+        data: [
+          {
+            attemptId: locked.id,
+            actorUserId,
+            type: 'NEXT_ATTEMPT_AUTHORIZED',
+            metadata: { nextAttemptId: next.id, justification: dto.justification },
+          },
+          {
+            attemptId: next.id,
+            actorUserId,
+            type: 'ATTEMPT_CREATED',
+            metadata: { predecessorAttemptId: locked.id },
+          },
+        ],
+      });
+      return { nextAttemptId: next.id } as const;
+    });
+
+    if ('blocked' in result) {
+      throw new ConflictException(
+        `A tentativa atual possui resultado incerto: ${result.blocked.join(', ')}.`,
+      );
+    }
+    return this.loadPresentedManualChargeAttempt(result.nextAttemptId);
   }
 
   async createReceivablePix(
@@ -5243,6 +5395,164 @@ export class FinanceService {
       'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
       `manual-charge:${idempotencyKey}`,
     );
+  }
+
+  private async acquireManualChargeConversationLock(
+    tx: Prisma.TransactionClient,
+    conversationId: string,
+  ) {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`manual-charge-conversation:${conversationId}`}, 0))`;
+  }
+
+  private async createManualChargeRecord(
+    tx: Prisma.TransactionClient,
+    dto: CreateManualChargeDto,
+    actorUserId: string,
+    idempotencyKey: string,
+    description: string,
+    dueDate: Date,
+  ) {
+    await this.acquireManualChargeIdempotencyLock(tx, idempotencyKey);
+    const existing = await tx.receivable.findFirst({
+      where: { purpose: 'MANUAL_CHARGE', manualChargeIdempotencyKey: idempotencyKey },
+    });
+    if (existing) {
+      this.assertManualChargeReplayCompatible(existing, dto, description, dueDate);
+      return existing.id;
+    }
+
+    const category = await this.ensureActiveCategory(tx, dto.categoryId, 'ENTRADA');
+    const payer = await this.resolveManualChargePayer(tx, dto);
+    const created = await tx.receivable.create({
+      data: {
+        purpose: 'MANUAL_CHARGE',
+        status: 'PENDENTE',
+        description,
+        amount: dto.amount,
+        dueDate,
+        clientId: payer.clientId,
+        clientReferenceId: null,
+        payerName: payer.payerName,
+        payerPhone: payer.payerPhone,
+        payerPhoneNormalized: payer.payerPhoneNormalized,
+        financialCategoryId: category.id,
+        manualChargeIdempotencyKey: idempotencyKey,
+      },
+    });
+    await this.createReceivableAuditEvent(tx, {
+      receivableId: created.id,
+      eventType: 'MANUAL_CHARGE_CREATED',
+      actorUserId,
+      payerNameSnapshot: payer.payerName,
+      payerPhoneMasked: this.maskPhone(payer.payerPhoneNormalized),
+      metadata: {
+        amount: dto.amount.toFixed(2),
+        dueDate: formatBusinessDate(dueDate),
+        categoryId: category.id,
+        payerType: dto.payerType,
+      },
+    });
+    return created.id;
+  }
+
+  private async loadPresentedManualCharge(receivableId: string) {
+    const receivable = await this.prisma.receivable.findUniqueOrThrow({
+      where: { id: receivableId },
+      include: {
+        client: true,
+        clientReference: { include: { plan: true } },
+        financialCategory: true,
+        renewal: true,
+        paymentTransaction: true,
+        paymentIntents: { orderBy: { createdAt: 'desc' } },
+      },
+    });
+    return this.presentReceivable(receivable);
+  }
+
+  private async loadPresentedManualChargeAttempt(attemptId: string) {
+    const attempt = await this.prisma.manualChargeConversationAttempt.findUniqueOrThrow({
+      where: { id: attemptId },
+      include: {
+        receivable: {
+          include: {
+            client: true,
+            clientReference: { include: { plan: true } },
+            financialCategory: true,
+            renewal: true,
+            paymentTransaction: true,
+            paymentIntents: { orderBy: { createdAt: 'desc' } },
+          },
+        },
+      },
+    });
+    return {
+      id: attempt.id,
+      conversationId: attempt.conversationId,
+      status: attempt.status,
+      receivable: attempt.receivable ? this.presentReceivable(attempt.receivable) : null,
+      createdAt: attempt.createdAt,
+      updatedAt: attempt.updatedAt,
+    };
+  }
+
+  private manualChargePayloadFingerprint(
+    dto: CreateManualChargeDto,
+    description: string,
+    dueDate: Date,
+  ) {
+    const payer =
+      dto.payerType === ManualChargePayerType.REGISTERED_CLIENT
+        ? { payerType: dto.payerType, clientId: dto.clientId ?? null }
+        : {
+            payerType: dto.payerType,
+            payerName: dto.payerName?.trim() ?? null,
+            payerPhone: this.requireExplicitFinancialPhone(dto.payerPhone?.trim() ?? ''),
+          };
+    return createHash('sha256')
+      .update(
+        JSON.stringify({
+          amount: new Prisma.Decimal(dto.amount).toFixed(2),
+          categoryId: dto.categoryId,
+          description,
+          dueDate: formatBusinessDate(dueDate),
+          ...payer,
+        }),
+      )
+      .digest('hex');
+  }
+
+  private manualChargeNextAttemptBlockers(receivable: {
+    paymentIntents: Array<{ id: string; status: PaymentIntentStatus }>;
+    messageDispatches: Array<{
+      id: string;
+      status: string;
+      errorCode: string | null;
+    }>;
+  }) {
+    const blockers: string[] = [];
+    for (const intent of receivable.paymentIntents) {
+      if (intent.status === 'CREATED') blockers.push(`PIX_CREATED:${intent.id}`);
+    }
+    for (const dispatch of receivable.messageDispatches) {
+      const safelyFailedBeforeProvider =
+        dispatch.status === 'FAILED' && dispatch.errorCode === 'CHAT_PIX_PRE_SEND_FAILED';
+      const safelyResolvedNotSent =
+        dispatch.status === 'CANCELED' && dispatch.errorCode === 'CHAT_PIX_RESOLVED_NOT_SENT';
+      const terminalConfirmed =
+        dispatch.status === 'SENT' ||
+        (dispatch.status === 'IGNORED' &&
+          dispatch.errorCode === 'CHAT_PIX_RESOLVED_CONFIRMED_SENT');
+      if (
+        !safelyFailedBeforeProvider &&
+        !safelyResolvedNotSent &&
+        !terminalConfirmed &&
+        ['PENDING', 'SCHEDULED', 'PROCESSING', 'FAILED', 'IGNORED'].includes(dispatch.status)
+      ) {
+        blockers.push(`DISPATCH_${dispatch.status}:${dispatch.id}`);
+      }
+    }
+    return blockers;
   }
 
   private assertManualChargeReplayCompatible(

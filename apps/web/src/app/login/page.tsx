@@ -4,6 +4,7 @@ import { FormEvent, useEffect, useState } from 'react';
 import { LogIn } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { buildApiUrl } from '../../lib/api';
+import { clearChatPixManualAttemptRefs } from '../../lib/crm-api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -59,6 +60,7 @@ export default function LoginPage() {
         return;
       }
 
+      clearChatPixManualAttemptRefs();
       router.replace('/dashboard');
     } catch {
       setError('Não foi possível conectar a API.');

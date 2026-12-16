@@ -2,12 +2,11 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
-  initialManualChargeIdempotencyKey,
-  manualChargeDraftStorageKey,
-  newManualChargeIdempotencyKey,
-  readManualChargeDraft,
-  type StoredManualChargeDraft,
-  writeManualChargeDraft,
+  clearManualChargeAttemptRefsForOtherOperators,
+  manualChargeAttemptStorageKey,
+  readManualChargeAttemptRef,
+  type StoredManualChargeAttemptRef,
+  writeManualChargeAttemptRef,
 } from './ConversationPixModal';
 
 const componentSource = readFileSync(join(__dirname, 'ConversationPixModal.tsx'), 'utf8');
@@ -36,8 +35,8 @@ describe('ConversationPixModal contract', () => {
   it('creates a manual charge separately from PIX generation and sending', () => {
     expect(componentSource).toContain('Criar cobrança avulsa');
     expect(componentSource).toContain('createConversationManualCharge');
-    expect(componentSource).toContain('createManualCharge({');
-    expect(componentSource).toContain('idempotencyKey: manualChargeIdempotencyKey');
+    expect(componentSource).not.toContain('createManualCharge({');
+    expect(componentSource).toContain('createConversationManualCharge(manualAttemptId');
     expect(componentSource).toContain('createReceivablePix(');
     expect(componentSource).toContain('Cobrança criada e preservada');
     expect(componentSource).toContain("conversation.client ? 'REGISTERED_CLIENT' : 'GUEST'");
@@ -55,7 +54,7 @@ describe('ConversationPixModal contract', () => {
   it('preserves drafts and closes the PIX flow when the selected conversation changes', () => {
     expect(inboxSource).toContain('pixModalConversationId === selectedConversation.id');
     expect(inboxSource).toContain('setDrafts((current) => ({');
-    expect(componentSource).toContain('manualChargeDraftStorageKey(operatorId, conversation.id)');
+    expect(componentSource).toContain('manualChargeAttemptStorageKey(operatorId, conversation.id)');
   });
 
   it('blocks legacy imports and paid charges and provides responsive modal styles', () => {
@@ -80,47 +79,40 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('requestIdRef.current = null');
   });
 
-  it('persists one manual charge identity across refresh, reopen and tabs by operator and conversation', () => {
+  it('persists only an opaque backend attempt reference and clears another operator', () => {
     const values = new Map<string, string>();
     const storage = {
       getItem: (key: string) => values.get(key) ?? null,
+      get length() {
+        return values.size;
+      },
+      key: (index: number) => [...values.keys()][index] ?? null,
       removeItem: (key: string) => values.delete(key),
       setItem: (key: string, value: string) => values.set(key, value),
     };
-    const key = manualChargeDraftStorageKey('operator-a', 'conversation-a');
-    const draft: StoredManualChargeDraft = {
-      additionalMessage: '',
-      amount: '75.50',
-      categoryId: 'category-a',
-      createdReceivableId: null,
-      description: 'Setup premium',
-      dueDate: '2026-12-16',
-      guestName: 'Contato',
-      guestPhone: '5511999999999',
-      idempotencyKey: 'chat-manual-charge:stable-id',
-      payerType: 'GUEST',
-      selectedClient: null,
-      submissionAttempted: true,
-      version: 1,
+    const key = manualChargeAttemptStorageKey('operator-a', 'conversation-a');
+    const reference: StoredManualChargeAttemptRef = {
+      attemptId: '018f4f70-5042-7dc9-a63b-49c43fbe1234',
+      operatorId: 'operator-a',
+      version: 2,
     };
 
-    writeManualChargeDraft(storage, key, draft);
+    writeManualChargeAttemptRef(storage, key, reference);
+    writeManualChargeAttemptRef(
+      storage,
+      manualChargeAttemptStorageKey('operator-b', 'conversation-a'),
+      { ...reference, operatorId: 'operator-b' },
+    );
 
-    expect(readManualChargeDraft(storage, key)).toEqual(draft);
-    expect(readManualChargeDraft(storage, key)?.idempotencyKey).toBe(
-      'chat-manual-charge:stable-id',
-    );
-    expect(manualChargeDraftStorageKey('operator-b', 'conversation-a')).not.toBe(key);
-    expect(manualChargeDraftStorageKey('operator-a', 'conversation-b')).not.toBe(key);
-    expect(initialManualChargeIdempotencyKey('operator-a', 'conversation-a')).toBe(
-      initialManualChargeIdempotencyKey('operator-a', 'conversation-a'),
-    );
-    expect(newManualChargeIdempotencyKey('operator-a', 'conversation-a')).not.toBe(
-      initialManualChargeIdempotencyKey('operator-a', 'conversation-a'),
-    );
+    expect(readManualChargeAttemptRef(storage, key)).toEqual(reference);
+    expect(values.get(key)).not.toContain('amount');
+    expect(values.get(key)).not.toContain('payer');
+    clearManualChargeAttemptRefsForOtherOperators(storage, 'operator-a');
+    expect(values.has(key)).toBe(true);
+    expect(values.size).toBe(1);
     expect(componentSource).toContain("window.addEventListener('storage'");
-    expect(componentSource).toContain('manualDraftRemoteSyncRef.current = true');
-    expect(componentSource).toContain('manualDraftRemoteSyncRef.current = false');
+    expect(componentSource).toContain('beginManualChargeConversationAttempt(conversation.id)');
+    expect(componentSource).toContain('authorizeNextManualChargeConversationAttempt(');
     expect(componentSource).toContain('Iniciar nova cobrança');
     expect(componentSource).toContain('disabled={manualSubmissionAttempted}');
   });

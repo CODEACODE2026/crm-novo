@@ -296,8 +296,19 @@ describe('CRM UI formatters', () => {
 
   it('redirects to login when the API returns 401', async () => {
     const assign = vi.fn();
+    const values = new Map([
+      ['crm:chat-pix-manual-attempt:v2:operator:conversation', '{"attemptId":"opaque"}'],
+      ['unrelated', 'preserved'],
+    ]);
+    const localStorage = {
+      get length() {
+        return values.size;
+      },
+      key: (index: number) => [...values.keys()][index] ?? null,
+      removeItem: (key: string) => values.delete(key),
+    };
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('', { status: 401 })));
-    vi.stubGlobal('window', { location: { assign } });
+    vi.stubGlobal('window', { localStorage, location: { assign } });
 
     await expect(apiFetch('/auth/me')).rejects.toMatchObject({
       name: 'ApiError',
@@ -305,6 +316,8 @@ describe('CRM UI formatters', () => {
       status: 401,
     } satisfies Partial<ApiError>);
     expect(assign).toHaveBeenCalledWith('/login');
+    expect(values.has('crm:chat-pix-manual-attempt:v2:operator:conversation')).toBe(false);
+    expect(values.get('unrelated')).toBe('preserved');
   });
 
   it('keeps the session when cancel PIX returns a translated provider integration error', async () => {

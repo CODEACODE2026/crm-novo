@@ -62,3 +62,23 @@ export class AuthorizeNextManualChargeAttemptDto {
   @MaxLength(500)
   justification!: string;
 }
+
+export class DiscardManualChargeAttemptDto {
+  @Equals(true)
+  confirmed!: true;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(500)
+  justification!: string;
+}
+
+export class AuthorizeIdenticalManualChargeAttemptDto {
+  @Equals(true)
+  confirmed!: true;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(500)
+  justification!: string;
+}

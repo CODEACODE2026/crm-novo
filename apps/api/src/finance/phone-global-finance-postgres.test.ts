@@ -444,9 +444,84 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     await expect(
       firstService.createConversationManualCharge(authorized.value.id, dto, fixture.userId),
     ).rejects.toThrow('equivalente');
-    const distinct = await firstService.createConversationManualCharge(
+    await prisma.manualChargeConversationAttemptEvent.create({
+      data: {
+        attemptId: authorized.value.id,
+        actorUserId: fixture.userId,
+        type: 'ATTEMPT_RECOVERED',
+        metadata: {
+          action: 'IDENTICAL_CHARGE_AUTHORIZED',
+          predecessorFingerprint: (
+            await prisma.manualChargeConversationAttempt.findUniqueOrThrow({
+              where: { id: firstAttempt.id },
+              select: { payloadFingerprint: true },
+            })
+          ).payloadFingerprint,
+          authorizationExpiresAt: new Date(Date.now() - 60_000).toISOString(),
+        },
+      },
+    });
+    await expect(
+      firstService.createConversationManualCharge(authorized.value.id, dto, fixture.userId),
+    ).rejects.toThrow('Confirme explicitamente');
+
+    const identicalAuthorizations = await Promise.allSettled([
+      firstService.authorizeIdenticalManualChargeConversationAttempt(
+        authorized.value.id,
+        { confirmed: true, justification: 'Venda posterior identica e comprovadamente legitima.' },
+        fixture.userId,
+      ),
+      secondService.authorizeIdenticalManualChargeConversationAttempt(
+        authorized.value.id,
+        { confirmed: true, justification: 'Autorizacao concorrente por outro operador.' },
+        secondUser.id,
+      ),
+    ]);
+    expect(identicalAuthorizations.filter((result) => result.status === 'fulfilled')).toHaveLength(
+      1,
+    );
+    expect(identicalAuthorizations.filter((result) => result.status === 'rejected')).toHaveLength(
+      1,
+    );
+    const firstOperatorWon = identicalAuthorizations[0]?.status === 'fulfilled';
+    const authorizedService = firstOperatorWon ? firstService : secondService;
+    const authorizedOperatorId = firstOperatorWon ? fixture.userId : secondUser.id;
+    await expect(
+      authorizedService.authorizeIdenticalManualChargeConversationAttempt(
+        authorized.value.id,
+        { confirmed: true, justification: 'Replay idempotente da mesma autorizacao.' },
+        authorizedOperatorId,
+      ),
+    ).resolves.toMatchObject({ authorized: true });
+    const [identical, identicalReplay] = await Promise.all([
+      authorizedService.createConversationManualCharge(
+        authorized.value.id,
+        dto,
+        authorizedOperatorId,
+      ),
+      createService(createProvider()).createConversationManualCharge(
+        authorized.value.id,
+        dto,
+        authorizedOperatorId,
+      ),
+    ]);
+    expect(identicalReplay.id).toBe(identical.id);
+    expect(identical.id).not.toBe(firstCharge.id);
+    await expect(
+      authorizedService.authorizeIdenticalManualChargeConversationAttempt(
+        authorized.value.id,
+        { confirmed: true, justification: 'Replay depois do consumo deve falhar.' },
+        authorizedOperatorId,
+      ),
+    ).rejects.toThrow('nao aceita');
+    const distinctAttempt = await firstService.authorizeNextManualChargeConversationAttempt(
       authorized.value.id,
-      { ...dto, description: 'Segunda venda comprovadamente distinta' },
+      { confirmed: true, justification: 'Terceira venda financeiramente distinta.' },
+      fixture.userId,
+    );
+    const distinct = await firstService.createConversationManualCharge(
+      distinctAttempt.id,
+      { ...dto, description: 'Terceira venda comprovadamente distinta' },
       fixture.userId,
     );
     expect(distinct.id).not.toBe(firstCharge.id);
@@ -455,6 +530,54 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
         where: { conversationId, status: { in: ['DRAFT', 'CHARGE_CREATED'] } },
       }),
     ).resolves.toBe(1);
+  });
+
+  it('discards only a pristine draft and serializes discard against charge creation', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX DISCARD ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const firstService = createService(createProvider());
+    const secondService = createService(createProvider());
+    const draft = await firstService.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const dto = {
+      amount: 44.7,
+      categoryId: category.id,
+      description: 'Corrida descarte e criacao',
+      dueDate: '2026-12-16',
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+    const race = await Promise.allSettled([
+      firstService.discardManualChargeConversationDraft(
+        draft.id,
+        { confirmed: true, justification: 'Rascunho vazio descartado conscientemente.' },
+        fixture.userId,
+      ),
+      secondService.createConversationManualCharge(draft.id, dto, fixture.userId),
+    ]);
+    expect(race.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(race.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    await expect(
+      prisma.manualChargeConversationAttempt.count({
+        where: { conversationId, status: { in: ['DRAFT', 'CHARGE_CREATED'] } },
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      createService(createProvider()).beginManualChargeConversationAttempt(
+        { conversationId },
+        fixture.userId,
+      ),
+    ).resolves.toMatchObject({ conversationId });
   });
 
   it('keeps PIX generation and FIX4 remote uncertainty blocking a next attempt', async () => {

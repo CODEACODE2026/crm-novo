@@ -91,6 +91,8 @@ describe('FinanceController', () => {
       beginManualChargeConversationAttempt: vi.fn().mockResolvedValue(undefined),
       createConversationManualCharge: vi.fn().mockResolvedValue(undefined),
       authorizeNextManualChargeConversationAttempt: vi.fn().mockResolvedValue(undefined),
+      discardManualChargeConversationDraft: vi.fn().mockResolvedValue(undefined),
+      authorizeIdenticalManualChargeConversationAttempt: vi.fn().mockResolvedValue(undefined),
     };
     const controller = new FinanceController(financeService as never, {} as never);
     const request = { user: { id: 'operator-1' } } as never;
@@ -113,6 +115,16 @@ describe('FinanceController', () => {
       { confirmed: true, justification: 'Venda distinta confirmada pelo operador.' },
       request,
     );
+    await controller.discardManualChargeConversationDraft(
+      'attempt-2',
+      { confirmed: true, justification: 'Rascunho vazio descartado pelo operador.' },
+      request,
+    );
+    await controller.authorizeIdenticalManualChargeConversationAttempt(
+      'attempt-3',
+      { confirmed: true, justification: 'Nova venda identica confirmada pelo operador.' },
+      request,
+    );
 
     expect(financeService.beginManualChargeConversationAttempt).toHaveBeenCalledWith(
       { conversationId: '8ffb582e-f78b-4eb6-ac6f-0e5bccb9b751' },
@@ -125,6 +137,16 @@ describe('FinanceController', () => {
     );
     expect(financeService.authorizeNextManualChargeConversationAttempt).toHaveBeenCalledWith(
       'attempt-1',
+      expect.any(Object),
+      'operator-1',
+    );
+    expect(financeService.discardManualChargeConversationDraft).toHaveBeenCalledWith(
+      'attempt-2',
+      expect.any(Object),
+      'operator-1',
+    );
+    expect(financeService.authorizeIdenticalManualChargeConversationAttempt).toHaveBeenCalledWith(
+      'attempt-3',
       expect.any(Object),
       'operator-1',
     );

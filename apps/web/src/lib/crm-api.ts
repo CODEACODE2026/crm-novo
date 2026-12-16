@@ -1909,6 +1909,7 @@ export interface ManualChargeConversationAttempt {
   conversationId: string;
   status: 'DRAFT' | 'CHARGE_CREATED';
   receivable: Receivable | null;
+  previousReceivable: Receivable | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -3252,6 +3253,29 @@ export function authorizeNextManualChargeConversationAttempt(
 ) {
   return apiFetch<ManualChargeConversationAttempt>(
     `/manual-charge-attempts/${attemptId}/authorize-next`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, justification }),
+    },
+  );
+}
+
+export function discardManualChargeConversationDraft(attemptId: string, justification: string) {
+  return apiFetch<ManualChargeConversationAttempt>(
+    `/manual-charge-attempts/${attemptId}/discard-draft`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, justification }),
+    },
+  );
+}
+
+export function authorizeIdenticalManualChargeConversationAttempt(
+  attemptId: string,
+  justification: string,
+) {
+  return apiFetch<{ authorized: true; expiresInSeconds: number }>(
+    `/manual-charge-attempts/${attemptId}/authorize-identical`,
     {
       method: 'POST',
       body: JSON.stringify({ confirmed: true, justification }),

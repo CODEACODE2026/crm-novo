@@ -114,6 +114,11 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('beginManualChargeConversationAttempt(conversation.id)');
     expect(componentSource).toContain('authorizeNextManualChargeConversationAttempt(');
     expect(componentSource).toContain('Iniciar nova cobrança');
+    expect(componentSource).toContain('discardManualChargeConversationDraft(');
+    expect(componentSource).toContain('Descartar rascunho');
+    expect(componentSource).toContain('authorizeIdenticalManualChargeConversationAttempt(');
+    expect(componentSource).toContain('Reutilizar cobrança anterior');
+    expect(componentSource).toContain('nova venda legítima');
     expect(componentSource).toContain('disabled={manualSubmissionAttempted}');
   });
 });

@@ -37,9 +37,11 @@ import { CancelReceivableDto } from './dto/cancel-receivable.dto';
 import { CreateFinancialCategoryDto } from './dto/create-financial-category.dto';
 import { CreateManualChargeDto, ManualChargePayerType } from './dto/create-manual-charge.dto';
 import {
+  AuthorizeIdenticalManualChargeAttemptDto,
   AuthorizeNextManualChargeAttemptDto,
   BeginManualChargeConversationAttemptDto,
   CreateConversationManualChargeDto,
+  DiscardManualChargeAttemptDto,
 } from './dto/manual-charge-conversation-attempt.dto';
 import { CreateManualTransactionDto } from './dto/create-manual-transaction.dto';
 import {
@@ -81,6 +83,7 @@ const receivedTransactionOrigins: FinancialTransactionOrigin[] = [
   'LEGACY_IMPORT',
 ];
 const pixExpirationMinutes = 30;
+const identicalManualChargeAuthorizationMinutes = 10;
 const supportedTransactionWebhookEvents = new Set([
   'transaction.created',
   'transaction.approved',
@@ -662,9 +665,30 @@ export class FinanceService {
           select: { payloadFingerprint: true },
         });
         if (predecessor?.payloadFingerprint === fingerprint) {
-          throw new ConflictException(
-            'A nova cobranca e equivalente a anterior. Altere os dados da venda legitima.',
-          );
+          const authorization = await tx.manualChargeConversationAttemptEvent.findFirst({
+            where: {
+              attemptId: lockedAttempt.id,
+              actorUserId,
+              type: 'ATTEMPT_RECOVERED',
+            },
+            orderBy: { createdAt: 'desc' },
+          });
+          const metadata = this.manualChargeEventMetadata(authorization?.metadata);
+          const expiresAt =
+            typeof metadata?.authorizationExpiresAt === 'string'
+              ? new Date(metadata.authorizationExpiresAt)
+              : null;
+          const authorized =
+            metadata?.action === 'IDENTICAL_CHARGE_AUTHORIZED' &&
+            metadata.predecessorFingerprint === fingerprint &&
+            expiresAt !== null &&
+            Number.isFinite(expiresAt.getTime()) &&
+            expiresAt.getTime() > Date.now();
+          if (!authorized) {
+            throw new ConflictException(
+              'A nova cobranca e equivalente a anterior. Confirme explicitamente a nova venda.',
+            );
+          }
         }
       }
 
@@ -782,6 +806,155 @@ export class FinanceService {
       );
     }
     return this.loadPresentedManualChargeAttempt(result.nextAttemptId);
+  }
+
+  async discardManualChargeConversationDraft(
+    attemptId: string,
+    dto: DiscardManualChargeAttemptDto,
+    actorUserId: string,
+  ) {
+    const nextAttemptId = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.manualChargeConversationAttempt.findUnique({
+        where: { id: attemptId },
+      });
+      if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      await this.acquireManualChargeConversationLock(tx, current.conversationId);
+      const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
+        where: { id: attemptId },
+      });
+      if (
+        locked.status !== 'DRAFT' ||
+        locked.receivableId !== null ||
+        locked.payloadFingerprint !== null
+      ) {
+        throw new ConflictException(
+          'Somente um rascunho comprovadamente anterior a criacao pode ser descartado.',
+        );
+      }
+
+      await tx.manualChargeConversationAttempt.update({
+        where: { id: locked.id },
+        data: { status: 'CLOSED', closedAt: new Date() },
+      });
+      const next = await tx.manualChargeConversationAttempt.create({
+        data: {
+          operatorUserId: actorUserId,
+          conversationId: locked.conversationId,
+          predecessorId: locked.id,
+          idempotencyKey: `chat-manual-charge:${randomUUID()}`,
+        },
+      });
+      await tx.manualChargeConversationAttemptEvent.createMany({
+        data: [
+          {
+            attemptId: locked.id,
+            actorUserId,
+            type: 'NEXT_ATTEMPT_AUTHORIZED',
+            metadata: {
+              action: 'DRAFT_DISCARDED',
+              nextAttemptId: next.id,
+              justification: dto.justification,
+            },
+          },
+          {
+            attemptId: next.id,
+            actorUserId,
+            type: 'ATTEMPT_CREATED',
+            metadata: { predecessorAttemptId: locked.id, reason: 'DRAFT_DISCARDED' },
+          },
+        ],
+      });
+      return next.id;
+    });
+
+    return this.loadPresentedManualChargeAttempt(nextAttemptId);
+  }
+
+  async authorizeIdenticalManualChargeConversationAttempt(
+    attemptId: string,
+    dto: AuthorizeIdenticalManualChargeAttemptDto,
+    actorUserId: string,
+  ) {
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.manualChargeConversationAttempt.findUnique({
+        where: { id: attemptId },
+      });
+      if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      await this.acquireManualChargeConversationLock(tx, current.conversationId);
+      const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
+        where: { id: attemptId },
+        include: {
+          predecessor: {
+            include: {
+              receivable: {
+                include: {
+                  paymentIntents: { orderBy: { createdAt: 'desc' } },
+                  messageDispatches: { orderBy: { createdAt: 'desc' } },
+                },
+              },
+            },
+          },
+        },
+      });
+      if (
+        locked.status !== 'DRAFT' ||
+        locked.receivableId !== null ||
+        locked.payloadFingerprint !== null ||
+        !locked.predecessor?.payloadFingerprint ||
+        !locked.predecessor.receivable
+      ) {
+        throw new ConflictException('A tentativa nao aceita autorizacao de venda identica.');
+      }
+      const blockers = this.manualChargeNextAttemptBlockers(locked.predecessor.receivable);
+      if (blockers.length) {
+        throw new ConflictException(
+          `A cobranca anterior possui resultado incerto: ${blockers.join(', ')}.`,
+        );
+      }
+      const existingAuthorization = await tx.manualChargeConversationAttemptEvent.findFirst({
+        where: {
+          attemptId: locked.id,
+          type: 'ATTEMPT_RECOVERED',
+          metadata: { path: ['action'], equals: 'IDENTICAL_CHARGE_AUTHORIZED' },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+      const existingMetadata = this.manualChargeEventMetadata(existingAuthorization?.metadata);
+      const existingExpiry =
+        typeof existingMetadata?.authorizationExpiresAt === 'string'
+          ? new Date(existingMetadata.authorizationExpiresAt)
+          : null;
+      if (
+        existingAuthorization &&
+        existingExpiry &&
+        Number.isFinite(existingExpiry.getTime()) &&
+        existingExpiry.getTime() > Date.now()
+      ) {
+        if (existingAuthorization.actorUserId !== actorUserId) {
+          throw new ConflictException('Outra autorizacao de venda identica esta ativa.');
+        }
+        return;
+      }
+      const authorizationExpiresAt = new Date(
+        Date.now() + identicalManualChargeAuthorizationMinutes * 60_000,
+      );
+      await tx.manualChargeConversationAttemptEvent.create({
+        data: {
+          attemptId: locked.id,
+          actorUserId,
+          type: 'ATTEMPT_RECOVERED',
+          metadata: {
+            action: 'IDENTICAL_CHARGE_AUTHORIZED',
+            predecessorAttemptId: locked.predecessor.id,
+            predecessorFingerprint: locked.predecessor.payloadFingerprint,
+            authorizationExpiresAt: authorizationExpiresAt.toISOString(),
+            justification: dto.justification,
+          },
+        },
+      });
+    });
+
+    return { authorized: true, expiresInSeconds: identicalManualChargeAuthorizationMinutes * 60 };
   }
 
   async createReceivablePix(
@@ -5484,6 +5657,20 @@ export class FinanceService {
             paymentIntents: { orderBy: { createdAt: 'desc' } },
           },
         },
+        predecessor: {
+          include: {
+            receivable: {
+              include: {
+                client: true,
+                clientReference: { include: { plan: true } },
+                financialCategory: true,
+                renewal: true,
+                paymentTransaction: true,
+                paymentIntents: { orderBy: { createdAt: 'desc' } },
+              },
+            },
+          },
+        },
       },
     });
     return {
@@ -5491,6 +5678,9 @@ export class FinanceService {
       conversationId: attempt.conversationId,
       status: attempt.status,
       receivable: attempt.receivable ? this.presentReceivable(attempt.receivable) : null,
+      previousReceivable: attempt.predecessor?.receivable
+        ? this.presentReceivable(attempt.predecessor.receivable)
+        : null,
       createdAt: attempt.createdAt,
       updatedAt: attempt.updatedAt,
     };
@@ -5520,6 +5710,11 @@ export class FinanceService {
         }),
       )
       .digest('hex');
+  }
+
+  private manualChargeEventMetadata(value: Prisma.JsonValue | null | undefined) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    return value;
   }
 
   private manualChargeNextAttemptBlockers(receivable: {

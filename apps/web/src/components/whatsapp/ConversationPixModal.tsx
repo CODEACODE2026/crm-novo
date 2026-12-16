@@ -3,10 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, FilePlus2, Loader2, QrCode, ReceiptText, Search, X } from 'lucide-react';
 import {
+  authorizeIdenticalManualChargeConversationAttempt,
   authorizeNextManualChargeConversationAttempt,
   beginManualChargeConversationAttempt,
   createConversationManualCharge,
   createReceivablePix,
+  discardManualChargeConversationDraft,
   authorizePaymentIntentWhatsAppResend,
   formatCurrency,
   formatDate,
@@ -164,6 +166,8 @@ export function ConversationPixModal({
   );
   const [guestPhone, setGuestPhone] = useState(conversation.phone);
   const [manualChargeCreated, setManualChargeCreated] = useState(false);
+  const [previousManualReceivable, setPreviousManualReceivable] = useState<Receivable | null>(null);
+  const [identicalSaleConfirmed, setIdenticalSaleConfirmed] = useState(false);
 
   const manualAttemptStorageKey = useMemo(
     () => manualChargeAttemptStorageKey(operatorId, conversation.id),
@@ -173,6 +177,7 @@ export function ConversationPixModal({
   const applyManualAttempt = useCallback(
     (attempt: ManualChargeConversationAttempt) => {
       setManualAttemptId(attempt.id);
+      setPreviousManualReceivable(attempt.previousReceivable);
       writeManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey, {
         attemptId: attempt.id,
         operatorId,
@@ -417,6 +422,38 @@ export function ConversationPixModal({
     setPreview(null);
     setReviewing(false);
     setError('');
+    setIdenticalSaleConfirmed(false);
+  }
+
+  async function discardManualDraft() {
+    if (!manualAttemptId || loading || manualChargeActionRef.current) return;
+    if (
+      !window.confirm(
+        'Descartar este rascunho ainda não criado? Esta ação será registrada e não cancela cobranças existentes.',
+      )
+    ) {
+      return;
+    }
+    manualChargeActionRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const nextAttempt = await discardManualChargeConversationDraft(
+        manualAttemptId,
+        'Operador descartou explicitamente um rascunho comprovadamente anterior à criação.',
+      );
+      applyManualAttempt(nextAttempt);
+      setManualDescription('');
+      setManualAmount('');
+      setManualDueDate(todayInSaoPaulo());
+      setAdditionalMessage('');
+      setIdenticalSaleConfirmed(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível descartar o rascunho.');
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
+    }
   }
 
   async function submitConversationManualCharge() {
@@ -447,6 +484,12 @@ export function ConversationPixModal({
     setLoading(true);
     setError('');
     try {
+      if (identicalSaleConfirmed && previousManualReceivable) {
+        await authorizeIdenticalManualChargeConversationAttempt(
+          manualAttemptId,
+          'Operador confirmou venda nova e legítima com os mesmos dados da cobrança anterior.',
+        );
+      }
       const receivable = await createConversationManualCharge(manualAttemptId, {
         amount,
         categoryId: manualCategoryId,
@@ -734,6 +777,36 @@ export function ConversationPixModal({
 
           {mode === 'MANUAL' && !manualChargeCreated ? (
             <div className="conversation-pix-form-grid">
+              {previousManualReceivable ? (
+                <div className="conversation-pix-created-summary conversation-pix-form-wide">
+                  <strong>Cobrança anterior</strong>
+                  <span>
+                    {previousManualReceivable.description} ·{' '}
+                    {formatCurrency(previousManualReceivable.amount)} · vence em{' '}
+                    {formatDate(previousManualReceivable.dueDate)}
+                  </span>
+                  <label>
+                    <input
+                      checked={identicalSaleConfirmed}
+                      disabled={manualSubmissionAttempted}
+                      type="checkbox"
+                      onChange={(event) => setIdenticalSaleConfirmed(event.target.checked)}
+                    />
+                    Confirmo que esta é uma nova venda legítima, mesmo se os dados forem idênticos.
+                  </label>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => {
+                      setSelectedReceivable(previousManualReceivable);
+                      setIntent(currentPix(previousManualReceivable));
+                      setMode('EXISTING');
+                    }}
+                  >
+                    Reutilizar cobrança anterior
+                  </button>
+                </div>
+              ) : null}
               <label className="field conversation-pix-form-wide">
                 <span>Descrição</span>
                 <input
@@ -808,6 +881,16 @@ export function ConversationPixModal({
                     Iniciar nova cobrança
                   </button>
                 </div>
+              ) : null}
+              {!manualSubmissionAttempted ? (
+                <button
+                  className="secondary-button conversation-pix-form-wide"
+                  type="button"
+                  disabled={loading || !manualAttemptHydrated}
+                  onClick={() => void discardManualDraft()}
+                >
+                  Descartar rascunho
+                </button>
               ) : null}
             </div>
           ) : null}

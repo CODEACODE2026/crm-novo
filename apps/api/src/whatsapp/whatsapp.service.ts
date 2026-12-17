@@ -2146,10 +2146,10 @@ export class WhatsAppService {
     };
   }
 
-  async cancelConversationSuccessorPreparation(id: string, reason: string) {
+  async cancelConversationSuccessorPreparation(id: string, reason: string, actorUserId: string) {
     return this.prisma.$transaction(
       async (tx) => {
-        const preparation = await tx.whatsAppConversationSuccessorPreparation.findUnique({
+        let preparation = await tx.whatsAppConversationSuccessorPreparation.findUnique({
           where: { id },
           select: {
             id: true,
@@ -2165,7 +2165,25 @@ export class WhatsAppService {
           );
         }
 
-        const [messages, attendances, continuityLinks] = await Promise.all([
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`manual-charge-conversation:${preparation.successorConversationId}`}, 0))`;
+
+        preparation = await tx.whatsAppConversationSuccessorPreparation.findUnique({
+          where: { id },
+          select: {
+            id: true,
+            status: true,
+            successorConversationId: true,
+          },
+        });
+        if (!preparation) throw new NotFoundException('Preparacao de continuidade nao encontrada.');
+        if (preparation.status === 'CANCELLED') return preparation;
+        if (preparation.status !== 'PREPARED' || !preparation.successorConversationId) {
+          throw new ConflictException(
+            'Somente uma sucessora vazia em PREPARED pode ser cancelada.',
+          );
+        }
+
+        const [messages, attendances, continuityLinks, manualChargeAttempts] = await Promise.all([
           tx.whatsAppMessage.count({
             where: { conversationId: preparation.successorConversationId },
           }),
@@ -2180,11 +2198,53 @@ export class WhatsAppService {
               ],
             },
           }),
+          tx.manualChargeConversationAttempt.findMany({
+            where: { conversationId: preparation.successorConversationId },
+            select: {
+              id: true,
+              status: true,
+              receivableId: true,
+              payloadFingerprint: true,
+            },
+          }),
         ]);
         if (messages !== 0 || attendances !== 0 || continuityLinks !== 0) {
           throw new ConflictException(
             'A sucessora possui eventos reais e exige revisao manual; cancelamento automatico bloqueado.',
           );
+        }
+        const unsafeManualChargeAttempt = manualChargeAttempts.find(
+          (attempt) =>
+            attempt.status === 'CHARGE_CREATED' ||
+            attempt.receivableId !== null ||
+            attempt.payloadFingerprint !== null,
+        );
+        if (unsafeManualChargeAttempt) {
+          throw new ConflictException(
+            'A sucessora possui tentativa financeira iniciada e exige revisao manual.',
+          );
+        }
+
+        const openDraftIds = manualChargeAttempts
+          .filter((attempt) => attempt.status === 'DRAFT')
+          .map((attempt) => attempt.id);
+        if (openDraftIds.length > 0) {
+          await tx.manualChargeConversationAttempt.updateMany({
+            where: { id: { in: openDraftIds } },
+            data: { status: 'CLOSED', closedAt: new Date() },
+          });
+          await tx.manualChargeConversationAttemptEvent.createMany({
+            data: openDraftIds.map((attemptId) => ({
+              attemptId,
+              actorUserId,
+              type: 'NEXT_ATTEMPT_AUTHORIZED' as const,
+              metadata: {
+                action: 'DRAFT_DISCARDED_SUCCESSOR_CANCELLED',
+                preparationId: preparation.id,
+                reason: reason.trim(),
+              },
+            })),
+          });
         }
 
         const cancelled = await tx.whatsAppConversationSuccessorPreparation.update({
@@ -2204,7 +2264,7 @@ export class WhatsAppService {
           successorConversationId: null,
         };
       },
-      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
   }
 

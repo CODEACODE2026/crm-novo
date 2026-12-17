@@ -19,12 +19,30 @@ describe.skipIf(!runDatabaseTests)('WhatsApp conversation continuity on PostgreS
     conversations: new Set<string>(),
     messages: new Set<string>(),
     dispatches: new Set<string>(),
+    manualChargeAttempts: new Set<string>(),
   };
 
   beforeAll(async () => prisma.$connect());
 
   afterEach(async () => {
     const conversationIds = [...created.conversations];
+    const manualChargeAttemptIds = [...created.manualChargeAttempts];
+    if (manualChargeAttemptIds.length > 0) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(
+          'ALTER TABLE "manual_charge_conversation_attempt_events" DISABLE TRIGGER "manual_charge_attempt_events_append_only"',
+        );
+        await tx.manualChargeConversationAttemptEvent.deleteMany({
+          where: { attemptId: { in: manualChargeAttemptIds } },
+        });
+        await tx.manualChargeConversationAttempt.deleteMany({
+          where: { id: { in: manualChargeAttemptIds } },
+        });
+        await tx.$executeRawUnsafe(
+          'ALTER TABLE "manual_charge_conversation_attempt_events" ENABLE TRIGGER "manual_charge_attempt_events_append_only"',
+        );
+      });
+    }
     await prisma.whatsAppConversationSuccessorPreparation.deleteMany({
       where: { predecessorConversationId: { in: conversationIds } },
     });
@@ -359,6 +377,7 @@ describe.skipIf(!runDatabaseTests)('WhatsApp conversation continuity on PostgreS
     const cancelled = await service.cancelConversationSuccessorPreparation(
       preparation.id,
       'piloto cancelado antes da ativacao',
+      actor.id,
     );
 
     expect(cancelled).toMatchObject({
@@ -372,6 +391,143 @@ describe.skipIf(!runDatabaseTests)('WhatsApp conversation continuity on PostgreS
         where: { id: preparation.id },
       }),
     ).toMatchObject({ status: 'CANCELLED', successorConversationId: null });
+  });
+
+  it('audits and detaches only a pre-creation draft when cancelling a prepared successor', async () => {
+    const actor = await createActor();
+    const client = await createClient('554499992012');
+    const predecessorConnection = await createConnection('HML cancel draft antiga');
+    const successorConnection = await createConnection('HML cancel draft nova', true);
+    const predecessor = await createConversation(
+      predecessorConnection.id,
+      client.id,
+      client.phoneNormalized,
+      new Date('2026-11-09T12:30:00.000Z'),
+    );
+    const { service } = serviceFactory();
+
+    await service.prepareConversationSuccessors(
+      {
+        targetConnectionId: successorConnection.id,
+        batchKey: 'continuity1-hml-cancel-draft',
+        predecessorConversationIds: [predecessor.id],
+        apply: true,
+      },
+      actor.id,
+    );
+    const preparation = await prisma.whatsAppConversationSuccessorPreparation.findUniqueOrThrow({
+      where: { predecessorConversationId: predecessor.id },
+    });
+    if (!preparation.successorConversationId) throw new Error('Missing prepared successor.');
+    const successorId = preparation.successorConversationId;
+    created.conversations.add(successorId);
+    const attempt = await prisma.manualChargeConversationAttempt.create({
+      data: {
+        operatorUserId: actor.id,
+        conversationId: successorId,
+        idempotencyKey: `continuity-cancel-draft:${randomUUID()}`,
+      },
+    });
+    created.manualChargeAttempts.add(attempt.id);
+    await prisma.manualChargeConversationAttemptEvent.create({
+      data: { attemptId: attempt.id, actorUserId: actor.id, type: 'ATTEMPT_CREATED' },
+    });
+
+    await expect(
+      prisma.whatsAppConversation.delete({ where: { id: successorId } }),
+    ).rejects.toThrow();
+
+    await service.cancelConversationSuccessorPreparation(
+      preparation.id,
+      'rascunho vazio cancelado',
+      actor.id,
+    );
+
+    expect(await prisma.whatsAppConversation.findUnique({ where: { id: successorId } })).toBeNull();
+    expect(
+      await prisma.manualChargeConversationAttempt.findUniqueOrThrow({ where: { id: attempt.id } }),
+    ).toMatchObject({ status: 'CLOSED', conversationId: null, receivableId: null });
+    const cancellationEvent = await prisma.manualChargeConversationAttemptEvent.findFirstOrThrow({
+      where: { attemptId: attempt.id, type: 'NEXT_ATTEMPT_AUTHORIZED' },
+      orderBy: { createdAt: 'desc' },
+    });
+    expect(cancellationEvent.actorUserId).toBe(actor.id);
+    expect(cancellationEvent.metadata).toMatchObject({
+      action: 'DRAFT_DISCARDED_SUCCESSOR_CANCELLED',
+      preparationId: preparation.id,
+    });
+  });
+
+  it('serializes successor cancellation against a late manual-charge creation state', async () => {
+    const actor = await createActor();
+    const client = await createClient('554499992013');
+    const predecessorConnection = await createConnection('HML cancel race antiga');
+    const successorConnection = await createConnection('HML cancel race nova', true);
+    const predecessor = await createConversation(
+      predecessorConnection.id,
+      client.id,
+      client.phoneNormalized,
+      new Date('2026-11-09T12:45:00.000Z'),
+    );
+    const { service } = serviceFactory();
+    await service.prepareConversationSuccessors(
+      {
+        targetConnectionId: successorConnection.id,
+        batchKey: 'continuity1-hml-cancel-race',
+        predecessorConversationIds: [predecessor.id],
+        apply: true,
+      },
+      actor.id,
+    );
+    const preparation = await prisma.whatsAppConversationSuccessorPreparation.findUniqueOrThrow({
+      where: { predecessorConversationId: predecessor.id },
+    });
+    if (!preparation.successorConversationId) throw new Error('Missing prepared successor.');
+    const successorId = preparation.successorConversationId;
+    created.conversations.add(successorId);
+    const attempt = await prisma.manualChargeConversationAttempt.create({
+      data: {
+        operatorUserId: actor.id,
+        conversationId: successorId,
+        idempotencyKey: `continuity-cancel-race:${randomUUID()}`,
+      },
+    });
+    created.manualChargeAttempts.add(attempt.id);
+    await prisma.manualChargeConversationAttemptEvent.create({
+      data: { attemptId: attempt.id, actorUserId: actor.id, type: 'ATTEMPT_CREATED' },
+    });
+
+    let releaseLock!: () => void;
+    const release = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      signalLocked = resolve;
+    });
+    const creationState = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`manual-charge-conversation:${successorId}`}, 0))`;
+      signalLocked();
+      await release;
+      await tx.manualChargeConversationAttempt.update({
+        where: { id: attempt.id },
+        data: { payloadFingerprint: 'a'.repeat(64) },
+      });
+    });
+    await locked;
+    const cancellation = service.cancelConversationSuccessorPreparation(
+      preparation.id,
+      'cancelamento concorrente indevido',
+      actor.id,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    releaseLock();
+    await creationState;
+
+    await expect(cancellation).rejects.toThrow('tentativa financeira iniciada');
+    await expect(
+      prisma.whatsAppConversation.findUnique({ where: { id: successorId } }),
+    ).resolves.not.toBeNull();
   });
 
   it('blocks prepare-only while an outbound automation dispatch is active', async () => {

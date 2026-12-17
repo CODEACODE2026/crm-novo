@@ -329,8 +329,13 @@ export class WhatsAppController {
   cancelConversationSuccessorPreparation(
     @Param('id', new ParseUUIDPipe()) id: string,
     @Body() dto: CancelWhatsAppConversationPreparationDto,
+    @Req() request: AuthenticatedRequest,
   ) {
-    return this.whatsAppService.cancelConversationSuccessorPreparation(id, dto.reason);
+    return this.whatsAppService.cancelConversationSuccessorPreparation(
+      id,
+      dto.reason,
+      request.user.id,
+    );
   }
 
   @Get('conversations/:id/messages')

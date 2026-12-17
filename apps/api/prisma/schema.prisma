@@ -1251,7 +1251,7 @@ model Receivable {
 model ManualChargeConversationAttempt {
   id                 String                                 @id @default(uuid()) @db.Uuid
   operatorUserId     String?                                @db.Uuid
-  conversationId     String                                 @db.Uuid
+  conversationId     String?                                @db.Uuid
   predecessorId      String?                                @unique @db.Uuid
   receivableId       String?                                @unique @db.Uuid
   idempotencyKey     String                                 @unique @db.VarChar(120)
@@ -1261,10 +1261,10 @@ model ManualChargeConversationAttempt {
   createdAt          DateTime                               @default(now())
   updatedAt          DateTime                               @updatedAt
   operator           User?                                  @relation("ManualChargeConversationAttemptOperator", fields: [operatorUserId], references: [id], onDelete: SetNull)
-  conversation       WhatsAppConversation                   @relation(fields: [conversationId], references: [id], onDelete: Restrict)
+  conversation       WhatsAppConversation?                  @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   predecessor        ManualChargeConversationAttempt?       @relation("ManualChargeConversationAttemptChain", fields: [predecessorId], references: [id], onDelete: SetNull)
   successor          ManualChargeConversationAttempt?       @relation("ManualChargeConversationAttemptChain")
-  receivable         Receivable?                            @relation(fields: [receivableId], references: [id], onDelete: SetNull)
+  receivable         Receivable?                            @relation(fields: [receivableId], references: [id], onDelete: Restrict)
   events             ManualChargeConversationAttemptEvent[]
 
   @@index([conversationId, status])
@@ -1280,7 +1280,7 @@ model ManualChargeConversationAttemptEvent {
   type        ManualChargeConversationAttemptEventType
   metadata    Json?
   createdAt   DateTime                                 @default(now())
-  attempt     ManualChargeConversationAttempt          @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  attempt     ManualChargeConversationAttempt          @relation(fields: [attemptId], references: [id], onDelete: Restrict)
   actor       User?                                    @relation("ManualChargeConversationAttemptEventActor", fields: [actorUserId], references: [id], onDelete: SetNull)
 
   @@index([attemptId, createdAt])

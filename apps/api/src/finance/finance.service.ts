@@ -641,6 +641,9 @@ export class FinanceService {
         where: { id: attemptId },
       });
       if (!attempt) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      if (!attempt.conversationId) {
+        throw new ConflictException('Tentativa pertence a uma conversa removida e esta encerrada.');
+      }
       await this.acquireManualChargeConversationLock(tx, attempt.conversationId);
       const lockedAttempt = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
         where: { id: attemptId },
@@ -787,6 +790,9 @@ export class FinanceService {
         where: { id: attemptId },
       });
       if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      if (!current.conversationId) {
+        throw new ConflictException('Tentativa pertence a uma conversa removida e esta encerrada.');
+      }
       await this.acquireManualChargeConversationLock(tx, current.conversationId);
       const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
         where: { id: attemptId },
@@ -867,6 +873,9 @@ export class FinanceService {
         where: { id: attemptId },
       });
       if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      if (!current.conversationId) {
+        throw new ConflictException('Tentativa pertence a uma conversa removida e esta encerrada.');
+      }
       await this.acquireManualChargeConversationLock(tx, current.conversationId);
       const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
         where: { id: attemptId },
@@ -929,6 +938,9 @@ export class FinanceService {
         where: { id: attemptId },
       });
       if (!current) throw new NotFoundException('Tentativa de cobranca avulsa nao encontrada.');
+      if (!current.conversationId) {
+        throw new ConflictException('Tentativa pertence a uma conversa removida e esta encerrada.');
+      }
       await this.acquireManualChargeConversationLock(tx, current.conversationId);
       const locked = await tx.manualChargeConversationAttempt.findUniqueOrThrow({
         where: { id: attemptId },

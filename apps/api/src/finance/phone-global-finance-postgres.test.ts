@@ -537,6 +537,58 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     ).resolves.toBe(1);
   });
 
+  it('anonymizes a deleted actor without weakening append-only audit or orphaning a charge', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX FK ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const service = createService(createProvider());
+    const attempt = await service.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const charge = await service.createConversationManualCharge(
+      attempt.id,
+      {
+        amount: 27.9,
+        categoryId: category.id,
+        description: 'Cobranca protegida por FKs coerentes',
+        dueDate: '2026-12-16',
+        payerType: ManualChargePayerType.REGISTERED_CLIENT,
+        clientId: fixture.clientId,
+      },
+      fixture.userId,
+    );
+
+    await prisma.user.delete({ where: { id: fixture.userId } });
+    await expect(
+      prisma.manualChargeConversationAttempt.findUniqueOrThrow({ where: { id: attempt.id } }),
+    ).resolves.toMatchObject({ operatorUserId: null, receivableId: charge.id });
+    expect(
+      await prisma.manualChargeConversationAttemptEvent.count({
+        where: { attemptId: attempt.id, actorUserId: null },
+      }),
+    ).toBeGreaterThanOrEqual(2);
+
+    const event = await prisma.manualChargeConversationAttemptEvent.findFirstOrThrow({
+      where: { attemptId: attempt.id },
+      select: { id: true },
+    });
+    await expect(
+      prisma.$executeRaw`UPDATE "manual_charge_conversation_attempt_events" SET "metadata" = '{}'::jsonb WHERE "id" = ${event.id}::uuid`,
+    ).rejects.toThrow('append-only');
+    await expect(prisma.receivable.delete({ where: { id: charge.id } })).rejects.toThrow();
+    await expect(
+      prisma.manualChargeConversationAttempt.delete({ where: { id: attempt.id } }),
+    ).rejects.toThrow();
+  });
+
   it('discards only a pristine draft and serializes discard against charge creation', async () => {
     const fixture = await createFixture({
       phone: '+55 11 99999-1234',

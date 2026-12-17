@@ -1,12 +1,19 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Loader2, QrCode, Search, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, FilePlus2, Loader2, QrCode, ReceiptText, Search, X } from 'lucide-react';
 import {
+  authorizeIdenticalManualChargeConversationAttempt,
+  authorizeNextManualChargeConversationAttempt,
+  beginManualChargeConversationAttempt,
+  createConversationManualCharge,
   createReceivablePix,
+  discardManualChargeConversationDraft,
   authorizePaymentIntentWhatsAppResend,
   formatCurrency,
   formatDate,
+  getClient,
+  listFinancialCategories,
   listClientOptions,
   listReceivables,
   previewPaymentIntentWhatsAppForConversation,
@@ -15,6 +22,8 @@ import {
   resolvePaymentIntentWhatsAppDispatch,
   sendPaymentIntentWhatsApp,
   type ClientOption,
+  type FinancialCategory,
+  type ManualChargeConversationAttempt,
   type PaymentIntent,
   type PixWhatsAppConversationPreview,
   type Receivable,
@@ -38,15 +47,91 @@ function pixState(receivable: Receivable) {
   return `PIX ${intent.status.toLowerCase().replaceAll('_', ' ')}`;
 }
 
+type PixModalMode = 'CHOICE' | 'EXISTING' | 'MANUAL';
+type ManualPayerType = 'REGISTERED_CLIENT' | 'GUEST';
+
+export type StoredManualChargeAttemptRef = {
+  attemptId: string;
+  operatorId: string;
+  version: 2;
+};
+
+const manualChargeAttemptStoragePrefix = 'crm:chat-pix-manual-attempt:v2:';
+
+export function manualChargeAttemptStorageKey(operatorId: string, conversationId: string) {
+  return `${manualChargeAttemptStoragePrefix}${operatorId}:${conversationId}`;
+}
+
+export function readManualChargeAttemptRef(
+  storage: Pick<Storage, 'getItem' | 'removeItem'>,
+  key: string,
+) {
+  const raw = storage.getItem(key);
+  if (!raw) return null;
+  try {
+    const reference = JSON.parse(raw) as Partial<StoredManualChargeAttemptRef>;
+    if (
+      reference.version !== 2 ||
+      typeof reference.attemptId !== 'string' ||
+      typeof reference.operatorId !== 'string'
+    ) {
+      throw new Error('invalid manual charge attempt reference');
+    }
+    return reference as StoredManualChargeAttemptRef;
+  } catch {
+    storage.removeItem(key);
+    return null;
+  }
+}
+
+export function writeManualChargeAttemptRef(
+  storage: Pick<Storage, 'setItem'>,
+  key: string,
+  reference: StoredManualChargeAttemptRef,
+) {
+  storage.setItem(key, JSON.stringify(reference));
+}
+
+export function clearManualChargeAttemptRefsForOtherOperators(
+  storage: Pick<Storage, 'key' | 'length' | 'removeItem'>,
+  operatorId: string,
+) {
+  const ownPrefix = `${manualChargeAttemptStoragePrefix}${operatorId}:`;
+  for (let index = storage.length - 1; index >= 0; index -= 1) {
+    const key = storage.key(index);
+    if (key?.startsWith(manualChargeAttemptStoragePrefix) && !key.startsWith(ownPrefix)) {
+      storage.removeItem(key);
+    }
+  }
+}
+
+function todayInSaoPaulo() {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    day: '2-digit',
+    month: '2-digit',
+    timeZone: 'America/Sao_Paulo',
+    year: 'numeric',
+  })
+    .formatToParts(new Date())
+    .reduce<Record<string, string>>((result, part) => {
+      result[part.type] = part.value;
+      return result;
+    }, {});
+  return `${parts.year}-${parts.month}-${parts.day}`;
+}
+
 export function ConversationPixModal({
   conversation,
+  operatorId,
   onClose,
   onSent,
 }: {
   conversation: WhatsAppConversation;
+  operatorId: string;
   onClose: () => void;
   onSent: () => void;
 }) {
+  const [mode, setMode] = useState<PixModalMode>('CHOICE');
   const [search, setSearch] = useState('');
   const [clients, setClients] = useState<ClientOption[]>([]);
   const [selectedClient, setSelectedClient] = useState<ClientOption | null>(null);
@@ -64,8 +149,140 @@ export function ConversationPixModal({
   const [resolutionJustification, setResolutionJustification] = useState('');
   const [resendAuthorization, setResendAuthorization] = useState<string | null>(null);
   const requestIdRef = useRef<string | null>(null);
+  const manualChargeActionRef = useRef(false);
+  const [manualAttemptId, setManualAttemptId] = useState<string | null>(null);
+  const [manualAttemptHydrated, setManualAttemptHydrated] = useState(false);
+  const [manualSubmissionAttempted, setManualSubmissionAttempted] = useState(false);
+  const [categories, setCategories] = useState<FinancialCategory[]>([]);
+  const [payerType, setPayerType] = useState<ManualPayerType>(
+    conversation.client ? 'REGISTERED_CLIENT' : 'GUEST',
+  );
+  const [manualDescription, setManualDescription] = useState('');
+  const [manualAmount, setManualAmount] = useState('');
+  const [manualCategoryId, setManualCategoryId] = useState('');
+  const [manualDueDate, setManualDueDate] = useState(todayInSaoPaulo);
+  const [guestName, setGuestName] = useState(
+    conversation.contactName ?? conversation.displayName ?? '',
+  );
+  const [guestPhone, setGuestPhone] = useState(conversation.phone);
+  const [manualChargeCreated, setManualChargeCreated] = useState(false);
+  const [previousManualReceivable, setPreviousManualReceivable] = useState<Receivable | null>(null);
+  const [identicalSaleConfirmed, setIdenticalSaleConfirmed] = useState(false);
+
+  const manualAttemptStorageKey = useMemo(
+    () => manualChargeAttemptStorageKey(operatorId, conversation.id),
+    [conversation.id, operatorId],
+  );
+
+  const applyManualAttempt = useCallback(
+    (attempt: ManualChargeConversationAttempt) => {
+      setManualAttemptId(attempt.id);
+      setPreviousManualReceivable(attempt.previousReceivable);
+      writeManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey, {
+        attemptId: attempt.id,
+        operatorId,
+        version: 2,
+      });
+      if (attempt.receivable) {
+        setSelectedReceivable(attempt.receivable);
+        setIntent(currentPix(attempt.receivable));
+        setManualChargeCreated(true);
+        setManualSubmissionAttempted(true);
+      } else {
+        setSelectedReceivable(null);
+        setIntent(null);
+        setManualChargeCreated(false);
+        setManualSubmissionAttempted(false);
+      }
+    },
+    [manualAttemptStorageKey, operatorId],
+  );
 
   useEffect(() => {
+    clearManualChargeAttemptRefsForOtherOperators(window.localStorage, operatorId);
+    const reference = readManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey);
+    if (reference?.operatorId === operatorId) {
+      setManualAttemptId(reference.attemptId);
+      setMode('MANUAL');
+    }
+  }, [manualAttemptStorageKey, operatorId]);
+
+  useEffect(() => {
+    if (mode !== 'MANUAL') return;
+    setManualAttemptHydrated(false);
+    setLoading(true);
+    setError('');
+    void beginManualChargeConversationAttempt(conversation.id)
+      .then(applyManualAttempt)
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao recuperar a tentativa.'),
+      )
+      .finally(() => {
+        setManualAttemptHydrated(true);
+        setLoading(false);
+      });
+  }, [applyManualAttempt, conversation.id, mode]);
+
+  useEffect(() => {
+    function synchronizeManualAttempt(event: StorageEvent) {
+      if (event.storageArea !== window.localStorage || event.key !== manualAttemptStorageKey)
+        return;
+      const reference = readManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey);
+      if (!reference || reference.operatorId !== operatorId) return;
+      setManualAttemptId(reference.attemptId);
+      setMode('MANUAL');
+      void beginManualChargeConversationAttempt(conversation.id).then(applyManualAttempt);
+    }
+
+    window.addEventListener('storage', synchronizeManualAttempt);
+    return () => window.removeEventListener('storage', synchronizeManualAttempt);
+  }, [applyManualAttempt, conversation.id, manualAttemptStorageKey, operatorId]);
+
+  useEffect(() => {
+    if (mode !== 'MANUAL' || categories.length) return;
+    setLoading(true);
+    setError('');
+    void listFinancialCategories()
+      .then((items) => {
+        const eligible = items.filter((category) => category.active && category.type === 'ENTRADA');
+        setCategories(eligible);
+        setManualCategoryId((current) => current || eligible[0]?.id || '');
+      })
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao carregar categorias.'),
+      )
+      .finally(() => setLoading(false));
+  }, [categories.length, mode]);
+
+  useEffect(() => {
+    if (mode !== 'MANUAL' || !conversation.client || selectedClient) return;
+    setLoading(true);
+    setError('');
+    void getClient(conversation.client.id)
+      .then((client) => {
+        setSelectedClient({
+          email: client.email ?? null,
+          id: client.id,
+          name: client.name,
+          phoneCountry: client.phoneCountry ?? null,
+          phoneE164: client.phoneE164 ?? null,
+          phoneNormalized: client.phoneNormalized,
+          preferredPixProvider: client.preferredPixProvider ?? null,
+          reference: client.reference,
+        });
+        setSearch(client.name);
+      })
+      .catch((cause) =>
+        setError(cause instanceof Error ? cause.message : 'Falha ao carregar cliente vinculado.'),
+      )
+      .finally(() => setLoading(false));
+  }, [conversation.client, mode, selectedClient]);
+
+  useEffect(() => {
+    if (mode === 'CHOICE' || (mode === 'MANUAL' && payerType === 'GUEST')) {
+      setClients([]);
+      return;
+    }
     const term = search.trim();
     if (term.length < 2) {
       setClients([]);
@@ -80,7 +297,7 @@ export function ConversationPixModal({
         .finally(() => setLoading(false));
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [search]);
+  }, [mode, payerType, search]);
 
   useEffect(() => {
     setReviewing(false);
@@ -107,6 +324,7 @@ export function ConversationPixModal({
     setClients([]);
     setSelectedReceivable(null);
     setReceivables([]);
+    if (mode === 'MANUAL') return;
     setLoading(true);
     setError('');
     try {
@@ -120,7 +338,7 @@ export function ConversationPixModal({
   }
 
   async function preparePix() {
-    if (!selectedReceivable || !selectedClient) return;
+    if (!selectedReceivable) return;
     setLoading(true);
     setError('');
     try {
@@ -139,7 +357,7 @@ export function ConversationPixModal({
       } else {
         next = await createReceivablePix(
           selectedReceivable.id,
-          selectedClient.preferredPixProvider ?? undefined,
+          selectedClient?.preferredPixProvider ?? undefined,
         );
       }
       setIntent(next);
@@ -152,6 +370,150 @@ export function ConversationPixModal({
       setError(cause instanceof Error ? cause.message : 'Não foi possível gerar ou renovar o PIX.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function startNewManualCharge() {
+    if (!manualAttemptId || loading || manualChargeActionRef.current) return;
+    if (
+      !window.confirm(
+        'Iniciar uma nova cobrança? A API verificará PIX e envios pendentes antes de autorizar.',
+      )
+    ) {
+      return;
+    }
+    manualChargeActionRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const nextAttempt = await authorizeNextManualChargeConversationAttempt(
+        manualAttemptId,
+        'Operador confirmou explicitamente uma nova cobrança pela conversa.',
+      );
+      applyManualAttempt(nextAttempt);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'A tentativa atual ainda não permite iniciar outra cobrança.',
+      );
+      return;
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
+    }
+
+    const nextPayerType: ManualPayerType = conversation.client ? 'REGISTERED_CLIENT' : 'GUEST';
+    const nextClient = conversation.client ? selectedClient : null;
+    setMode('MANUAL');
+    setManualDescription('');
+    setManualAmount('');
+    setManualCategoryId(categories[0]?.id ?? '');
+    setManualDueDate(todayInSaoPaulo());
+    setPayerType(nextPayerType);
+    setSelectedClient(nextClient);
+    setGuestName(conversation.contactName ?? conversation.displayName ?? '');
+    setGuestPhone(conversation.phone);
+    setAdditionalMessage('');
+    setManualSubmissionAttempted(false);
+    setManualChargeCreated(false);
+    setSelectedReceivable(null);
+    setIntent(null);
+    setPreview(null);
+    setReviewing(false);
+    setError('');
+    setIdenticalSaleConfirmed(false);
+  }
+
+  async function discardManualDraft() {
+    if (!manualAttemptId || loading || manualChargeActionRef.current) return;
+    if (
+      !window.confirm(
+        'Descartar este rascunho ainda não criado? Esta ação será registrada e não cancela cobranças existentes.',
+      )
+    ) {
+      return;
+    }
+    manualChargeActionRef.current = true;
+    setLoading(true);
+    setError('');
+    try {
+      const nextAttempt = await discardManualChargeConversationDraft(
+        manualAttemptId,
+        'Operador descartou explicitamente um rascunho comprovadamente anterior à criação.',
+      );
+      applyManualAttempt(nextAttempt);
+      setManualDescription('');
+      setManualAmount('');
+      setManualDueDate(todayInSaoPaulo());
+      setAdditionalMessage('');
+      setIdenticalSaleConfirmed(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Não foi possível descartar o rascunho.');
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
+    }
+  }
+
+  async function submitConversationManualCharge() {
+    if (manualChargeActionRef.current || loading || !manualAttemptId) return;
+    const amount = Number(manualAmount.replace(',', '.'));
+    const description = manualDescription.trim();
+    if (
+      !description ||
+      !manualCategoryId ||
+      !manualDueDate ||
+      !Number.isFinite(amount) ||
+      amount <= 0
+    ) {
+      setError('Preencha descrição, categoria, valor e vencimento antes de criar.');
+      return;
+    }
+    if (payerType === 'REGISTERED_CLIENT' && !selectedClient) {
+      setError('Selecione um cliente cadastrado para continuar.');
+      return;
+    }
+    if (payerType === 'GUEST' && (guestName.trim().length < 2 || guestPhone.trim().length < 8)) {
+      setError('Informe nome e telefone válidos para o pagador avulso.');
+      return;
+    }
+
+    manualChargeActionRef.current = true;
+    setManualSubmissionAttempted(true);
+    setLoading(true);
+    setError('');
+    try {
+      if (identicalSaleConfirmed && previousManualReceivable) {
+        await authorizeIdenticalManualChargeConversationAttempt(
+          manualAttemptId,
+          'Operador confirmou venda nova e legítima com os mesmos dados da cobrança anterior.',
+        );
+      }
+      const receivable = await createConversationManualCharge(manualAttemptId, {
+        amount,
+        categoryId: manualCategoryId,
+        description,
+        dueDate: manualDueDate,
+        payerType,
+        ...(payerType === 'REGISTERED_CLIENT'
+          ? { clientId: selectedClient!.id }
+          : { payerName: guestName.trim(), payerPhone: guestPhone.trim() }),
+      });
+      setSelectedReceivable(receivable);
+      setIntent(currentPix(receivable));
+      setManualChargeCreated(true);
+      setPreview(null);
+      setReviewing(false);
+    } catch (cause) {
+      setError(
+        cause instanceof Error
+          ? cause.message
+          : 'Não foi possível criar a cobrança. Tente novamente para recuperar a mesma cobrança.',
+      );
+    } finally {
+      setLoading(false);
+      manualChargeActionRef.current = false;
     }
   }
 
@@ -254,21 +616,119 @@ export function ConversationPixModal({
         </header>
 
         <div className="conversation-pix-modal-content">
-          <label className="field conversation-pix-search">
-            <span>Pesquisar titular da cobrança</span>
-            <div>
-              <Search size={17} />
-              <input
-                value={search}
-                placeholder="Nome, telefone ou código"
-                onChange={(event) => setSearch(event.target.value)}
-              />
+          {mode === 'CHOICE' ? (
+            <div className="conversation-pix-mode-menu" aria-label="Escolha o fluxo PIX">
+              <button type="button" onClick={() => setMode('EXISTING')}>
+                <ReceiptText size={21} />
+                <span>
+                  <strong>Enviar cobrança existente</strong>
+                  <small>Pesquise um cliente e reutilize uma cobrança pendente.</small>
+                </span>
+              </button>
+              <button type="button" onClick={() => setMode('MANUAL')}>
+                <FilePlus2 size={21} />
+                <span>
+                  <strong>Criar cobrança avulsa</strong>
+                  <small>Crie, gere o PIX e envie sem sair da conversa.</small>
+                </span>
+              </button>
             </div>
-          </label>
-          {clients.length ? (
+          ) : null}
+
+          {mode !== 'CHOICE' && !manualChargeCreated ? (
+            <button
+              className="conversation-pix-back"
+              type="button"
+              onClick={() => setMode('CHOICE')}
+            >
+              Voltar às opções
+            </button>
+          ) : null}
+
+          {mode === 'MANUAL' && !manualChargeCreated ? (
+            <div className="conversation-pix-manual-form">
+              <div className="conversation-pix-stepper" aria-label="Etapas da cobrança avulsa">
+                <strong>1. Criar cobrança</strong>
+                <span>2. Gerar PIX</span>
+                <span>3. Revisar e enviar</span>
+              </div>
+              <fieldset className="conversation-pix-payer-choice">
+                <legend>Pagador</legend>
+                <label className={payerType === 'REGISTERED_CLIENT' ? 'active' : ''}>
+                  <input
+                    checked={payerType === 'REGISTERED_CLIENT'}
+                    disabled={manualSubmissionAttempted}
+                    name="conversation-pix-payer"
+                    type="radio"
+                    onChange={() => setPayerType('REGISTERED_CLIENT')}
+                  />
+                  Cliente cadastrado
+                </label>
+                <label className={payerType === 'GUEST' ? 'active' : ''}>
+                  <input
+                    checked={payerType === 'GUEST'}
+                    disabled={manualSubmissionAttempted}
+                    name="conversation-pix-payer"
+                    type="radio"
+                    onChange={() => setPayerType('GUEST')}
+                  />
+                  <span>
+                    Contato avulso
+                    <small>Não cria cliente automaticamente.</small>
+                  </span>
+                </label>
+              </fieldset>
+              {payerType === 'GUEST' ? (
+                <div className="conversation-pix-form-grid">
+                  <label className="field">
+                    <span>Nome do pagador</span>
+                    <input
+                      disabled={manualSubmissionAttempted}
+                      value={guestName}
+                      onChange={(event) => setGuestName(event.target.value)}
+                    />
+                  </label>
+                  <label className="field">
+                    <span>Telefone do pagador</span>
+                    <input
+                      disabled={manualSubmissionAttempted}
+                      inputMode="tel"
+                      value={guestPhone}
+                      onChange={(event) => setGuestPhone(event.target.value)}
+                    />
+                  </label>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
+          {mode === 'EXISTING' ||
+          (mode === 'MANUAL' && payerType === 'REGISTERED_CLIENT' && !manualChargeCreated) ? (
+            <label className="field conversation-pix-search">
+              <span>
+                {mode === 'MANUAL' ? 'Cliente da cobrança' : 'Pesquisar titular da cobrança'}
+              </span>
+              <div>
+                <Search size={17} />
+                <input
+                  disabled={mode === 'MANUAL' && manualSubmissionAttempted}
+                  value={search}
+                  placeholder="Nome, telefone ou código"
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+              </div>
+            </label>
+          ) : null}
+          {clients.length &&
+          (mode === 'EXISTING' || (mode === 'MANUAL' && payerType === 'REGISTERED_CLIENT')) ? (
             <div className="conversation-pix-client-results" role="listbox">
               {clients.map((client) => (
-                <button key={client.id} type="button" onClick={() => void selectClient(client)}>
+                <button
+                  key={client.id}
+                  type="button"
+                  disabled={mode === 'MANUAL' && manualSubmissionAttempted}
+                  onClick={() => void selectClient(client)}
+                >
                   <strong>{client.name}</strong>
                   <span>
                     {client.reference} · {client.phoneNormalized}
@@ -278,7 +738,9 @@ export function ConversationPixModal({
             </div>
           ) : null}
 
-          {selectedClient ? (
+          {selectedClient &&
+          mode !== 'CHOICE' &&
+          (mode === 'EXISTING' || payerType === 'REGISTERED_CLIENT') ? (
             <p className="conversation-pix-holder">
               <span>Titular</span>
               <strong>{selectedClient.name}</strong>
@@ -286,7 +748,7 @@ export function ConversationPixModal({
             </p>
           ) : null}
 
-          {selectedClient ? (
+          {selectedClient && mode === 'EXISTING' ? (
             <div className="conversation-pix-receivables">
               <span>Cobranças pendentes</span>
               {eligibleReceivables.length ? (
@@ -313,7 +775,161 @@ export function ConversationPixModal({
             </div>
           ) : null}
 
-          {selectedReceivable ? (
+          {mode === 'MANUAL' && !manualChargeCreated ? (
+            <div className="conversation-pix-form-grid">
+              {previousManualReceivable ? (
+                <div className="conversation-pix-created-summary conversation-pix-form-wide">
+                  <strong>Cobrança anterior</strong>
+                  <span>
+                    {previousManualReceivable.description} ·{' '}
+                    {formatCurrency(previousManualReceivable.amount)} · vence em{' '}
+                    {formatDate(previousManualReceivable.dueDate)}
+                  </span>
+                  <label>
+                    <input
+                      checked={identicalSaleConfirmed}
+                      disabled={manualSubmissionAttempted}
+                      type="checkbox"
+                      onChange={(event) => setIdenticalSaleConfirmed(event.target.checked)}
+                    />
+                    Confirmo que esta é uma nova venda legítima, mesmo se os dados forem idênticos.
+                  </label>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => {
+                      setSelectedReceivable(previousManualReceivable);
+                      setIntent(currentPix(previousManualReceivable));
+                      setMode('EXISTING');
+                    }}
+                  >
+                    Reutilizar cobrança anterior
+                  </button>
+                </div>
+              ) : null}
+              <label className="field conversation-pix-form-wide">
+                <span>Descrição</span>
+                <input
+                  disabled={manualSubmissionAttempted}
+                  maxLength={160}
+                  value={manualDescription}
+                  onChange={(event) => setManualDescription(event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Categoria</span>
+                <select
+                  disabled={manualSubmissionAttempted}
+                  value={manualCategoryId}
+                  onChange={(event) => setManualCategoryId(event.target.value)}
+                >
+                  <option value="">Selecione</option>
+                  {categories.map((category) => (
+                    <option key={category.id} value={category.id}>
+                      {category.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="field">
+                <span>Valor em reais</span>
+                <input
+                  disabled={manualSubmissionAttempted}
+                  inputMode="decimal"
+                  min="0.01"
+                  step="0.01"
+                  type="number"
+                  value={manualAmount}
+                  onChange={(event) => setManualAmount(event.target.value)}
+                />
+              </label>
+              <label className="field">
+                <span>Vencimento</span>
+                <input
+                  disabled={manualSubmissionAttempted}
+                  min={todayInSaoPaulo()}
+                  type="date"
+                  value={manualDueDate}
+                  onChange={(event) => setManualDueDate(event.target.value)}
+                />
+              </label>
+              <div className="conversation-pix-recipient">
+                <span>Destinatário da conversa</span>
+                <strong>{conversation.displayName}</strong>
+                <small>{conversation.phone}</small>
+              </div>
+              <button
+                className="primary-button conversation-pix-form-wide"
+                type="button"
+                disabled={loading || !manualAttemptHydrated || !manualAttemptId}
+                onClick={() => void submitConversationManualCharge()}
+              >
+                {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />}{' '}
+                {manualSubmissionAttempted ? 'Recuperar cobrança' : 'Criar cobrança'}
+              </button>
+              {manualSubmissionAttempted ? (
+                <div className="conversation-pix-form-wide">
+                  <p className="form-warning" role="status">
+                    Esta tentativa está vinculada ao rascunho salvo. Os dados ficam bloqueados até a
+                    cobrança ser recuperada ou você iniciar uma nova cobrança explicitamente.
+                  </p>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    onClick={() => void startNewManualCharge()}
+                  >
+                    Iniciar nova cobrança
+                  </button>
+                </div>
+              ) : null}
+              {!manualSubmissionAttempted ? (
+                <button
+                  className="secondary-button conversation-pix-form-wide"
+                  type="button"
+                  disabled={loading || !manualAttemptHydrated}
+                  onClick={() => void discardManualDraft()}
+                >
+                  Descartar rascunho
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+
+          {mode === 'MANUAL' && manualChargeCreated && selectedReceivable ? (
+            <div className="conversation-pix-created-summary">
+              <div className="conversation-pix-stepper active-second">
+                <strong>1. Cobrança criada</strong>
+                <strong>2. Gerar PIX</strong>
+                <span>3. Revisar e enviar</span>
+              </div>
+              <p className="form-success">
+                Cobrança criada e preservada. Fechar este modal não cancela nem duplica o recebível.
+              </p>
+              <dl>
+                <div>
+                  <dt>Descrição</dt>
+                  <dd>{selectedReceivable.description}</dd>
+                </div>
+                <div>
+                  <dt>Valor</dt>
+                  <dd>{formatCurrency(selectedReceivable.amount)}</dd>
+                </div>
+                <div>
+                  <dt>Vencimento</dt>
+                  <dd>{formatDate(selectedReceivable.dueDate)}</dd>
+                </div>
+              </dl>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => void startNewManualCharge()}
+              >
+                Iniciar nova cobrança
+              </button>
+            </div>
+          ) : null}
+
+          {selectedReceivable && mode !== 'CHOICE' ? (
             <div className="conversation-pix-actions">
               {!intent ? (
                 <button

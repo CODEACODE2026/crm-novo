@@ -832,6 +832,11 @@ export class ClientsService {
         'Referencia vinculada a indicacao nao pode ser removida; utilize cancelamento.',
       );
     }
+    if (preview.counts.manualChargeConversationAttempts > 0) {
+      throw new ConflictException(
+        'Referencia possui cobranca avulsa auditada e nao pode ser removida fisicamente.',
+      );
+    }
     const counts = await this.runDestructiveRemoval(() => this.deleteReferenceTree(id));
 
     return { id, removed: true, counts };
@@ -860,6 +865,11 @@ export class ClientsService {
     if (preview.counts.referralsReceived > 0 || preview.counts.referralsMade > 0) {
       throw new ConflictException(
         'Cliente vinculado a indicacao nao pode ser removido; preserve o historico da indicacao.',
+      );
+    }
+    if (preview.counts.manualChargeConversationAttempts > 0) {
+      throw new ConflictException(
+        'Cliente possui cobranca avulsa auditada e nao pode ser removido fisicamente.',
       );
     }
     const counts = await this.runDestructiveRemoval(() => this.deleteClientTree(id));
@@ -1251,6 +1261,7 @@ export class ClientsService {
       statusHistory,
       referralsReceived,
       referralsUpdated,
+      manualChargeConversationAttempts,
     ] = await this.prisma.$transaction([
       this.prisma.renewal.count({ where: { clientReferenceId } }),
       this.prisma.renewalReversal.count({ where: { clientReferenceId } }),
@@ -1278,6 +1289,9 @@ export class ClientsService {
       this.prisma.clientStatusHistory.count({ where: { clientReferenceId } }),
       this.prisma.referral.count({ where: { referredClientReferenceId: clientReferenceId } }),
       this.prisma.referral.count({ where: { rewardClientReferenceId: clientReferenceId } }),
+      this.prisma.manualChargeConversationAttempt.count({
+        where: { receivableId: { in: receivableIds } },
+      }),
     ]);
 
     return {
@@ -1298,7 +1312,8 @@ export class ClientsService {
         financialTransactions +
         statusHistory +
         referralsReceived +
-        referralsUpdated,
+        referralsUpdated +
+        manualChargeConversationAttempts,
       clientReferences: 1,
       renewals,
       renewalReversals,
@@ -1316,6 +1331,7 @@ export class ClientsService {
       statusHistory,
       referralsReceived,
       referralsUpdated,
+      manualChargeConversationAttempts,
     };
   }
 
@@ -1351,6 +1367,7 @@ export class ClientsService {
       referralsUpdated,
       whatsappPendingContacts,
       whatsappInboundMessages,
+      manualChargeConversationAttempts,
     ] = await this.prisma.$transaction([
       this.prisma.clientReference.count({ where: { clientId } }),
       this.prisma.renewal.count({ where: { clientId } }),
@@ -1414,6 +1431,9 @@ export class ClientsService {
       }),
       this.prisma.whatsAppPendingContact.count({ where: { clientId } }),
       this.prisma.whatsAppInboundMessage.count({ where: { clientId } }),
+      this.prisma.manualChargeConversationAttempt.count({
+        where: { receivableId: { in: receivableIds } },
+      }),
     ]);
 
     return {
@@ -1440,7 +1460,8 @@ export class ClientsService {
         referralsMade +
         referralsUpdated +
         whatsappPendingContacts +
-        whatsappInboundMessages,
+        whatsappInboundMessages +
+        manualChargeConversationAttempts,
       clients: 1,
       clientReferences: references,
       renewals,
@@ -1464,6 +1485,7 @@ export class ClientsService {
       referralsUpdated,
       whatsappPendingContacts,
       whatsappInboundMessages,
+      manualChargeConversationAttempts,
     };
   }
 

@@ -2081,6 +2081,33 @@ describe('ClientsService destructive client removal', () => {
     expect(fake.prisma.client.delete).not.toHaveBeenCalled();
   });
 
+  it('reports and blocks physical reference removal with an audited manual charge attempt', async () => {
+    const fake = createClientRemovalService({
+      referenceReferralCount: 0,
+      manualChargeAttemptCount: 1,
+    });
+
+    await expect(fake.service.previewRemoveReference('reference-1')).resolves.toMatchObject({
+      counts: { manualChargeConversationAttempts: 1 },
+    });
+    await expect(
+      fake.service.removeReference('reference-1', { confirmation: 'REMOVER' }),
+    ).rejects.toThrow('cobranca avulsa auditada');
+    expect(fake.prisma.receivable.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('reports and blocks physical client removal with an audited manual charge attempt', async () => {
+    const fake = createClientRemovalService({ manualChargeAttemptCount: 1 });
+
+    await expect(fake.service.previewRemove('client-id')).resolves.toMatchObject({
+      counts: { manualChargeConversationAttempts: 1 },
+    });
+    await expect(fake.service.remove('client-id', { confirmation: 'REMOVER' })).rejects.toThrow(
+      'cobranca avulsa auditada',
+    );
+    expect(fake.prisma.receivable.deleteMany).not.toHaveBeenCalled();
+  });
+
   it('removes current dependent rows before restricted parents in one transaction', async () => {
     const fake = createClientRemovalService();
 
@@ -2551,10 +2578,12 @@ function createClientRemovalService({
   failAt,
   clientReferralCount = 0,
   referenceReferralCount = 1,
+  manualChargeAttemptCount = 0,
 }: {
   failAt?: string;
   clientReferralCount?: number;
   referenceReferralCount?: number;
+  manualChargeAttemptCount?: number;
 } = {}) {
   const calls: string[] = [];
   let transactionRolledBack = false;
@@ -2681,6 +2710,9 @@ function createClientRemovalService({
     whatsAppInboundMessage: {
       count,
       deleteMany: record('whatsAppInboundMessage.deleteMany'),
+    },
+    manualChargeConversationAttempt: {
+      count: vi.fn().mockResolvedValue(manualChargeAttemptCount),
     },
     $transaction: vi.fn(async (input: unknown) => {
       if (Array.isArray(input)) {

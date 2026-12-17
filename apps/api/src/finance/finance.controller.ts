@@ -19,6 +19,13 @@ import type { AuthenticatedUser } from '../auth/authenticated-user';
 import { CancelReceivableDto } from './dto/cancel-receivable.dto';
 import { CreateFinancialCategoryDto } from './dto/create-financial-category.dto';
 import { CreateManualChargeDto } from './dto/create-manual-charge.dto';
+import {
+  AuthorizeIdenticalManualChargeAttemptDto,
+  AuthorizeNextManualChargeAttemptDto,
+  BeginManualChargeConversationAttemptDto,
+  CreateConversationManualChargeDto,
+  DiscardManualChargeAttemptDto,
+} from './dto/manual-charge-conversation-attempt.dto';
 import { CreateManualTransactionDto } from './dto/create-manual-transaction.dto';
 import {
   CreateReceivablePixDto,
@@ -100,6 +107,58 @@ export class FinanceController {
   @Post('receivables/manual-charges')
   createManualCharge(@Body() dto: CreateManualChargeDto, @Req() request: AuthenticatedRequest) {
     return this.financeService.createManualCharge(dto, request.user.id);
+  }
+
+  @Post('manual-charge-attempts')
+  beginManualChargeConversationAttempt(
+    @Body() dto: BeginManualChargeConversationAttemptDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.beginManualChargeConversationAttempt(dto, request.user.id);
+  }
+
+  @Post('manual-charge-attempts/:id/charge')
+  createConversationManualCharge(
+    @Param('id') id: string,
+    @Body() dto: CreateConversationManualChargeDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.createConversationManualCharge(id, dto, request.user.id);
+  }
+
+  @Post('manual-charge-attempts/:id/authorize-next')
+  authorizeNextManualChargeConversationAttempt(
+    @Param('id') id: string,
+    @Body() dto: AuthorizeNextManualChargeAttemptDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.authorizeNextManualChargeConversationAttempt(
+      id,
+      dto,
+      request.user.id,
+    );
+  }
+
+  @Post('manual-charge-attempts/:id/discard-draft')
+  discardManualChargeConversationDraft(
+    @Param('id') id: string,
+    @Body() dto: DiscardManualChargeAttemptDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.discardManualChargeConversationDraft(id, dto, request.user.id);
+  }
+
+  @Post('manual-charge-attempts/:id/authorize-identical')
+  authorizeIdenticalManualChargeConversationAttempt(
+    @Param('id') id: string,
+    @Body() dto: AuthorizeIdenticalManualChargeAttemptDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.authorizeIdenticalManualChargeConversationAttempt(
+      id,
+      dto,
+      request.user.id,
+    );
   }
 
   @Get('receivables/:id')

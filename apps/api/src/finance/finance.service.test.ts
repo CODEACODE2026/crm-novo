@@ -4202,9 +4202,10 @@ describe('FinanceService', () => {
 
     await service.createReceivablesPix({ receivableIds: shuffled }, actorUserId);
 
-    expect(fake.prisma.$executeRawUnsafe.mock.calls.map((call) => call[1])).toEqual(
-      [...shuffled].sort().flatMap((id) => [`pix:receivable:${id}`, id]),
-    );
+    expect(fake.prisma.$executeRawUnsafe.mock.calls.map((call) => call[1])).toEqual([
+      ...[...shuffled].sort().map((id) => `pix:receivable:${id}`),
+      ...[...shuffled].sort(),
+    ]);
   });
 
   it('serializes individual and grouped PIX creation for the same receivable', async () => {
@@ -11179,6 +11180,59 @@ describe('FinanceService', () => {
       fake.auditEvents.filter((event) => event.eventType === 'MANUAL_CHARGE_CREATED'),
     ).toHaveLength(1);
     expect(fake.transactions).toHaveLength(0);
+  });
+
+  it('serializes concurrent manual charge creation with the same idempotency key', async () => {
+    const fake = createFinancePrisma();
+    const service = createFinanceService(fake);
+    const dto = {
+      description: 'Cobranca avulsa concorrente',
+      categoryId: fake.entryCategory.id,
+      amount: 91.25,
+      dueDate: '2026-10-21',
+      payerType: ManualChargePayerType.GUEST,
+      payerName: 'Cliente Concorrente',
+      payerPhone: '(11) 97777-6666',
+      idempotencyKey: 'manual-key-concurrent',
+    };
+
+    const [first, second] = await Promise.all([
+      service.createManualCharge(dto, actorUserId),
+      service.createManualCharge(dto, actorUserId),
+    ]);
+
+    expect(second.id).toBe(first.id);
+    expect(
+      fake.auditEvents.filter((event) => event.eventType === 'MANUAL_CHARGE_CREATED'),
+    ).toHaveLength(1);
+    expect(fake.tx.$executeRawUnsafe).toHaveBeenCalledWith(
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      'manual-charge:manual-key-concurrent',
+    );
+  });
+
+  it('rejects an idempotency replay with a divergent manual charge payload', async () => {
+    const fake = createFinancePrisma();
+    const service = createFinanceService(fake);
+    const dto = {
+      description: 'Cobranca avulsa original',
+      categoryId: fake.entryCategory.id,
+      amount: 88.75,
+      dueDate: '2026-10-21',
+      payerType: ManualChargePayerType.GUEST,
+      payerName: 'Cliente Avulso',
+      payerPhone: '(11) 98888-7777',
+      idempotencyKey: 'manual-key-divergent',
+    };
+
+    await service.createManualCharge(dto, actorUserId);
+
+    await expect(service.createManualCharge({ ...dto, amount: 99.5 }, actorUserId)).rejects.toThrow(
+      'ja pertence a outra cobranca avulsa',
+    );
+    expect(
+      fake.auditEvents.filter((event) => event.eventType === 'MANUAL_CHARGE_CREATED'),
+    ).toHaveLength(1);
   });
 
   it('creates an international guest manual charge with a canonical E.164 snapshot', async () => {

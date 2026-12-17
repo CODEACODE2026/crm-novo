@@ -13,6 +13,18 @@ export class ApiError extends Error {
 
 let unauthorizedRedirectInFlight = false;
 
+export function clearChatPixManualAttemptRefs() {
+  if (typeof window === 'undefined') return;
+  const storage = window.localStorage;
+  if (!storage) return;
+  for (let index = storage.length - 1; index >= 0; index -= 1) {
+    const key = storage.key(index);
+    if (key?.startsWith('crm:chat-pix-manual-attempt:v2:')) {
+      storage.removeItem(key);
+    }
+  }
+}
+
 export function resetUnauthorizedRedirectForTests() {
   unauthorizedRedirectInFlight = false;
 }
@@ -23,6 +35,7 @@ function redirectToLoginOnce() {
   }
 
   unauthorizedRedirectInFlight = true;
+  clearChatPixManualAttemptRefs();
   window.location.assign('/login');
 }
 
@@ -1891,6 +1904,18 @@ export interface ManualChargePayload {
   payerPhone?: string;
 }
 
+export interface ManualChargeConversationAttempt {
+  id: string;
+  conversationId: string;
+  status: 'DRAFT' | 'CHARGE_CREATED';
+  receivable: Receivable | null;
+  previousReceivable: Receivable | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type ConversationManualChargePayload = Omit<ManualChargePayload, 'idempotencyKey'>;
+
 export interface PaginatedClients {
   items: Client[];
   pagination: {
@@ -3203,6 +3228,59 @@ export function createManualCharge(payload: ManualChargePayload) {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function beginManualChargeConversationAttempt(conversationId: string) {
+  return apiFetch<ManualChargeConversationAttempt>('/manual-charge-attempts', {
+    method: 'POST',
+    body: JSON.stringify({ conversationId }),
+  });
+}
+
+export function createConversationManualCharge(
+  attemptId: string,
+  payload: ConversationManualChargePayload,
+) {
+  return apiFetch<Receivable>(`/manual-charge-attempts/${attemptId}/charge`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function authorizeNextManualChargeConversationAttempt(
+  attemptId: string,
+  justification: string,
+) {
+  return apiFetch<ManualChargeConversationAttempt>(
+    `/manual-charge-attempts/${attemptId}/authorize-next`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, justification }),
+    },
+  );
+}
+
+export function discardManualChargeConversationDraft(attemptId: string, justification: string) {
+  return apiFetch<ManualChargeConversationAttempt>(
+    `/manual-charge-attempts/${attemptId}/discard-draft`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, justification }),
+    },
+  );
+}
+
+export function authorizeIdenticalManualChargeConversationAttempt(
+  attemptId: string,
+  justification: string,
+) {
+  return apiFetch<{ authorized: true; expiresInSeconds: number }>(
+    `/manual-charge-attempts/${attemptId}/authorize-identical`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ confirmed: true, justification }),
+    },
+  );
 }
 
 export function createManualExpense(payload: FinancialTransactionPayload) {

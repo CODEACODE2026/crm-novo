@@ -604,6 +604,7 @@ export function shouldApplySharedContactActionResult(
 }
 
 export function WhatsAppInbox({
+  operatorId,
   onBackToConversationList,
   onBackToDashboard,
   onConversationLocationChange,
@@ -614,6 +615,7 @@ export function WhatsAppInbox({
   onSummaryRefreshRequest,
   restoreRequest,
 }: {
+  operatorId: string;
   onBackToConversationList: () => void;
   onBackToDashboard: () => void;
   onConversationLocationChange: (context: ConversationLocationContext) => void;
@@ -4700,6 +4702,7 @@ export function WhatsAppInbox({
         <ConversationPixModal
           key={selectedConversation.id}
           conversation={selectedConversation}
+          operatorId={operatorId}
           onClose={() => setPixModalConversationId(null)}
           onSent={() => {
             setPixModalConversationId(null);
@@ -9375,7 +9378,7 @@ function ConversationComposer({
         </div>
         <IconButton
           icon={QrCode}
-          label="Enviar PIX de uma cobrança"
+          label="Abrir opções de cobrança PIX"
           disabled={blocked || pixBlocked || recording || sending}
           onClick={onOpenPix}
         />

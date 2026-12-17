@@ -4466,6 +4466,161 @@ a {
   padding: 20px;
 }
 
+.conversation-pix-mode-menu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.conversation-pix-mode-menu button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 12px;
+  align-items: start;
+  min-height: 104px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 16px;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.conversation-pix-mode-menu button:hover,
+.conversation-pix-mode-menu button:focus-visible {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+  outline: 0;
+}
+
+.conversation-pix-mode-menu span,
+.conversation-pix-mode-menu small {
+  display: block;
+}
+
+.conversation-pix-mode-menu small {
+  margin-top: 5px;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.conversation-pix-back {
+  justify-self: start;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--primary);
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.conversation-pix-manual-form,
+.conversation-pix-created-summary {
+  display: grid;
+  gap: 14px;
+}
+
+.conversation-pix-stepper {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.conversation-pix-stepper > * {
+  border-top: 3px solid var(--border);
+  padding-top: 7px;
+}
+
+.conversation-pix-stepper > strong,
+.conversation-pix-stepper.active-second > :nth-child(-n + 2) {
+  border-color: var(--primary);
+  color: var(--text);
+}
+
+.conversation-pix-payer-choice {
+  display: flex;
+  gap: 10px;
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+
+.conversation-pix-payer-choice legend {
+  margin-bottom: 8px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.conversation-pix-payer-choice label {
+  display: flex;
+  flex: 1;
+  gap: 8px;
+  align-items: center;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+
+.conversation-pix-payer-choice label.active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 9%, var(--surface));
+}
+
+.conversation-pix-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.conversation-pix-form-wide,
+.conversation-pix-recipient {
+  grid-column: 1 / -1;
+}
+
+.conversation-pix-recipient {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: baseline;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px;
+}
+
+.conversation-pix-recipient span,
+.conversation-pix-recipient small {
+  color: var(--text-muted);
+}
+
+.conversation-pix-created-summary dl {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin: 0;
+}
+
+.conversation-pix-created-summary dl > div {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+}
+
+.conversation-pix-created-summary dt {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.conversation-pix-created-summary dd {
+  margin: 4px 0 0;
+  font-weight: 700;
+}
+
 .conversation-pix-search > div {
   display: flex;
   align-items: center;
@@ -4629,6 +4784,24 @@ a {
 
   .conversation-pix-receivables button > span:last-child {
     text-align: left;
+  }
+
+  .conversation-pix-mode-menu,
+  .conversation-pix-form-grid,
+  .conversation-pix-created-summary dl {
+    grid-template-columns: 1fr;
+  }
+
+  .conversation-pix-mode-menu button {
+    min-height: 0;
+  }
+
+  .conversation-pix-payer-choice {
+    display: grid;
+  }
+
+  .conversation-pix-recipient {
+    grid-template-columns: 1fr;
   }
 }
 
@@ -6309,8 +6482,21 @@ a {
 .conversation-composer-tools {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   align-self: end;
+  border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--surface-soft) 84%, transparent);
+  padding: 3px;
+}
+
+.conversation-composer-tools .ui-icon-button {
+  border-radius: 9px;
+}
+
+.conversation-composer-tools .ui-icon-button:hover,
+.conversation-composer-tools .ui-icon-button:focus-visible {
+  background: color-mix(in srgb, var(--primary) 11%, var(--surface));
 }
 
 .conversation-attach-control {

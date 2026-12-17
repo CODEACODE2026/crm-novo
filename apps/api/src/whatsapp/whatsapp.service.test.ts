@@ -689,6 +689,13 @@ function serviceFactory({
       create: vi.fn(),
       update: vi.fn(),
     },
+    manualChargeConversationAttempt: {
+      findMany: vi.fn().mockResolvedValue([]),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
+    manualChargeConversationAttemptEvent: {
+      createMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
     whatsAppAttendance: {
       findMany: vi.fn().mockResolvedValue([]),
       count: vi.fn().mockResolvedValue(0),
@@ -822,6 +829,8 @@ function serviceFactory({
         whatsAppConversation: prisma.whatsAppConversation,
         whatsAppConversationContinuity: prisma.whatsAppConversationContinuity,
         whatsAppConversationSuccessorPreparation: prisma.whatsAppConversationSuccessorPreparation,
+        manualChargeConversationAttempt: prisma.manualChargeConversationAttempt,
+        manualChargeConversationAttemptEvent: prisma.manualChargeConversationAttemptEvent,
         whatsAppAttendance: prisma.whatsAppAttendance,
         whatsAppConversationLabel: prisma.whatsAppConversationLabel,
         whatsAppConversationLabelAssignment: prisma.whatsAppConversationLabelAssignment,
@@ -5090,7 +5099,7 @@ describe('WhatsAppService', () => {
       errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
     });
     let created: ReturnType<typeof dispatch> | null = null;
-    const { service } = serviceFactory({
+    const { service, prisma } = serviceFactory({
       prismaOverrides: {
         messageDispatch: {
           findUnique: vi.fn((args: { where?: { requestId?: string; id?: string } }) =>
@@ -5116,6 +5125,18 @@ describe('WhatsAppService', () => {
         created: boolean;
       }>;
     };
+    const executeRaw = vi.fn().mockResolvedValue(1);
+    prisma.$transaction.mockImplementation(async (transaction: unknown) => {
+      const callback = transaction as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $executeRaw: executeRaw,
+        messageDispatch: {
+          findUnique: prisma.messageDispatch.findUnique,
+          findFirst: prisma.messageDispatch.findFirst,
+          create: prisma.messageDispatch.create,
+        },
+      });
+    });
     const resendAuthorization = {
       version: 1,
       jti: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
@@ -5128,6 +5149,12 @@ describe('WhatsAppService', () => {
     const input = {
       conversationId,
       paymentIntentId: 'payment-intent-id',
+      receivableId: 'receivable-m',
+      dispatchItems: [
+        { receivableId: 'receivable-z' },
+        { receivableId: 'receivable-a' },
+        { receivableId: 'receivable-m' },
+      ],
       clientId: client().id,
       connectionId: connection().id,
       phone: '5511988887777',
@@ -5139,6 +5166,10 @@ describe('WhatsAppService', () => {
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: true,
     });
+    expect(executeRaw).toHaveBeenNthCalledWith(1, expect.anything(), 'pix:receivable:receivable-a');
+    expect(executeRaw).toHaveBeenNthCalledWith(2, expect.anything(), 'pix:receivable:receivable-m');
+    expect(executeRaw).toHaveBeenNthCalledWith(3, expect.anything(), 'pix:receivable:receivable-z');
+    expect(executeRaw).toHaveBeenNthCalledWith(4, expect.anything(), scope);
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: false,
     });
@@ -18524,7 +18555,11 @@ describe('WhatsApp conversation continuity', () => {
     });
 
     await expect(
-      service.cancelConversationSuccessorPreparation('preparation-id', 'piloto cancelado'),
+      service.cancelConversationSuccessorPreparation(
+        'preparation-id',
+        'piloto cancelado',
+        'actor-id',
+      ),
     ).resolves.toMatchObject({ status: 'CANCELLED' });
     expect(prisma.whatsAppConversation.delete).toHaveBeenCalledWith({
       where: { id: successorId },
@@ -18532,6 +18567,80 @@ describe('WhatsApp conversation continuity', () => {
     expect(prisma.whatsAppConversationSuccessorPreparation.update).toHaveBeenCalledWith(
       expect.objectContaining({ data: expect.objectContaining({ status: 'CANCELLED' }) }),
     );
+  });
+
+  it('closes and audits a pristine manual-charge draft before deleting a prepared successor', async () => {
+    const successorId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    const { service, prisma } = serviceFactory();
+    prisma.whatsAppConversationSuccessorPreparation.findUnique.mockResolvedValue({
+      id: 'preparation-id',
+      status: 'PREPARED',
+      successorConversationId: successorId,
+    });
+    prisma.manualChargeConversationAttempt.findMany.mockResolvedValue([
+      {
+        id: 'attempt-id',
+        status: 'DRAFT',
+        receivableId: null,
+        payloadFingerprint: null,
+      },
+    ]);
+    prisma.whatsAppConversationSuccessorPreparation.update.mockResolvedValue({
+      id: 'preparation-id',
+      status: 'CANCELLED',
+      successorConversationId: null,
+    });
+
+    await service.cancelConversationSuccessorPreparation(
+      'preparation-id',
+      'rascunho vazio cancelado',
+      'actor-id',
+    );
+
+    expect(prisma.manualChargeConversationAttempt.updateMany).toHaveBeenCalledWith({
+      where: { id: { in: ['attempt-id'] } },
+      data: { status: 'CLOSED', closedAt: expect.any(Date) },
+    });
+    expect(prisma.manualChargeConversationAttemptEvent.createMany).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          attemptId: 'attempt-id',
+          actorUserId: 'actor-id',
+          metadata: expect.objectContaining({
+            action: 'DRAFT_DISCARDED_SUCCESSOR_CANCELLED',
+          }),
+        }),
+      ],
+    });
+    expect(prisma.whatsAppConversation.delete).toHaveBeenCalledWith({
+      where: { id: successorId },
+    });
+  });
+
+  it('blocks prepared-successor cancellation after a manual charge has started', async () => {
+    const { service, prisma } = serviceFactory();
+    prisma.whatsAppConversationSuccessorPreparation.findUnique.mockResolvedValue({
+      id: 'preparation-id',
+      status: 'PREPARED',
+      successorConversationId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    });
+    prisma.manualChargeConversationAttempt.findMany.mockResolvedValue([
+      {
+        id: 'attempt-id',
+        status: 'CHARGE_CREATED',
+        receivableId: 'receivable-id',
+        payloadFingerprint: 'fingerprint',
+      },
+    ]);
+
+    await expect(
+      service.cancelConversationSuccessorPreparation(
+        'preparation-id',
+        'nao deve cancelar',
+        'actor-id',
+      ),
+    ).rejects.toThrow('tentativa financeira iniciada');
+    expect(prisma.whatsAppConversation.delete).not.toHaveBeenCalled();
   });
 
   it('blocks cancellation after any real successor message', async () => {
@@ -18544,7 +18653,11 @@ describe('WhatsApp conversation continuity', () => {
     prisma.whatsAppMessage.count.mockResolvedValue(1);
 
     await expect(
-      service.cancelConversationSuccessorPreparation('preparation-id', 'nao deve cancelar'),
+      service.cancelConversationSuccessorPreparation(
+        'preparation-id',
+        'nao deve cancelar',
+        'actor-id',
+      ),
     ).rejects.toBeInstanceOf(ConflictException);
     expect(prisma.whatsAppConversation.delete).not.toHaveBeenCalled();
   });

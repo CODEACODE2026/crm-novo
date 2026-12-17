@@ -1,6 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import {
+  clearManualChargeAttemptRefsForOtherOperators,
+  manualChargeAttemptStorageKey,
+  readManualChargeAttemptRef,
+  type StoredManualChargeAttemptRef,
+  writeManualChargeAttemptRef,
+} from './ConversationPixModal';
 
 const componentSource = readFileSync(join(__dirname, 'ConversationPixModal.tsx'), 'utf8');
 const inboxSource = readFileSync(join(__dirname, 'WhatsAppInbox.tsx'), 'utf8');
@@ -23,13 +30,31 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('Titular');
     expect(componentSource).toContain('Destinatário');
     expect(componentSource).not.toContain('updateClient(');
-    expect(componentSource).not.toContain('createManualCharge(');
+  });
+
+  it('creates a manual charge separately from PIX generation and sending', () => {
+    expect(componentSource).toContain('Criar cobrança avulsa');
+    expect(componentSource).toContain('createConversationManualCharge');
+    expect(componentSource).not.toContain('createManualCharge({');
+    expect(componentSource).toContain('createConversationManualCharge(manualAttemptId');
+    expect(componentSource).toContain('createReceivablePix(');
+    expect(componentSource).toContain('Cobrança criada e preservada');
+    expect(componentSource).toContain("conversation.client ? 'REGISTERED_CLIENT' : 'GUEST'");
+    expect(componentSource).toContain('Não cria cliente');
+  });
+
+  it('keeps the composer compact and exposes the PIX actions through one permanent button', () => {
+    expect(inboxSource).toContain('label="Abrir opções de cobrança PIX"');
+    expect(componentSource).toContain('Enviar cobrança existente');
+    expect(componentSource).toContain('Criar cobrança avulsa');
+    expect(stylesSource).toContain('.conversation-pix-mode-menu');
+    expect(stylesSource).toContain('.conversation-pix-form-grid');
   });
 
   it('preserves drafts and closes the PIX flow when the selected conversation changes', () => {
     expect(inboxSource).toContain('pixModalConversationId === selectedConversation.id');
     expect(inboxSource).toContain('setDrafts((current) => ({');
-    expect(componentSource).not.toContain('draft');
+    expect(componentSource).toContain('manualChargeAttemptStorageKey(operatorId, conversation.id)');
   });
 
   it('blocks legacy imports and paid charges and provides responsive modal styles', () => {
@@ -52,5 +77,48 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('resendAuthorization');
     expect(componentSource).toContain('Confirmar reenvio nesta conversa');
     expect(componentSource).toContain('requestIdRef.current = null');
+  });
+
+  it('persists only an opaque backend attempt reference and clears another operator', () => {
+    const values = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => values.get(key) ?? null,
+      get length() {
+        return values.size;
+      },
+      key: (index: number) => [...values.keys()][index] ?? null,
+      removeItem: (key: string) => values.delete(key),
+      setItem: (key: string, value: string) => values.set(key, value),
+    };
+    const key = manualChargeAttemptStorageKey('operator-a', 'conversation-a');
+    const reference: StoredManualChargeAttemptRef = {
+      attemptId: '018f4f70-5042-7dc9-a63b-49c43fbe1234',
+      operatorId: 'operator-a',
+      version: 2,
+    };
+
+    writeManualChargeAttemptRef(storage, key, reference);
+    writeManualChargeAttemptRef(
+      storage,
+      manualChargeAttemptStorageKey('operator-b', 'conversation-a'),
+      { ...reference, operatorId: 'operator-b' },
+    );
+
+    expect(readManualChargeAttemptRef(storage, key)).toEqual(reference);
+    expect(values.get(key)).not.toContain('amount');
+    expect(values.get(key)).not.toContain('payer');
+    clearManualChargeAttemptRefsForOtherOperators(storage, 'operator-a');
+    expect(values.has(key)).toBe(true);
+    expect(values.size).toBe(1);
+    expect(componentSource).toContain("window.addEventListener('storage'");
+    expect(componentSource).toContain('beginManualChargeConversationAttempt(conversation.id)');
+    expect(componentSource).toContain('authorizeNextManualChargeConversationAttempt(');
+    expect(componentSource).toContain('Iniciar nova cobrança');
+    expect(componentSource).toContain('discardManualChargeConversationDraft(');
+    expect(componentSource).toContain('Descartar rascunho');
+    expect(componentSource).toContain('authorizeIdenticalManualChargeConversationAttempt(');
+    expect(componentSource).toContain('Reutilizar cobrança anterior');
+    expect(componentSource).toContain('nova venda legítima');
+    expect(componentSource).toContain('disabled={manualSubmissionAttempted}');
   });
 });

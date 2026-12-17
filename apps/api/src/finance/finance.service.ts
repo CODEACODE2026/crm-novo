@@ -660,10 +660,32 @@ export class FinanceService {
         );
       }
       if (lockedAttempt.predecessorId) {
+        const predecessorIdentity = await tx.manualChargeConversationAttempt.findUnique({
+          where: { id: lockedAttempt.predecessorId },
+          select: { receivableId: true },
+        });
+        if (predecessorIdentity?.receivableId) {
+          await this.acquirePixCreationLocks(tx, [predecessorIdentity.receivableId]);
+        }
         const predecessor = await tx.manualChargeConversationAttempt.findUnique({
           where: { id: lockedAttempt.predecessorId },
-          select: { payloadFingerprint: true },
+          include: {
+            receivable: {
+              include: {
+                paymentIntents: { orderBy: { createdAt: 'desc' } },
+                messageDispatches: { orderBy: { createdAt: 'desc' } },
+              },
+            },
+          },
         });
+        if (predecessor?.receivable) {
+          const blockers = this.manualChargeNextAttemptBlockers(predecessor.receivable);
+          if (blockers.length) {
+            throw new ConflictException(
+              `A cobranca anterior passou a ter resultado incerto: ${blockers.join(', ')}.`,
+            );
+          }
+        }
         if (predecessor?.payloadFingerprint === fingerprint) {
           const authorization = await tx.manualChargeConversationAttemptEvent.findFirst({
             where: {
@@ -687,6 +709,11 @@ export class FinanceService {
           if (!authorized) {
             throw new ConflictException(
               'A nova cobranca e equivalente a anterior. Confirme explicitamente a nova venda.',
+            );
+          }
+          if (!predecessor.receivable) {
+            throw new ConflictException(
+              'A cobranca anterior nao esta disponivel para revalidacao.',
             );
           }
         }

@@ -5090,7 +5090,7 @@ describe('WhatsAppService', () => {
       errorCode: 'CHAT_PIX_RESOLVED_CONFIRMED_SENT',
     });
     let created: ReturnType<typeof dispatch> | null = null;
-    const { service } = serviceFactory({
+    const { service, prisma } = serviceFactory({
       prismaOverrides: {
         messageDispatch: {
           findUnique: vi.fn((args: { where?: { requestId?: string; id?: string } }) =>
@@ -5116,6 +5116,18 @@ describe('WhatsAppService', () => {
         created: boolean;
       }>;
     };
+    const executeRaw = vi.fn().mockResolvedValue(1);
+    prisma.$transaction.mockImplementation(async (transaction: unknown) => {
+      const callback = transaction as (tx: unknown) => Promise<unknown>;
+      return callback({
+        $executeRaw: executeRaw,
+        messageDispatch: {
+          findUnique: prisma.messageDispatch.findUnique,
+          findFirst: prisma.messageDispatch.findFirst,
+          create: prisma.messageDispatch.create,
+        },
+      });
+    });
     const resendAuthorization = {
       version: 1,
       jti: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
@@ -5128,6 +5140,7 @@ describe('WhatsAppService', () => {
     const input = {
       conversationId,
       paymentIntentId: 'payment-intent-id',
+      receivableId: 'receivable-id',
       clientId: client().id,
       connectionId: connection().id,
       phone: '5511988887777',
@@ -5139,6 +5152,12 @@ describe('WhatsAppService', () => {
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: true,
     });
+    expect(executeRaw).toHaveBeenNthCalledWith(
+      1,
+      expect.anything(),
+      'pix:receivable:receivable-id',
+    );
+    expect(executeRaw).toHaveBeenNthCalledWith(2, expect.anything(), scope);
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: false,
     });

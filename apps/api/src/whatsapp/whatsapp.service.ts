@@ -9751,6 +9751,9 @@ export class WhatsAppService {
     const scope = this.chatPixDispatchScope(input.conversationId, input.paymentIntentId);
 
     return this.prisma.$transaction(async (tx) => {
+      if (input.receivableId) {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`pix:receivable:${input.receivableId}`}, 0))`;
+      }
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${scope}, 0))`;
 
       if (input.resendAuthorization) {

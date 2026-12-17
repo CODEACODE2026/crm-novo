@@ -655,6 +655,192 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     ).resolves.toBe(2);
   });
 
+  it('revalidates PIX and FIX4 uncertainty when an identical authorization is consumed', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { connectionId, conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX CONSUMPTION ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const service = createService(createProvider());
+    const dto = {
+      amount: 63.8,
+      categoryId: category.id,
+      description: 'Venda identica com revalidacao temporal',
+      dueDate: '2026-12-16',
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+    const predecessor = await service.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const firstCharge = await service.createConversationManualCharge(
+      predecessor.id,
+      dto,
+      fixture.userId,
+    );
+    const successor = await service.authorizeNextManualChargeConversationAttempt(
+      predecessor.id,
+      { confirmed: true, justification: 'Venda posterior identica.' },
+      fixture.userId,
+    );
+    await service.authorizeIdenticalManualChargeConversationAttempt(
+      successor.id,
+      { confirmed: true, justification: 'Venda identica confirmada antes do PIX.' },
+      fixture.userId,
+    );
+
+    const intent = await prisma.paymentIntent.create({
+      data: {
+        receivableId: firstCharge.id,
+        provider: 'FASTFLOW',
+        status: 'CREATED',
+        amount: new Prisma.Decimal('63.80'),
+      },
+    });
+    await expect(
+      createService(createProvider()).createConversationManualCharge(
+        successor.id,
+        dto,
+        fixture.userId,
+      ),
+    ).rejects.toThrow('passou a ter resultado incerto');
+    await expect(
+      createService(createProvider()).createConversationManualCharge(
+        successor.id,
+        { ...dto, description: 'Venda distinta tambem bloqueada durante PIX incerto' },
+        fixture.userId,
+      ),
+    ).rejects.toThrow('passou a ter resultado incerto');
+
+    await prisma.paymentIntent.update({
+      where: { id: intent.id },
+      data: { status: 'WAITING_PAYMENT', pixCopyPaste: 'PIX-REVALIDATED' },
+    });
+    const dispatch = await prisma.messageDispatch.create({
+      data: {
+        clientId: fixture.clientId,
+        receivableId: firstCharge.id,
+        whatsAppConnectionId: connectionId,
+        phone: '5511999991234',
+        body: 'PIX',
+        origin: 'MANUAL',
+        status: 'FAILED',
+        requestId: `chat-pix-temporal-${randomUUID()}`,
+        errorCode: 'CHAT_PIX_REMOTE_OUTCOME_UNKNOWN',
+        errorMessage: 'resultado remoto desconhecido depois da autorizacao',
+      },
+    });
+    await expect(
+      createService(createProvider()).createConversationManualCharge(
+        successor.id,
+        dto,
+        fixture.userId,
+      ),
+    ).rejects.toThrow('passou a ter resultado incerto');
+
+    await prisma.messageDispatch.update({
+      where: { id: dispatch.id },
+      data: {
+        status: 'CANCELED',
+        errorCode: 'CHAT_PIX_RESOLVED_NOT_SENT',
+        errorMessage: 'nao envio comprovado',
+      },
+    });
+    await expect(
+      createService(createProvider()).createConversationManualCharge(
+        successor.id,
+        dto,
+        fixture.userId,
+      ),
+    ).resolves.toMatchObject({ description: dto.description });
+  });
+
+  it('serializes final consumption behind a concurrent FIX4 reservation lock', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { connectionId, conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX LOCK ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const service = createService(createProvider());
+    const dto = {
+      amount: 28.6,
+      categoryId: category.id,
+      description: 'Venda identica serializada com FIX4',
+      dueDate: '2026-12-16',
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+    const predecessor = await service.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const firstCharge = await service.createConversationManualCharge(
+      predecessor.id,
+      dto,
+      fixture.userId,
+    );
+    const successor = await service.authorizeNextManualChargeConversationAttempt(
+      predecessor.id,
+      { confirmed: true, justification: 'Nova venda identica concorrente.' },
+      fixture.userId,
+    );
+    await service.authorizeIdenticalManualChargeConversationAttempt(
+      successor.id,
+      { confirmed: true, justification: 'Autorizacao anterior a reserva concorrente.' },
+      fixture.userId,
+    );
+
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      signalLocked = resolve;
+    });
+    let releaseReservation!: () => void;
+    const reservationMayCommit = new Promise<void>((resolve) => {
+      releaseReservation = resolve;
+    });
+    const reservation = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`pix:receivable:${firstCharge.id}`}, 0))`;
+      signalLocked();
+      await reservationMayCommit;
+      return tx.messageDispatch.create({
+        data: {
+          clientId: fixture.clientId,
+          receivableId: firstCharge.id,
+          whatsAppConnectionId: connectionId,
+          phone: '5511999991234',
+          body: 'PIX',
+          origin: 'MANUAL',
+          status: 'PENDING',
+          requestId: `chat-pix-race-${randomUUID()}`,
+          errorCode: 'CHAT_PIX_PRE_PROVIDER_RESERVED',
+        },
+      });
+    });
+    await locked;
+    let consumptionSettled = false;
+    const consumption = createService(createProvider())
+      .createConversationManualCharge(successor.id, dto, fixture.userId)
+      .finally(() => {
+        consumptionSettled = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(consumptionSettled).toBe(false);
+    releaseReservation();
+    await reservation;
+    await expect(consumption).rejects.toThrow('passou a ter resultado incerto');
+  });
+
   it('reuses the exact active grouped PIX for automated Billing', async () => {
     const fixture = await createFixture(
       {

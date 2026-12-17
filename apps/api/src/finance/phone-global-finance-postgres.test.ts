@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ConflictException, ServiceUnavailableException } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { FinanceService } from './finance.service';
@@ -41,7 +41,12 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
       );
     });
     await prisma.messageDispatch.deleteMany({
-      where: { receivable: { clientId: { in: clientIds } } },
+      where: {
+        OR: [
+          { receivable: { clientId: { in: clientIds } } },
+          { items: { some: { receivable: { clientId: { in: clientIds } } } } },
+        ],
+      },
     });
     await prisma.receivableAuditEvent.deleteMany({
       where: { receivable: { clientId: { in: clientIds } } },
@@ -839,6 +844,173 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     releaseReservation();
     await reservation;
     await expect(consumption).rejects.toThrow('passou a ter resultado incerto');
+  });
+
+  it('serializes successor consumption behind grouped PIX and detects grouped dispatch blockers', async () => {
+    const fixture = await createFixture({
+      phone: '+55 11 99999-1234',
+      phoneNormalized: '5511999991234',
+      phoneE164: '+5511999991234',
+    });
+    const { connectionId, conversationId } = await createConversationFixture(fixture.clientId);
+    const category = await prisma.financialCategory.create({
+      data: { name: `CHAT PIX GROUP LOCK ${randomUUID()}`, type: 'ENTRADA' },
+    });
+    created.categories.add(category.id);
+    const dto = {
+      amount: 31.7,
+      categoryId: category.id,
+      description: 'Venda identica serializada com grupo',
+      dueDate: '2026-12-16',
+      payerType: ManualChargePayerType.REGISTERED_CLIENT,
+      clientId: fixture.clientId,
+    };
+    const service = createService(createProvider());
+    const predecessor = await service.beginManualChargeConversationAttempt(
+      { conversationId },
+      fixture.userId,
+    );
+    const firstCharge = await service.createConversationManualCharge(
+      predecessor.id,
+      dto,
+      fixture.userId,
+    );
+    const successor = await service.authorizeNextManualChargeConversationAttempt(
+      predecessor.id,
+      { confirmed: true, justification: 'Nova venda identica apos grupo.' },
+      fixture.userId,
+    );
+    await service.authorizeIdenticalManualChargeConversationAttempt(
+      successor.id,
+      { confirmed: true, justification: 'Autorizacao anterior ao grupo concorrente.' },
+      fixture.userId,
+    );
+
+    let signalLocked!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      signalLocked = resolve;
+    });
+    let releaseReservation!: () => void;
+    const reservationMayCommit = new Promise<void>((resolve) => {
+      releaseReservation = resolve;
+    });
+    const reservation = prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`pix:receivable:${firstCharge.id}`}, 0))`;
+      signalLocked();
+      await reservationMayCommit;
+      const group = await tx.paymentGroup.create({
+        data: {
+          clientId: fixture.clientId,
+          status: 'CREATED',
+          totalAmount: new Prisma.Decimal('31.70'),
+          createdByUserId: fixture.userId,
+          items: {
+            create: {
+              receivableId: firstCharge.id,
+              amount: new Prisma.Decimal('31.70'),
+            },
+          },
+        },
+      });
+      const intent = await tx.paymentIntent.create({
+        data: {
+          paymentGroupId: group.id,
+          provider: 'FASTFLOW',
+          status: 'CREATED',
+          amount: new Prisma.Decimal('31.70'),
+        },
+      });
+      return { group, intent };
+    });
+    await locked;
+    let consumptionSettled = false;
+    const consumption = createService(createProvider())
+      .createConversationManualCharge(successor.id, dto, fixture.userId)
+      .finally(() => {
+        consumptionSettled = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(consumptionSettled).toBe(false);
+    releaseReservation();
+    const { intent } = await reservation;
+    await expect(consumption).rejects.toThrow('passou a ter resultado incerto');
+
+    await prisma.paymentIntent.update({
+      where: { id: intent.id },
+      data: { status: 'CANCELED' },
+    });
+    const reference = await prisma.clientReference.findFirstOrThrow({
+      where: { clientId: fixture.clientId },
+    });
+    await prisma.messageDispatch.create({
+      data: {
+        clientId: fixture.clientId,
+        whatsAppConnectionId: connectionId,
+        phone: '5511999991234',
+        body: 'PIX agrupado',
+        origin: 'MANUAL',
+        status: 'PENDING',
+        requestId: `chat-pix-grouped-${randomUUID()}`,
+        errorCode: 'CHAT_PIX_PRE_PROVIDER_RESERVED',
+        items: {
+          create: {
+            receivableId: firstCharge.id,
+            clientReferenceId: reference.id,
+            amount: new Prisma.Decimal('31.70'),
+            dueDate: new Date('2026-12-16T00:00:00.000Z'),
+            referenceSnapshot: reference.reference,
+            statusSnapshot: 'PENDENTE',
+          },
+        },
+      },
+    });
+    await expect(
+      createService(createProvider()).createConversationManualCharge(
+        successor.id,
+        dto,
+        fixture.userId,
+      ),
+    ).rejects.toThrow('passou a ter resultado incerto');
+  });
+
+  it('serializes overlapping grouped PIX creation across service instances', async () => {
+    const fixture = await createFixture(
+      {
+        phone: '+55 11 99999-1234',
+        phoneNormalized: '5511999991234',
+        phoneE164: '+5511999991234',
+      },
+      3,
+    );
+    const firstSelection = [fixture.receivableIds[0]!, fixture.receivableIds[1]!];
+    const secondSelection = [fixture.receivableIds[1]!, fixture.receivableIds[2]!];
+    const provider = createProvider();
+
+    const results = await Promise.allSettled([
+      createService(provider).createReceivablesPix(
+        { receivableIds: firstSelection, provider: 'FASTFLOW' },
+        fixture.userId,
+      ),
+      createService(provider).createReceivablesPix(
+        { receivableIds: secondSelection, provider: 'FASTFLOW' },
+        fixture.userId,
+      ),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find(
+      (result): result is PromiseRejectedResult => result.status === 'rejected',
+    );
+    expect(rejected).toBeDefined();
+    expect(rejected?.reason).toBeInstanceOf(ConflictException);
+    expect((rejected?.reason as ConflictException).getResponse()).toMatchObject({
+      message: 'Ja existe um PIX ativo para uma das contas selecionadas.',
+    });
+    await expect(
+      prisma.paymentIntent.count({
+        where: { paymentGroup: { clientId: fixture.clientId } },
+      }),
+    ).resolves.toBe(1);
   });
 
   it('reuses the exact active grouped PIX for automated Billing', async () => {

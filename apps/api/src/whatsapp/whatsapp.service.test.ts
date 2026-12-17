@@ -5140,7 +5140,12 @@ describe('WhatsAppService', () => {
     const input = {
       conversationId,
       paymentIntentId: 'payment-intent-id',
-      receivableId: 'receivable-id',
+      receivableId: 'receivable-m',
+      dispatchItems: [
+        { receivableId: 'receivable-z' },
+        { receivableId: 'receivable-a' },
+        { receivableId: 'receivable-m' },
+      ],
       clientId: client().id,
       connectionId: connection().id,
       phone: '5511988887777',
@@ -5152,12 +5157,10 @@ describe('WhatsAppService', () => {
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: true,
     });
-    expect(executeRaw).toHaveBeenNthCalledWith(
-      1,
-      expect.anything(),
-      'pix:receivable:receivable-id',
-    );
-    expect(executeRaw).toHaveBeenNthCalledWith(2, expect.anything(), scope);
+    expect(executeRaw).toHaveBeenNthCalledWith(1, expect.anything(), 'pix:receivable:receivable-a');
+    expect(executeRaw).toHaveBeenNthCalledWith(2, expect.anything(), 'pix:receivable:receivable-m');
+    expect(executeRaw).toHaveBeenNthCalledWith(3, expect.anything(), 'pix:receivable:receivable-z');
+    expect(executeRaw).toHaveBeenNthCalledWith(4, expect.anything(), scope);
     await expect(privateService.reserveConversationPixDispatch(input)).resolves.toMatchObject({
       created: false,
     });

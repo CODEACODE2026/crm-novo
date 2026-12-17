@@ -4202,9 +4202,10 @@ describe('FinanceService', () => {
 
     await service.createReceivablesPix({ receivableIds: shuffled }, actorUserId);
 
-    expect(fake.prisma.$executeRawUnsafe.mock.calls.map((call) => call[1])).toEqual(
-      [...shuffled].sort().flatMap((id) => [`pix:receivable:${id}`, id]),
-    );
+    expect(fake.prisma.$executeRawUnsafe.mock.calls.map((call) => call[1])).toEqual([
+      ...[...shuffled].sort().map((id) => `pix:receivable:${id}`),
+      ...[...shuffled].sort(),
+    ]);
   });
 
   it('serializes individual and grouped PIX creation for the same receivable', async () => {

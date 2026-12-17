@@ -679,7 +679,29 @@ export class FinanceService {
           },
         });
         if (predecessor?.receivable) {
-          const blockers = this.manualChargeNextAttemptBlockers(predecessor.receivable);
+          const [groupedPaymentIntents, groupedMessageDispatches] = await Promise.all([
+            tx.paymentIntent.findMany({
+              where: {
+                paymentGroup: {
+                  items: { some: { receivableId: predecessor.receivable.id } },
+                },
+              },
+              orderBy: { createdAt: 'desc' },
+            }),
+            tx.messageDispatch.findMany({
+              where: {
+                items: { some: { receivableId: predecessor.receivable.id } },
+              },
+              orderBy: { createdAt: 'desc' },
+            }),
+          ]);
+          const blockers = this.manualChargeNextAttemptBlockers({
+            paymentIntents: [...predecessor.receivable.paymentIntents, ...groupedPaymentIntents],
+            messageDispatches: [
+              ...predecessor.receivable.messageDispatches,
+              ...groupedMessageDispatches,
+            ],
+          });
           if (blockers.length) {
             throw new ConflictException(
               `A cobranca anterior passou a ter resultado incerto: ${blockers.join(', ')}.`,
@@ -5571,11 +5593,14 @@ export class FinanceService {
       return;
     }
 
-    for (const receivableId of [...new Set(receivableIds)].sort()) {
+    const orderedReceivableIds = [...new Set(receivableIds)].sort();
+    for (const receivableId of orderedReceivableIds) {
       await executable.$executeRawUnsafe(
         'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
         `pix:receivable:${receivableId}`,
       );
+    }
+    for (const receivableId of orderedReceivableIds) {
       await executable.$executeRawUnsafe(
         'SELECT c.id FROM clients c JOIN receivables r ON r."clientId" = c.id WHERE r.id = $1::uuid FOR UPDATE OF c',
         receivableId,

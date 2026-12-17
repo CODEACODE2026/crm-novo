@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   clearManualChargeAttemptRefsForOtherOperators,
+  manualChargeDraftValidationMessage,
   manualChargeAttemptStorageKey,
   readManualChargeAttemptRef,
   type StoredManualChargeAttemptRef,
@@ -14,6 +15,51 @@ const inboxSource = readFileSync(join(__dirname, 'WhatsAppInbox.tsx'), 'utf8');
 const stylesSource = readFileSync(join(__dirname, '../../app/globals.css'), 'utf8');
 
 describe('ConversationPixModal contract', () => {
+  const validManualDraft = {
+    amount: '10',
+    categoryId: 'category-1',
+    description: 'Ativação',
+    dueDate: '2026-12-17',
+    guestName: 'Contato avulso',
+    guestPhone: '+55 (11) 99999-9999',
+    payerType: 'GUEST' as const,
+    selectedClientId: null,
+    today: '2026-12-17',
+  };
+
+  it('accepts a complete guest draft without requiring clientId', () => {
+    expect(manualChargeDraftValidationMessage(validManualDraft)).toBeNull();
+  });
+
+  it('accepts a registered client draft and explains every blocking validation', () => {
+    expect(
+      manualChargeDraftValidationMessage({
+        ...validManualDraft,
+        payerType: 'REGISTERED_CLIENT',
+        selectedClientId: 'client-1',
+      }),
+    ).toBeNull();
+    expect(manualChargeDraftValidationMessage({ ...validManualDraft, guestPhone: '123' })).toBe(
+      'Informe um telefone válido para o pagador avulso.',
+    );
+    expect(manualChargeDraftValidationMessage({ ...validManualDraft, dueDate: '2026-12-16' })).toBe(
+      'Informe um vencimento válido, igual ou posterior a hoje.',
+    );
+    expect(
+      manualChargeDraftValidationMessage({
+        ...validManualDraft,
+        payerType: 'REGISTERED_CLIENT',
+      }),
+    ).toBe('Selecione um cliente cadastrado para continuar.');
+  });
+
+  it('retries the backend attempt on submit without inventing a frontend idempotency key', () => {
+    expect(componentSource).toContain('if (!attemptId) {');
+    expect(componentSource).toContain(
+      'const recoveredAttempt = await beginManualChargeConversationAttempt(conversation.id)',
+    );
+    expect(componentSource).toContain('createConversationManualCharge(attemptId');
+  });
   it('keeps generation, review and explicit send as separate actions', () => {
     expect(componentSource).toContain('async function preparePix()');
     expect(componentSource).toContain('async function reviewSend()');
@@ -36,7 +82,7 @@ describe('ConversationPixModal contract', () => {
     expect(componentSource).toContain('Criar cobrança avulsa');
     expect(componentSource).toContain('createConversationManualCharge');
     expect(componentSource).not.toContain('createManualCharge({');
-    expect(componentSource).toContain('createConversationManualCharge(manualAttemptId');
+    expect(componentSource).toContain('createConversationManualCharge(attemptId');
     expect(componentSource).toContain('createReceivablePix(');
     expect(componentSource).toContain('Cobrança criada e preservada');
     expect(componentSource).toContain("conversation.client ? 'REGISTERED_CLIENT' : 'GUEST'");

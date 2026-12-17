@@ -4572,6 +4572,18 @@ a {
   background: color-mix(in srgb, var(--primary) 9%, var(--surface));
 }
 
+.conversation-pix-payer-choice label > span,
+.conversation-pix-payer-choice label > span > strong,
+.conversation-pix-payer-choice label > span > small {
+  display: block;
+}
+
+.conversation-pix-payer-choice label > span > small {
+  margin-top: 3px;
+  color: var(--text-muted);
+  line-height: 1.35;
+}
+
 .conversation-pix-form-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

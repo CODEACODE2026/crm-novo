@@ -50,6 +50,50 @@ function pixState(receivable: Receivable) {
 type PixModalMode = 'CHOICE' | 'EXISTING' | 'MANUAL';
 type ManualPayerType = 'REGISTERED_CLIENT' | 'GUEST';
 
+export interface ManualChargeDraftValidationInput {
+  amount: string;
+  categoryId: string;
+  description: string;
+  dueDate: string;
+  guestName: string;
+  guestPhone: string;
+  payerType: ManualPayerType;
+  selectedClientId: string | null;
+  today: string;
+}
+
+export function manualChargeDraftValidationMessage({
+  amount,
+  categoryId,
+  description,
+  dueDate,
+  guestName,
+  guestPhone,
+  payerType,
+  selectedClientId,
+  today,
+}: ManualChargeDraftValidationInput) {
+  if (!description.trim()) return 'Informe a descrição da cobrança.';
+  if (!categoryId) return 'Selecione uma categoria financeira.';
+  const parsedAmount = Number(amount.replace(',', '.'));
+  if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) {
+    return 'Informe um valor maior que zero.';
+  }
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dueDate) || dueDate < today) {
+    return 'Informe um vencimento válido, igual ou posterior a hoje.';
+  }
+  if (payerType === 'REGISTERED_CLIENT' && !selectedClientId) {
+    return 'Selecione um cliente cadastrado para continuar.';
+  }
+  if (payerType === 'GUEST' && guestName.trim().length < 2) {
+    return 'Informe o nome do pagador avulso.';
+  }
+  if (payerType === 'GUEST' && guestPhone.replace(/\D/g, '').length < 8) {
+    return 'Informe um telefone válido para o pagador avulso.';
+  }
+  return null;
+}
+
 export type StoredManualChargeAttemptRef = {
   attemptId: string;
   operatorId: string;
@@ -169,6 +213,31 @@ export function ConversationPixModal({
   const [previousManualReceivable, setPreviousManualReceivable] = useState<Receivable | null>(null);
   const [identicalSaleConfirmed, setIdenticalSaleConfirmed] = useState(false);
 
+  const manualDraftValidationMessage = useMemo(
+    () =>
+      manualChargeDraftValidationMessage({
+        amount: manualAmount,
+        categoryId: manualCategoryId,
+        description: manualDescription,
+        dueDate: manualDueDate,
+        guestName,
+        guestPhone,
+        payerType,
+        selectedClientId: selectedClient?.id ?? null,
+        today: todayInSaoPaulo(),
+      }),
+    [
+      guestName,
+      guestPhone,
+      manualAmount,
+      manualCategoryId,
+      manualDescription,
+      manualDueDate,
+      payerType,
+      selectedClient?.id,
+    ],
+  );
+
   const manualAttemptStorageKey = useMemo(
     () => manualChargeAttemptStorageKey(operatorId, conversation.id),
     [conversation.id, operatorId],
@@ -178,11 +247,15 @@ export function ConversationPixModal({
     (attempt: ManualChargeConversationAttempt) => {
       setManualAttemptId(attempt.id);
       setPreviousManualReceivable(attempt.previousReceivable);
-      writeManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey, {
-        attemptId: attempt.id,
-        operatorId,
-        version: 2,
-      });
+      try {
+        writeManualChargeAttemptRef(window.localStorage, manualAttemptStorageKey, {
+          attemptId: attempt.id,
+          operatorId,
+          version: 2,
+        });
+      } catch {
+        // The backend attempt remains recoverable by conversation even when storage is unavailable.
+      }
       if (attempt.receivable) {
         setSelectedReceivable(attempt.receivable);
         setIntent(currentPix(attempt.receivable));
@@ -457,40 +530,32 @@ export function ConversationPixModal({
   }
 
   async function submitConversationManualCharge() {
-    if (manualChargeActionRef.current || loading || !manualAttemptId) return;
+    if (manualChargeActionRef.current || loading) return;
     const amount = Number(manualAmount.replace(',', '.'));
     const description = manualDescription.trim();
-    if (
-      !description ||
-      !manualCategoryId ||
-      !manualDueDate ||
-      !Number.isFinite(amount) ||
-      amount <= 0
-    ) {
-      setError('Preencha descrição, categoria, valor e vencimento antes de criar.');
-      return;
-    }
-    if (payerType === 'REGISTERED_CLIENT' && !selectedClient) {
-      setError('Selecione um cliente cadastrado para continuar.');
-      return;
-    }
-    if (payerType === 'GUEST' && (guestName.trim().length < 2 || guestPhone.trim().length < 8)) {
-      setError('Informe nome e telefone válidos para o pagador avulso.');
+    if (manualDraftValidationMessage) {
+      setError(manualDraftValidationMessage);
       return;
     }
 
     manualChargeActionRef.current = true;
-    setManualSubmissionAttempted(true);
     setLoading(true);
     setError('');
     try {
+      let attemptId = manualAttemptId;
+      if (!attemptId) {
+        const recoveredAttempt = await beginManualChargeConversationAttempt(conversation.id);
+        applyManualAttempt(recoveredAttempt);
+        attemptId = recoveredAttempt.id;
+      }
+      setManualSubmissionAttempted(true);
       if (identicalSaleConfirmed && previousManualReceivable) {
         await authorizeIdenticalManualChargeConversationAttempt(
-          manualAttemptId,
+          attemptId,
           'Operador confirmou venda nova e legítima com os mesmos dados da cobrança anterior.',
         );
       }
-      const receivable = await createConversationManualCharge(manualAttemptId, {
+      const receivable = await createConversationManualCharge(attemptId, {
         amount,
         categoryId: manualCategoryId,
         description,
@@ -673,7 +738,7 @@ export function ConversationPixModal({
                     onChange={() => setPayerType('GUEST')}
                   />
                   <span>
-                    Contato avulso
+                    <strong>Contato avulso</strong>
                     <small>Não cria cliente automaticamente.</small>
                   </span>
                 </label>
@@ -861,12 +926,27 @@ export function ConversationPixModal({
               <button
                 className="primary-button conversation-pix-form-wide"
                 type="button"
-                disabled={loading || !manualAttemptHydrated || !manualAttemptId}
+                disabled={
+                  loading || !manualAttemptHydrated || Boolean(manualDraftValidationMessage)
+                }
                 onClick={() => void submitConversationManualCharge()}
               >
                 {loading ? <Loader2 className="spin" size={17} /> : <FilePlus2 size={17} />}{' '}
                 {manualSubmissionAttempted ? 'Recuperar cobrança' : 'Criar cobrança'}
               </button>
+              {!manualAttemptHydrated ? (
+                <p className="form-warning conversation-pix-form-wide" role="status">
+                  Preparando a proteção contra cobranças duplicadas...
+                </p>
+              ) : manualDraftValidationMessage ? (
+                <p className="form-warning conversation-pix-form-wide" role="status">
+                  {manualDraftValidationMessage}
+                </p>
+              ) : !manualAttemptId ? (
+                <p className="form-warning conversation-pix-form-wide" role="status">
+                  A tentativa será recuperada com segurança ao criar a cobrança.
+                </p>
+              ) : null}
               {manualSubmissionAttempted ? (
                 <div className="conversation-pix-form-wide">
                   <p className="form-warning" role="status">

@@ -52,6 +52,18 @@ find "$stage_root/base/node_modules" -type f -name 'libquery_engine-debian-opens
 find "$stage_root/base/node_modules" -type f -name 'schema-engine-debian-openssl-1.1.x' \
   -print -quit | grep -q .
 
+mkdir -p "$stage_root/base/prisma-engines"
+for target in debian-openssl-1.1.x debian-openssl-3.0.x; do
+  query_source="$(find "$stage_root/base/node_modules" -type f \
+    -name "libquery_engine-${target}.so.node" -print -quit)"
+  schema_source="$(find "$stage_root/base/node_modules" -type f \
+    -name "schema-engine-${target}" -print -quit)"
+  test -n "$query_source"
+  test -n "$schema_source"
+  cp "$query_source" "$stage_root/base/prisma-engines/libquery_engine-${target}.so.node"
+  cp "$schema_source" "$stage_root/base/prisma-engines/schema-engine-${target}"
+done
+
 create_profile() {
   local profile="$1"
   local entrypoint="$2"
@@ -70,11 +82,15 @@ create_profile() {
     '#!/usr/bin/env bash' \
     'set -euo pipefail' \
     'runtime_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"' \
+    'export PRISMA_QUERY_ENGINE_LIBRARY="$runtime_dir/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"' \
+    'export PRISMA_SCHEMA_ENGINE_BINARY="$runtime_dir/prisma-engines/schema-engine-debian-openssl-1.1.x"' \
     "exec node \"\$runtime_dir/$entrypoint\"" \
     > "$target/START.sh"
   find "$target" -type f -not -path '*/node_modules/.bin/*' -exec chmod u=rw,go=r {} +
   find "$target" -type d -exec chmod u=rwx,go=rx {} +
   find "$target/node_modules/.bin" -type l -o -type f -exec chmod u=rwx,go=rx {} + 2>/dev/null || true
+  chmod 0644 "$target"/prisma-engines/libquery_engine-*.so.node
+  chmod 0755 "$target"/prisma-engines/schema-engine-*
   chmod 0755 "$target/START.sh"
 
   (

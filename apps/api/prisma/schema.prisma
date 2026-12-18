@@ -81,6 +81,17 @@ enum ReferralHistoryAction {
   QUALIFICATION_TRANSFERRED
 }
 
+enum ReferralContingencyEventType {
+  CREATE_PENDING
+  QUALIFY_AFTER_INITIAL_ACTIVATION
+  CANCEL_BEFORE_PAYMENT
+}
+
+enum ReferralContingencyEventStatus {
+  PENDING
+  APPLIED
+}
+
 enum ReceivableStatus {
   PENDENTE
   PAGO
@@ -1615,8 +1626,8 @@ model Referral {
   createdBy                 User?              @relation("ReferralCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   canceledBy                User?              @relation("ReferralCanceledBy", fields: [canceledByUserId], references: [id], onDelete: SetNull)
   deletedBy                 User?              @relation("ReferralDeletedBy", fields: [deletedByUserId], references: [id], onDelete: SetNull)
-  supersedesReferral        Referral?           @relation("ReferralSupersession", fields: [supersedesReferralId], references: [id], onDelete: Restrict)
-  supersededByReferral      Referral?           @relation("ReferralSupersession")
+  supersedesReferral        Referral?          @relation("ReferralSupersession", fields: [supersedesReferralId], references: [id], onDelete: Restrict)
+  supersededByReferral      Referral?          @relation("ReferralSupersession")
   history                   ReferralHistory[]
 
   @@index([referrerClientId])
@@ -1650,6 +1661,26 @@ model ReferralHistory {
   @@index([actorUserId])
   @@index([action])
   @@map("referral_history")
+}
+
+model ReferralContingencyEvent {
+  id               String                         @id @default(uuid()) @db.Uuid
+  sequence         BigInt                         @unique @default(autoincrement())
+  idempotencyKey   String                         @unique
+  type             ReferralContingencyEventType
+  status           ReferralContingencyEventStatus @default(PENDING)
+  payload          Json
+  attempts         Int                            @default(0)
+  lastError        String?
+  resultReferralId String?                        @db.Uuid
+  occurredAt       DateTime                       @default(now())
+  processedAt      DateTime?
+  createdAt        DateTime                       @default(now())
+  updatedAt        DateTime                       @updatedAt
+
+  @@index([status, sequence])
+  @@index([type, status])
+  @@map("referral_contingency_events")
 }
 
 model ClientStatusHistory {

@@ -16,7 +16,9 @@
     "prisma:seed:message-templates": "tsx prisma/seed-message-templates.ts",
     "prisma:seed:plans": "tsx prisma/seed-plans.ts",
     "referrals:reconcile-historical": "tsx prisma/reconcile-historical-referrals.ts",
-    "referrals:rollback-preflight": "tsx prisma/referral-rollback-preflight.ts"
+    "referrals:rollback-preflight": "tsx prisma/referral-rollback-preflight.ts",
+    "referrals:replay-contingency": "tsx prisma/replay-referral-contingency-events.ts",
+    "referrals:inspect-schema67": "tsx prisma/inspect-referral-schema67.ts"
   },
   "dependencies": {
     "@crm-novo/shared": "workspace:*",

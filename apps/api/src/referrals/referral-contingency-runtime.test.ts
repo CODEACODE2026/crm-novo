@@ -49,6 +49,9 @@ describe('referral schema-67 contingency runtime', () => {
     expect(packager.lastIndexOf('chmod 0755 "$target/START.sh"')).toBeGreaterThan(
       packager.indexOf('find "$target" -type f'),
     );
+    expect(packager).toContain('chmod 0755 "$target"/prisma-engines/schema-engine-*');
+    expect(packager).toContain('PRISMA_SCHEMA_ENGINE_BINARY');
+    expect(packager).toContain('PRISMA_QUERY_ENGINE_LIBRARY');
   });
 
   it('prohibits legacy rollback after migration 67 without a conditional preflight', () => {
@@ -57,5 +60,8 @@ describe('referral schema-67 contingency runtime', () => {
     expect(runbook).toContain('Não prossiga sem os dois runtimes extraídos e validados.');
     expect(runbook).toContain('A API permanece parada entre os passos 4 e 7.');
     expect(runbook).toContain('nunca para `61977f9`');
+    expect(runbook).toContain('COMMIT incerto');
+    expect(runbook).toContain('INCOMPATIBLE_OR_PARTIAL');
+    expect(runbook).toContain('referrals:replay-contingency');
   });
 });

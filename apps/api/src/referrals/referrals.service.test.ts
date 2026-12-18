@@ -100,6 +100,7 @@ function createReferralPrisma() {
     updatedAt: client.updatedAt,
   }));
   const events: Array<Record<string, unknown>> = [];
+  const contingencyEvents: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const renewals: Array<Record<string, unknown>> = [];
   const receivables: Array<
@@ -191,6 +192,14 @@ function createReferralPrisma() {
         if (!client) throw new Error('missing client');
         Object.assign(client, data);
         return Promise.resolve(client);
+      },
+    },
+    referralContingencyEvent: {
+      createMany: ({ data }: { data: Record<string, unknown> }) => {
+        if (!contingencyEvents.some((event) => event.idempotencyKey === data.idempotencyKey)) {
+          contingencyEvents.push(data);
+        }
+        return Promise.resolve({ count: 1 });
       },
     },
     clientReference: {
@@ -421,6 +430,7 @@ function createReferralPrisma() {
   return {
     clientReferences,
     clients,
+    contingencyEvents,
     events,
     history,
     prisma,
@@ -1495,5 +1505,11 @@ describe('ReferralsService', () => {
     ).resolves.toBeNull();
     expect(fake.referrals).toHaveLength(0);
     expect(fake.events).toHaveLength(0);
+    expect(fake.contingencyEvents).toHaveLength(3);
+    expect(fake.contingencyEvents.map((event) => event.type)).toEqual([
+      'CREATE_PENDING',
+      'QUALIFY_AFTER_INITIAL_ACTIVATION',
+      'CANCEL_BEFORE_PAYMENT',
+    ]);
   });
 });

@@ -33,6 +33,12 @@ import {
   lockReferralById,
   lockReferralInitialActivationEvidence,
 } from './referral-qualification';
+import {
+  contingencyCancelKey,
+  contingencyCreateKey,
+  contingencyQualifyKey,
+  enqueueReferralContingencyEvent,
+} from './referral-contingency-event';
 import { assertReferralWritesAllowed, referralRuntimeMode } from './referral-runtime-mode';
 
 type ReferralTx = Prisma.TransactionClient | PrismaService;
@@ -357,8 +363,31 @@ export class ReferralsService {
   }
 
   async createPending(tx: ReferralTx, input: CreateReferralInput) {
-    if (this.isContingencyReadOnly()) return null;
     if (!input.referrerClientId) {
+      return null;
+    }
+
+    if (this.isContingencyReadOnly()) {
+      await enqueueReferralContingencyEvent(tx, {
+        idempotencyKey: contingencyCreateKey(
+          input.referredClientReferenceId,
+          input.referrerClientId,
+        ),
+        type: 'CREATE_PENDING',
+        payload: {
+          referredClientId: input.referredClientId,
+          referredClientReferenceId: input.referredClientReferenceId,
+          referrerClientId: input.referrerClientId,
+          rewardType: input.rewardType ?? 'FREE_MONTH',
+          rewardValue:
+            input.rewardValue === null || input.rewardValue === undefined
+              ? null
+              : input.rewardValue.toString(),
+          rewardDescription: input.rewardDescription ?? null,
+          origin: input.origin ?? 'AUTOMATIC',
+          actorUserId: input.actorUserId ?? null,
+        },
+      });
       return null;
     }
 
@@ -503,7 +532,14 @@ export class ReferralsService {
     receivableId: string,
     actorUserId: string | null,
   ) {
-    if (this.isContingencyReadOnly()) return null;
+    if (this.isContingencyReadOnly()) {
+      await enqueueReferralContingencyEvent(tx, {
+        idempotencyKey: contingencyQualifyKey(referredClientReferenceId, receivableId),
+        type: 'QUALIFY_AFTER_INITIAL_ACTIVATION',
+        payload: { referredClientId, referredClientReferenceId, receivableId, actorUserId },
+      });
+      return null;
+    }
     await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },
@@ -590,8 +626,16 @@ export class ReferralsService {
     referredClientReferenceId: string,
     reason: string | null,
     actorUserId: string | null,
+    sourceEventId?: string,
   ) {
-    if (this.isContingencyReadOnly()) return null;
+    if (this.isContingencyReadOnly()) {
+      await enqueueReferralContingencyEvent(tx, {
+        idempotencyKey: contingencyCancelKey(referredClientReferenceId, sourceEventId),
+        type: 'CANCEL_BEFORE_PAYMENT',
+        payload: { referredClientId, referredClientReferenceId, reason, actorUserId },
+      });
+      return null;
+    }
     await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },

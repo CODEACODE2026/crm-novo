@@ -756,7 +756,7 @@ export class ClientsService {
             : {}),
         },
       });
-      await tx.clientStatusHistory.create({
+      const statusHistory = await tx.clientStatusHistory.create({
         data: {
           clientId: reference.clientId,
           clientReferenceId: id,
@@ -809,6 +809,7 @@ export class ClientsService {
           reference.id,
           reason,
           actorUserId,
+          statusHistory.id,
         );
       }
     });

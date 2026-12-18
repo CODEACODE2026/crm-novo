@@ -19,9 +19,10 @@ Existem dois artefatos independentes do mesmo commit aprovado:
   módulos, mas bloqueia mutações administrativas de Indicações.
 
 O modo de contingência não usa lock global. Hooks indiretos de Indicações chamados por pagamentos,
-ativação ou cancelamento de clientes retornam sem escrever em Indicações, permitindo que Billing,
-Recovery, PIX, recebíveis e provedores continuem operando. A reconciliação de Indicações deve ser
-executada somente depois da volta ao candidato.
+ativação ou cancelamento registram um evento durável na mesma transação da operação de origem. Não
+alteram a indicação enquanto a contingência está ativa, permitindo que Billing, Recovery, PIX,
+recebíveis e provedores continuem operando. O candidato reproduz esses eventos em ordem de sequência,
+com idempotência e lock de linha, depois da volta ao modo normal.
 
 ## Preparação reproduzível
 
@@ -48,6 +49,8 @@ grep -Fx 'ENTRYPOINT=dist/src/main-referral-candidate.js' candidate/RELEASE-IDEN
 grep -Fx 'ENTRYPOINT=dist/src/main-referral-contingency.js' contingency/RELEASE-IDENTITY
 (cd candidate && sha256sum --check RELEASE-CONTENTS-SHA256SUMS)
 (cd contingency && sha256sum --check RELEASE-CONTENTS-SHA256SUMS)
+test -x candidate/prisma-engines/schema-engine-debian-openssl-1.1.x
+test -x contingency/prisma-engines/schema-engine-debian-openssl-1.1.x
 ```
 
 Não prossiga sem os dois runtimes extraídos e validados.
@@ -58,12 +61,38 @@ Não prossiga sem os dois runtimes extraídos e validados.
 2. Preparar backup consistente sem imprimir credenciais e validar restauração isolada.
 3. Apontar symlinks temporários separados para candidato e contingência, sem alterar `current`.
 4. Parar e drenar `crm-novo-api.service`; confirmar que não há processo da API atendendo na porta.
-5. Aplicar exclusivamente a migration 67 com o runtime candidato e engines Prisma seladas.
-6. Se a migration falhar, confirmar rollback transacional e schema 66 antes de reiniciar a release
-   anterior. Se a migration concluir, marcar `LEGACY_61977F9_ALLOWED=false`; o runtime antigo não
-   pode mais iniciar.
-7. Trocar atomicamente `current` para o candidato e iniciar o serviço.
-8. Validar health, logs, migration 67, Billing e Recovery. Liberar tráfego somente após esses gates.
+5. Inspecionar o schema antes da migration. O único resultado aceitável é `SCHEMA_66_CONFIRMED`:
+
+   ```bash
+   cd "$CANDIDATE"
+   pnpm referrals:inspect-schema67
+   ```
+
+6. Aplicar exclusivamente a migration 67 com os caminhos selados, sem download ou cache externo:
+
+   ```bash
+   cd "$CANDIDATE"
+   PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node" \
+   PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x" \
+     ./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma
+   PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node" \
+   PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x" \
+     ./node_modules/.bin/prisma migrate deploy --schema=prisma/schema.prisma
+   ```
+
+7. Depois que `migrate deploy` for iniciado, trate falha de conexão, timeout ou resposta ausente como
+   **COMMIT incerto**. Não inicie candidato, contingência nem `61977f9`. Execute
+   `pnpm referrals:inspect-schema67` usando o runtime candidato:
+   - `SCHEMA_67_CONFIRMED`: `61977f9` fica proibido; prossiga somente com candidato/contingência;
+   - `SCHEMA_66_CONFIRMED`: a transação foi integralmente revertida e a release anterior pode ser
+     reiniciada após autorização;
+   - `INCOMPATIBLE_OR_PARTIAL` ou falha de inspeção: mantenha a API parada, preserve banco e logs e
+     escale para diagnóstico. Nenhum runtime é compatível até resolver o estado.
+
+8. Antes do cutover, exija novamente `SCHEMA_67_CONFIRMED` e marque
+   `LEGACY_61977F9_ALLOWED=false`; o runtime antigo não pode mais iniciar.
+9. Trocar atomicamente `current` para o candidato e iniciar o serviço.
+10. Validar health, logs, migration 67, Billing e Recovery. Liberar tráfego somente após esses gates.
 
 A API permanece parada entre os passos 4 e 7. Portanto, nenhum writer cria a corrida entre migration
 e cutover. Não há fence global persistente nem alteração de comportamento em Billing/Recovery após o
@@ -79,15 +108,27 @@ Se o candidato falhar depois do `COMMIT` da migration:
 4. Iniciar o serviço usando `START.sh` do runtime de contingência.
 5. Validar health, login, clientes, financeiro, Billing, Recovery, PIX, WhatsApp e consultas de
    Indicações.
-6. Confirmar que mutações de Indicações retornam
+6. Confirmar que mutações administrativas de Indicações retornam
    `503 / REFERRAL_CONTINGENCY_READ_ONLY` e que nenhum evento operacional novo de Indicações foi
-   persistido.
-7. Manter criação, edição, cancelamento, exclusão, reconciliação e aplicação de benefício suspensas
-   até um novo candidato schema-67-aware ser aprovado.
+   aplicado; hooks indiretos devem aumentar somente a fila `referral_contingency_events`.
+7. Manter criação, edição, cancelamento, exclusão, replay e aplicação de benefício suspensas até um
+   novo candidato schema-67-aware ser aprovado.
 
 Para retornar ao candidato, repita stop/drain, valide o artefato candidato, troque o symlink
 atomicamente e só então reinicie. Não execute down migration, não restaure backup sobre dados novos e
 não use `61977f9` como contingência.
+
+Depois que o candidato estiver saudável, execute o replay em lotes. O comando para no primeiro evento
+incompatível, mantém esse evento pendente e pode ser retomado após correção; eventos aplicados não são
+repetidos:
+
+```bash
+cd "$CANDIDATE"
+pnpm referrals:replay-contingency -- --limit 100
+```
+
+Repita até `pending=0`. Só então encerre formalmente a contingência. Não aplique benefício manualmente
+para contornar evento pendente.
 
 ## Preflight diagnóstico
 

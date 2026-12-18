@@ -19,6 +19,9 @@ describe('referral soft-delete migration contract', () => {
     expect(migration).toContain('"deletedAt" IS NULL');
     expect(migration).toContain('"referrals_active_legacy_referredClientId_key"');
     expect(migration).toContain('"referrals_supersedesReferralId_fkey"');
+    expect(migration).toContain('CREATE TABLE "referral_contingency_events"');
+    expect(migration).toContain('"sequence" BIGSERIAL NOT NULL');
+    expect(migration).toContain('"referral_contingency_events_idempotencyKey_key"');
     expect(migration).not.toContain('DROP TABLE');
     expect(migration).not.toContain('DELETE FROM');
   });
@@ -32,5 +35,6 @@ describe('referral soft-delete migration contract', () => {
     expect(schema).toContain('qualificationReceivableId String?            @unique');
     expect(schema).toContain('supersedesReferralId      String?            @unique');
     expect(schema).toContain('deletedBy                 User?');
+    expect(schema).toContain('model ReferralContingencyEvent');
   });
 });

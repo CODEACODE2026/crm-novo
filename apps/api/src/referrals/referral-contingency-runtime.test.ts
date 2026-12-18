@@ -1,0 +1,61 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { assertReferralWritesAllowed, referralRuntimeMode } from './referral-runtime-mode';
+
+const candidateEntrypoint = readFileSync(
+  join(process.cwd(), 'src/main-referral-candidate.ts'),
+  'utf8',
+);
+const contingencyEntrypoint = readFileSync(
+  join(process.cwd(), 'src/main-referral-contingency.ts'),
+  'utf8',
+);
+const runbook = readFileSync(
+  join(process.cwd(), '../../docs/project/REFERRAL-MANAGEMENT1-ROLLBACK.md'),
+  'utf8',
+);
+const packager = readFileSync(
+  join(process.cwd(), '../../scripts/release/prepare-referral-management1-runtimes.sh'),
+  'utf8',
+);
+
+describe('referral schema-67 contingency runtime', () => {
+  it('uses separate entrypoints that force immutable runtime profiles', () => {
+    expect(candidateEntrypoint).toContain("REFERRAL_RUNTIME_MODE = 'NORMAL'");
+    expect(contingencyEntrypoint).toContain(
+      "REFERRAL_RUNTIME_MODE = 'SCHEMA67_CONTINGENCY_READ_ONLY'",
+    );
+    expect(candidateEntrypoint).toContain("import('./main')");
+    expect(contingencyEntrypoint).toContain("import('./main')");
+  });
+
+  it('fails referral writes closed only in contingency mode', () => {
+    expect(referralRuntimeMode(undefined)).toBe('NORMAL');
+    expect(referralRuntimeMode('NORMAL')).toBe('NORMAL');
+    expect(() => assertReferralWritesAllowed('NORMAL')).not.toThrow();
+    expect(() => assertReferralWritesAllowed('SCHEMA67_CONTINGENCY_READ_ONLY')).toThrow(
+      'Indicacoes estao temporariamente em modo somente leitura',
+    );
+  });
+
+  it('packages independently identifiable candidate and contingency runtimes', () => {
+    expect(packager).toContain('create_profile candidate dist/src/main-referral-candidate.js');
+    expect(packager).toContain('create_profile contingency dist/src/main-referral-contingency.js');
+    expect(packager).toContain('LEGACY_61977F9_ALLOWED=false');
+    expect(packager).toContain('RELEASE-CONTENTS-SHA256SUMS');
+    expect(packager).toContain("! -name 'RELEASE-CONTENTS-SHA256SUMS'");
+    expect(packager).toContain('SHA256SUMS');
+    expect(packager.lastIndexOf('chmod 0755 "$target/START.sh"')).toBeGreaterThan(
+      packager.indexOf('find "$target" -type f'),
+    );
+  });
+
+  it('prohibits legacy rollback after migration 67 without a conditional preflight', () => {
+    expect(runbook).toContain('fica proibido');
+    expect(runbook).toContain('O preflight `referrals:rollback-preflight` é somente diagnóstico');
+    expect(runbook).toContain('Não prossiga sem os dois runtimes extraídos e validados.');
+    expect(runbook).toContain('A API permanece parada entre os passos 4 e 7.');
+    expect(runbook).toContain('nunca para `61977f9`');
+  });
+});

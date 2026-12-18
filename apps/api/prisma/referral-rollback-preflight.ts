@@ -8,7 +8,6 @@ async function main() {
   try {
     const result = await inspectReferralRollbackCompatibility(prisma);
     console.info(JSON.stringify(result, null, 2));
-    if (!result.legacyRuntimeSafe) process.exitCode = 2;
   } finally {
     await prisma.$disconnect();
   }

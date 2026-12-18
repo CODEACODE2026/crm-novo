@@ -6,6 +6,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import {
   Prisma,
   type Referral,
@@ -32,6 +33,7 @@ import {
   lockReferralById,
   lockReferralInitialActivationEvidence,
 } from './referral-qualification';
+import { assertReferralWritesAllowed, referralRuntimeMode } from './referral-runtime-mode';
 
 type ReferralTx = Prisma.TransactionClient | PrismaService;
 
@@ -75,7 +77,14 @@ export class ReferralsService {
     @Optional()
     @Inject(ReceivableCycleService)
     private readonly receivableCycleService?: ReceivableCycleService,
+    @Optional()
+    @Inject(ConfigService)
+    private readonly configService?: ConfigService,
   ) {}
+
+  assertOperationalWritesAllowed() {
+    assertReferralWritesAllowed(this.currentRuntimeMode());
+  }
 
   async list(query: ListReferralsDto) {
     const page = query.page ?? 1;
@@ -221,6 +230,7 @@ export class ReferralsService {
   }
 
   async createManual(dto: CreateReferralDto, actorUserId: string) {
+    this.assertOperationalWritesAllowed();
     const referralId = await this.prisma.$transaction(async (tx) => {
       await lockReferralInitialActivationEvidence(
         tx,
@@ -275,6 +285,7 @@ export class ReferralsService {
   }
 
   async update(id: string, dto: UpdateReferralDto, actorUserId: string) {
+    this.assertOperationalWritesAllowed();
     const referral = await this.prisma.$transaction(async (tx) => {
       await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
@@ -346,6 +357,7 @@ export class ReferralsService {
   }
 
   async createPending(tx: ReferralTx, input: CreateReferralInput) {
+    if (this.isContingencyReadOnly()) return null;
     if (!input.referrerClientId) {
       return null;
     }
@@ -491,6 +503,7 @@ export class ReferralsService {
     receivableId: string,
     actorUserId: string | null,
   ) {
+    if (this.isContingencyReadOnly()) return null;
     await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },
@@ -578,6 +591,7 @@ export class ReferralsService {
     reason: string | null,
     actorUserId: string | null,
   ) {
+    if (this.isContingencyReadOnly()) return null;
     await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },
@@ -644,6 +658,7 @@ export class ReferralsService {
   }
 
   async applyReward(id: string, dto: ApplyReferralRewardDto, actorUserId: string) {
+    this.assertOperationalWritesAllowed();
     const referral = await this.prisma.$transaction(async (tx) => {
       await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
@@ -789,6 +804,7 @@ export class ReferralsService {
   }
 
   async cancel(id: string, dto: CancelReferralDto, actorUserId: string) {
+    this.assertOperationalWritesAllowed();
     const reason = dto.reason.trim();
     if (reason.length < 3) {
       throw new BadRequestException('Motivo do cancelamento deve ter ao menos 3 caracteres.');
@@ -873,6 +889,7 @@ export class ReferralsService {
   }
 
   async delete(id: string, dto: DeleteReferralDto, actorUserId: string) {
+    this.assertOperationalWritesAllowed();
     const reason = dto.reason.trim();
     if (reason.length < 3) {
       throw new BadRequestException('Motivo da exclusao deve ter ao menos 3 caracteres.');
@@ -1109,6 +1126,16 @@ export class ReferralsService {
     });
 
     return true;
+  }
+
+  private currentRuntimeMode() {
+    return referralRuntimeMode(
+      this.configService?.get<string>('REFERRAL_RUNTIME_MODE') ?? process.env.REFERRAL_RUNTIME_MODE,
+    );
+  }
+
+  private isContingencyReadOnly() {
+    return this.currentRuntimeMode() === 'SCHEMA67_CONTINGENCY_READ_ONLY';
   }
 
   private buildWhere(

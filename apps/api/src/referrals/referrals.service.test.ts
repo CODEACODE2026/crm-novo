@@ -1455,4 +1455,45 @@ describe('ReferralsService', () => {
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
   });
+
+  it('makes referral writes read-only without blocking indirect financial hooks in contingency', async () => {
+    const fake = createReferralPrisma();
+    const config = {
+      get: (key: string) =>
+        key === 'REFERRAL_RUNTIME_MODE' ? 'SCHEMA67_CONTINGENCY_READ_ONLY' : undefined,
+    };
+    const service = new ReferralsService(fake.prisma as never, undefined, config as never);
+    const input = {
+      referredClientId: fake.clients[1]!.id,
+      referredClientReferenceId: fake.clientReferences[1]!.id,
+      referrerClientId: fake.clients[0]!.id,
+      rewardType: 'FREE_MONTH' as const,
+    };
+
+    await expect(service.createManual(input, actorUserId)).rejects.toMatchObject({
+      response: { code: 'REFERRAL_CONTINGENCY_READ_ONLY' },
+      status: 503,
+    });
+    await expect(service.createPending(fake.prisma as never, input)).resolves.toBeNull();
+    await expect(
+      service.qualifyAfterInitialActivation(
+        fake.prisma as never,
+        input.referredClientId,
+        input.referredClientReferenceId,
+        'receivable-1',
+        actorUserId,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      service.cancelPendingForReferenceBeforePayment(
+        fake.prisma as never,
+        input.referredClientId,
+        input.referredClientReferenceId,
+        'Cancelamento financeiro.',
+        actorUserId,
+      ),
+    ).resolves.toBeNull();
+    expect(fake.referrals).toHaveLength(0);
+    expect(fake.events).toHaveLength(0);
+  });
 });

@@ -7,6 +7,7 @@ import { inspectReferralSchema67 } from '../../prisma/inspect-referral-schema67'
 import { ReceivableCycleService } from '../receivable-cycle/receivable-cycle.service';
 import { ReferralReconciliationService } from './referral-reconciliation.service';
 import { ReferralContingencyReplayService } from './referral-contingency-replay.service';
+import { activateReferralContingency } from './referral-runtime-control';
 import { inspectReferralRollbackCompatibility } from './referral-rollback-preflight';
 import { ReferralsService } from './referrals.service';
 
@@ -38,6 +39,15 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
     await prisma.client.deleteMany({ where: { id: { in: clientIds } } });
     await prisma.user.deleteMany({ where: { id: { in: [...created.users] } } });
     await prisma.plan.deleteMany({ where: { id: { in: [...created.plans] } } });
+    await prisma.referralRuntimeControl.update({
+      where: { id: 'GLOBAL' },
+      data: {
+        state: 'NORMAL',
+        contingencyActivatedAt: null,
+        replayStartedAt: null,
+        normalActivatedAt: new Date(),
+      },
+    });
     created.clients.clear();
     created.plans.clear();
     created.users.clear();
@@ -888,6 +898,7 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
     const eventsBefore = await prisma.clientEvent.count({
       where: { clientId: { in: [fixture.referredClientId, fixture.referrerClientId] } },
     });
+    await activateContingency();
     const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
 
     await expect(contingency.list({ page: 1, pageSize: 20 })).resolves.toMatchObject({
@@ -970,6 +981,7 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
       where: { id: fixture.referredClientReferenceId },
       data: { status: 'ATIVO' },
     });
+    await activateContingency();
     const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
     const createInput = {
       referredClientId: fixture.referredClientId,
@@ -980,15 +992,17 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
     };
 
     await Promise.all([
-      contingency.createPending(prisma, createInput),
-      contingency.createPending(prisma, createInput),
+      prisma.$transaction((tx) => contingency.createPending(tx, createInput)),
+      prisma.$transaction((tx) => contingency.createPending(tx, createInput)),
     ]);
-    await contingency.qualifyAfterInitialActivation(
-      prisma,
-      fixture.referredClientId,
-      fixture.referredClientReferenceId,
-      qualification.id,
-      fixture.actorId,
+    await prisma.$transaction((tx) =>
+      contingency.qualifyAfterInitialActivation(
+        tx,
+        fixture.referredClientId,
+        fixture.referredClientReferenceId,
+        qualification.id,
+        fixture.actorId,
+      ),
     );
     await expect(prisma.referralContingencyEvent.count()).resolves.toBe(2);
 
@@ -1025,6 +1039,7 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
 
   it('rolls back the journal atomically when the origin transaction fails', async () => {
     const fixture = await createFixture();
+    await activateContingency();
     const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
 
     await expect(
@@ -1042,24 +1057,253 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
     await expect(prisma.referralContingencyEvent.count()).resolves.toBe(0);
   });
 
+  it('waits for an earlier uncommitted producer before replaying an inverted commit', async () => {
+    const firstFixture = await createFixture();
+    const secondFixture = await createFixture();
+    await prisma.referral.deleteMany({
+      where: { id: { in: [firstFixture.referralId, secondFixture.referralId] } },
+    });
+    await activateContingency();
+    const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
+    let releaseFirst!: () => void;
+    const firstMayCommit = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let firstInserted!: () => void;
+    const firstHasInserted = new Promise<void>((resolve) => {
+      firstInserted = resolve;
+    });
+
+    const first = prisma.$transaction(async (tx) => {
+      await contingency.createPending(tx, {
+        referredClientId: firstFixture.referredClientId,
+        referredClientReferenceId: firstFixture.referredClientReferenceId,
+        referrerClientId: firstFixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+        actorUserId: firstFixture.actorId,
+      });
+      firstInserted();
+      await firstMayCommit;
+    });
+    await firstHasInserted;
+
+    let secondSettled = false;
+    const second = prisma
+      .$transaction((tx) =>
+        contingency.createPending(tx, {
+          referredClientId: secondFixture.referredClientId,
+          referredClientReferenceId: secondFixture.referredClientReferenceId,
+          referrerClientId: secondFixture.referrerClientId,
+          rewardType: 'FREE_MONTH',
+          actorUserId: secondFixture.actorId,
+        }),
+      )
+      .finally(() => {
+        secondSettled = true;
+      });
+
+    await second;
+    expect(secondSettled).toBe(true);
+
+    let replaySettled = false;
+    const replay = new ReferralContingencyReplayService(prisma as never, createService());
+    const replayResult = replay.replay().finally(() => {
+      replaySettled = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(replaySettled).toBe(false);
+    releaseFirst();
+    await first;
+    await expect(replayResult).resolves.toMatchObject({ appliedCount: 2, pending: 0 });
+
+    const events = await prisma.referralContingencyEvent.findMany({
+      orderBy: { sequence: 'asc' },
+    });
+    expect(events).toHaveLength(2);
+    expect(events.every((event) => event.status === 'APPLIED')).toBe(true);
+    expect(events.map((event) => event.payload)).toEqual([
+      expect.objectContaining({ referredClientId: firstFixture.referredClientId }),
+      expect.objectContaining({ referredClientId: secondFixture.referredClientId }),
+    ]);
+  });
+
+  it('journals a live qualification during return to NORMAL and recovers it after creation', async () => {
+    const fixture = await createFixture();
+    await prisma.referral.delete({ where: { id: fixture.referralId } });
+    const qualification = await prisma.receivable.create({
+      data: {
+        clientId: fixture.referredClientId,
+        clientReferenceId: fixture.referredClientReferenceId,
+        purpose: 'INITIAL_ACTIVATION',
+        description: 'Qualification while recovery fence is active',
+        amount: 100,
+        dueDate: parseBusinessDate('2026-01-31'),
+        status: 'PAGO',
+        paidAt: parseBusinessDate('2026-01-31'),
+      },
+    });
+    await activateContingency();
+    const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
+    await prisma.$transaction((tx) =>
+      contingency.createPending(tx, {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: fixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+        actorUserId: fixture.actorId,
+      }),
+    );
+
+    const candidate = createService();
+    await expect(
+      candidate.createManual(
+        {
+          referredClientId: fixture.referredClientId,
+          referredClientReferenceId: fixture.referredClientReferenceId,
+          referrerClientId: fixture.referrerClientId,
+          rewardType: 'FREE_MONTH',
+        },
+        fixture.actorId,
+      ),
+    ).rejects.toMatchObject({
+      response: { code: 'REFERRAL_RECOVERY_IN_PROGRESS' },
+      status: 503,
+    });
+    await prisma.$transaction((tx) =>
+      candidate.qualifyAfterInitialActivation(
+        tx,
+        fixture.referredClientId,
+        fixture.referredClientReferenceId,
+        qualification.id,
+        fixture.actorId,
+      ),
+    );
+    await expect(prisma.referralContingencyEvent.count()).resolves.toBe(2);
+
+    const replay = new ReferralContingencyReplayService(prisma as never, candidate);
+    await expect(replay.replay()).resolves.toMatchObject({ appliedCount: 2, pending: 0 });
+    await expect(
+      prisma.referral.findFirstOrThrow({
+        where: { referredClientReferenceId: fixture.referredClientReferenceId, deletedAt: null },
+      }),
+    ).resolves.toMatchObject({
+      status: 'QUALIFIED',
+      qualificationReceivableId: qualification.id,
+    });
+    await expect(
+      prisma.referralRuntimeControl.findUniqueOrThrow({ where: { id: 'GLOBAL' } }),
+    ).resolves.toMatchObject({ state: 'NORMAL' });
+  });
+
+  it('keeps a producer behind replay, journals it before final drain and resumes after restart', async () => {
+    const fixture = await createFixture();
+    await prisma.referral.delete({ where: { id: fixture.referralId } });
+    const qualification = await prisma.receivable.create({
+      data: {
+        clientId: fixture.referredClientId,
+        clientReferenceId: fixture.referredClientReferenceId,
+        purpose: 'INITIAL_ACTIVATION',
+        description: 'Qualification racing final replay drain',
+        amount: 100,
+        dueDate: parseBusinessDate('2026-01-31'),
+        status: 'PAGO',
+        paidAt: parseBusinessDate('2026-01-31'),
+      },
+    });
+    await activateContingency();
+    const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
+    await prisma.$transaction((tx) =>
+      contingency.createPending(tx, {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: fixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+        actorUserId: fixture.actorId,
+      }),
+    );
+
+    const candidate = createService();
+    const originalCreate = candidate.createPending.bind(candidate);
+    let releaseReplay!: () => void;
+    const replayMayCommit = new Promise<void>((resolve) => {
+      releaseReplay = resolve;
+    });
+    let replayApplied!: () => void;
+    const replayHasApplied = new Promise<void>((resolve) => {
+      replayApplied = resolve;
+    });
+    candidate.createPending = async (...args: Parameters<ReferralsService['createPending']>) => {
+      const result = await originalCreate(...args);
+      replayApplied();
+      await replayMayCommit;
+      return result;
+    };
+
+    const firstProcess = new ReferralContingencyReplayService(prisma as never, candidate);
+    const firstReplay = firstProcess.replay(1);
+    await replayHasApplied;
+    let producerSettled = false;
+    const producer = prisma
+      .$transaction((tx) =>
+        candidate.qualifyAfterInitialActivation(
+          tx,
+          fixture.referredClientId,
+          fixture.referredClientReferenceId,
+          qualification.id,
+          fixture.actorId,
+        ),
+      )
+      .finally(() => {
+        producerSettled = true;
+      });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(producerSettled).toBe(false);
+    releaseReplay();
+    await firstReplay;
+    await producer;
+
+    await expect(
+      prisma.referralRuntimeControl.findUniqueOrThrow({ where: { id: 'GLOBAL' } }),
+    ).resolves.toMatchObject({ state: 'REPLAYING' });
+    await expect(
+      prisma.referralContingencyEvent.count({ where: { status: 'PENDING' } }),
+    ).resolves.toBe(1);
+
+    const afterRestart = new ReferralContingencyReplayService(prisma as never, createService());
+    await expect(afterRestart.replay()).resolves.toMatchObject({ appliedCount: 1, pending: 0 });
+    await expect(
+      prisma.referral.findFirstOrThrow({
+        where: { referredClientReferenceId: fixture.referredClientReferenceId, deletedAt: null },
+      }),
+    ).resolves.toMatchObject({
+      status: 'QUALIFIED',
+      qualificationReceivableId: qualification.id,
+    });
+  });
+
   it('replays contingency cancellation after creation in durable sequence order', async () => {
     const fixture = await createFixture();
     await prisma.referral.delete({ where: { id: fixture.referralId } });
+    await activateContingency();
     const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
 
-    await contingency.createPending(prisma, {
-      referredClientId: fixture.referredClientId,
-      referredClientReferenceId: fixture.referredClientReferenceId,
-      referrerClientId: fixture.referrerClientId,
-      rewardType: 'FREE_MONTH',
-      actorUserId: fixture.actorId,
-    });
-    await contingency.cancelPendingForReferenceBeforePayment(
-      prisma,
-      fixture.referredClientId,
-      fixture.referredClientReferenceId,
-      'Cancelado durante contingencia.',
-      fixture.actorId,
+    await prisma.$transaction((tx) =>
+      contingency.createPending(tx, {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: fixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+        actorUserId: fixture.actorId,
+      }),
+    );
+    await prisma.$transaction((tx) =>
+      contingency.cancelPendingForReferenceBeforePayment(
+        tx,
+        fixture.referredClientId,
+        fixture.referredClientReferenceId,
+        'Cancelado durante contingencia.',
+        fixture.actorId,
+      ),
     );
 
     const candidate = createService();
@@ -1083,14 +1327,17 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
       `55${String(Date.now()).slice(-11)}`,
       'ATIVO',
     );
+    await activateContingency();
     const contingency = createService('SCHEMA67_CONTINGENCY_READ_ONLY');
-    await contingency.createPending(prisma, {
-      referredClientId: fixture.referredClientId,
-      referredClientReferenceId: fixture.referredClientReferenceId,
-      referrerClientId: competingReferrer.id,
-      rewardType: 'FREE_MONTH',
-      actorUserId: fixture.actorId,
-    });
+    await prisma.$transaction((tx) =>
+      contingency.createPending(tx, {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: competingReferrer.id,
+        rewardType: 'FREE_MONTH',
+        actorUserId: fixture.actorId,
+      }),
+    );
 
     const firstProcess = new ReferralContingencyReplayService(prisma as never, createService());
     await expect(firstProcess.replay()).rejects.toThrow(
@@ -1100,6 +1347,9 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
       status: 'PENDING',
       attempts: 1,
     });
+    await expect(
+      prisma.referralRuntimeControl.findUniqueOrThrow({ where: { id: 'GLOBAL' } }),
+    ).resolves.toMatchObject({ state: 'REPLAYING' });
 
     await prisma.referral.update({
       where: { id: fixture.referralId },
@@ -1140,6 +1390,10 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
     return new ReferralsService(prisma as never, new ReceivableCycleService(prisma as never), {
       get: () => runtimeMode,
     } as never);
+  }
+
+  async function activateContingency() {
+    await prisma.$transaction((tx) => activateReferralContingency(tx));
   }
 
   async function createReferredReference(

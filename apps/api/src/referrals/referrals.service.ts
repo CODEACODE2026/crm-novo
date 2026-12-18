@@ -40,8 +40,14 @@ import {
   enqueueReferralContingencyEvent,
 } from './referral-contingency-event';
 import { assertReferralWritesAllowed, referralRuntimeMode } from './referral-runtime-mode';
+import {
+  assertReferralManualWritesAllowed,
+  lockReferralProducerFence,
+  shouldJournalReferralHook,
+} from './referral-runtime-control';
 
 type ReferralTx = Prisma.TransactionClient | PrismaService;
+type ReferralHookOptions = { fromReplay?: boolean };
 
 type ReferralWithClients = Prisma.ReferralGetPayload<{
   include: {
@@ -90,6 +96,14 @@ export class ReferralsService {
 
   assertOperationalWritesAllowed() {
     assertReferralWritesAllowed(this.currentRuntimeMode());
+  }
+
+  async lockOperationalFence(tx: Prisma.TransactionClient) {
+    return lockReferralProducerFence(tx, this.currentRuntimeMode());
+  }
+
+  async assertManualWritesAllowed(tx: Prisma.TransactionClient) {
+    return assertReferralManualWritesAllowed(tx, this.currentRuntimeMode());
   }
 
   async list(query: ListReferralsDto) {
@@ -238,6 +252,7 @@ export class ReferralsService {
   async createManual(dto: CreateReferralDto, actorUserId: string) {
     this.assertOperationalWritesAllowed();
     const referralId = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualWritesAllowed(tx);
       await lockReferralInitialActivationEvidence(
         tx,
         dto.referredClientId,
@@ -293,6 +308,7 @@ export class ReferralsService {
   async update(id: string, dto: UpdateReferralDto, actorUserId: string) {
     this.assertOperationalWritesAllowed();
     const referral = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualWritesAllowed(tx);
       await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
         where: { id, deletedAt: null },
@@ -362,12 +378,16 @@ export class ReferralsService {
     return this.presentReferral(referral);
   }
 
-  async createPending(tx: ReferralTx, input: CreateReferralInput) {
+  async createPending(
+    tx: ReferralTx,
+    input: CreateReferralInput,
+    options: ReferralHookOptions = {},
+  ) {
     if (!input.referrerClientId) {
       return null;
     }
 
-    if (this.isContingencyReadOnly()) {
+    if (!options.fromReplay && (await shouldJournalReferralHook(tx, this.currentRuntimeMode()))) {
       await enqueueReferralContingencyEvent(tx, {
         idempotencyKey: contingencyCreateKey(
           input.referredClientReferenceId,
@@ -531,8 +551,9 @@ export class ReferralsService {
     referredClientReferenceId: string,
     receivableId: string,
     actorUserId: string | null,
+    options: ReferralHookOptions = {},
   ) {
-    if (this.isContingencyReadOnly()) {
+    if (!options.fromReplay && (await shouldJournalReferralHook(tx, this.currentRuntimeMode()))) {
       await enqueueReferralContingencyEvent(tx, {
         idempotencyKey: contingencyQualifyKey(referredClientReferenceId, receivableId),
         type: 'QUALIFY_AFTER_INITIAL_ACTIVATION',
@@ -627,8 +648,9 @@ export class ReferralsService {
     reason: string | null,
     actorUserId: string | null,
     sourceEventId?: string,
+    options: ReferralHookOptions = {},
   ) {
-    if (this.isContingencyReadOnly()) {
+    if (!options.fromReplay && (await shouldJournalReferralHook(tx, this.currentRuntimeMode()))) {
       await enqueueReferralContingencyEvent(tx, {
         idempotencyKey: contingencyCancelKey(referredClientReferenceId, sourceEventId),
         type: 'CANCEL_BEFORE_PAYMENT',
@@ -704,6 +726,7 @@ export class ReferralsService {
   async applyReward(id: string, dto: ApplyReferralRewardDto, actorUserId: string) {
     this.assertOperationalWritesAllowed();
     const referral = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualWritesAllowed(tx);
       await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
         where: { id, deletedAt: null },
@@ -855,6 +878,7 @@ export class ReferralsService {
     }
 
     const referral = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualWritesAllowed(tx);
       await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
         where: { id, deletedAt: null },
@@ -940,6 +964,7 @@ export class ReferralsService {
     }
 
     const referral = await this.prisma.$transaction(async (tx) => {
+      await this.assertManualWritesAllowed(tx);
       await lockReferralById(tx, id);
       const current = await tx.referral.findUnique({
         where: { id },
@@ -1176,10 +1201,6 @@ export class ReferralsService {
     return referralRuntimeMode(
       this.configService?.get<string>('REFERRAL_RUNTIME_MODE') ?? process.env.REFERRAL_RUNTIME_MODE,
     );
-  }
-
-  private isContingencyReadOnly() {
-    return this.currentRuntimeMode() === 'SCHEMA67_CONTINGENCY_READ_ONLY';
   }
 
   private buildWhere(

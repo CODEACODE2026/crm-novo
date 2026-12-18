@@ -5140,6 +5140,7 @@ export class WhatsAppService {
 
     try {
       const result = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService?.lockOperationalFence?.(tx);
         const claimed = await tx.whatsAppPendingContact.updateMany({
           where: { id, status: 'PENDENTE' },
           data: { ignoreReason: null },

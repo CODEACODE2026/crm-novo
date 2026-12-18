@@ -183,7 +183,8 @@ function createReferralPrisma() {
   });
 
   const tx: MockTx = {
-    $queryRaw: vi.fn().mockResolvedValue([]),
+    $queryRaw: vi.fn().mockResolvedValue([{ state: 'NORMAL' }]),
+    $executeRaw: vi.fn().mockResolvedValue(1),
     client: {
       findUnique: ({ where }: { where: { id: string } }) =>
         Promise.resolve(clients.find((client) => client.id === where.id) ?? null),
@@ -1468,6 +1469,9 @@ describe('ReferralsService', () => {
 
   it('makes referral writes read-only without blocking indirect financial hooks in contingency', async () => {
     const fake = createReferralPrisma();
+    (fake.prisma as { $queryRaw: ReturnType<typeof vi.fn> }).$queryRaw.mockResolvedValue([
+      { state: 'CONTINGENCY' },
+    ]);
     const config = {
       get: (key: string) =>
         key === 'REFERRAL_RUNTIME_MODE' ? 'SCHEMA67_CONTINGENCY_READ_ONLY' : undefined,

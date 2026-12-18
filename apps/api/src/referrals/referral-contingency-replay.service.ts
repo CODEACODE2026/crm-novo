@@ -7,6 +7,10 @@ import type {
   ReferralContingencyQualifyPayload,
 } from './referral-contingency-event';
 import { ReferralsService } from './referrals.service';
+import {
+  lockReferralRuntimeControlForRecovery,
+  referralRuntimeControlId,
+} from './referral-runtime-control';
 
 type PendingEvent = {
   id: string;
@@ -37,6 +41,11 @@ export class ReferralContingencyReplayService {
     const safeLimit = Math.max(1, Math.min(Math.trunc(limit), 1_000));
     const applied: string[] = [];
 
+    const initialState = await this.beginOrResumeReplay();
+    if (initialState === 'NORMAL') {
+      return { appliedCount: 0, appliedEventIds: applied, pending: 0 };
+    }
+
     while (applied.length < safeLimit) {
       try {
         const result = await this.replayNext();
@@ -56,6 +65,8 @@ export class ReferralContingencyReplayService {
       }
     }
 
+    await this.finalizeReplayIfDrained();
+
     const pending = await this.prisma.referralContingencyEvent.count({
       where: { status: 'PENDING' },
     });
@@ -64,6 +75,12 @@ export class ReferralContingencyReplayService {
 
   private async replayNext() {
     return this.prisma.$transaction(async (tx) => {
+      const state = await lockReferralRuntimeControlForRecovery(tx);
+      if (state === 'NORMAL') return null;
+      if (state !== 'REPLAYING') {
+        throw new ConflictException(`Replay indisponivel no estado ${state}.`);
+      }
+
       const rows = await tx.$queryRaw<PendingEvent[]>(Prisma.sql`
         SELECT "id", "type", "payload"
         FROM "referral_contingency_events"
@@ -73,7 +90,16 @@ export class ReferralContingencyReplayService {
         FOR UPDATE
       `);
       const event = rows[0];
-      if (!event) return null;
+      if (!event) {
+        await tx.$executeRaw(Prisma.sql`
+          UPDATE "referral_runtime_control"
+          SET "state" = 'NORMAL',
+              "normalActivatedAt" = CURRENT_TIMESTAMP,
+              "updatedAt" = CURRENT_TIMESTAMP
+          WHERE "id" = ${referralRuntimeControlId}
+        `);
+        return null;
+      }
 
       try {
         const resultReferralId = await this.applyEvent(tx, event);
@@ -110,10 +136,15 @@ export class ReferralContingencyReplayService {
         throw new ConflictException('Evento de criacao conflita com outra indicacao ativa.');
       }
 
-      const created = await this.referrals.createPending(tx, {
-        ...payload,
-        rewardValue: payload.rewardValue === null ? null : new Prisma.Decimal(payload.rewardValue),
-      });
+      const created = await this.referrals.createPending(
+        tx,
+        {
+          ...payload,
+          rewardValue:
+            payload.rewardValue === null ? null : new Prisma.Decimal(payload.rewardValue),
+        },
+        { fromReplay: true },
+      );
       if (!created) throw new ConflictException('Evento de criacao nao produziu indicacao.');
       return created.id;
     }
@@ -136,6 +167,7 @@ export class ReferralContingencyReplayService {
         payload.referredClientReferenceId,
         payload.receivableId,
         payload.actorUserId,
+        { fromReplay: true },
       );
       if (!qualified) throw new ConflictException('Evento de qualificacao nao e mais aplicavel.');
       return qualified.id;
@@ -153,9 +185,58 @@ export class ReferralContingencyReplayService {
       payload.referredClientReferenceId,
       payload.reason,
       payload.actorUserId,
+      undefined,
+      { fromReplay: true },
     );
     if (!canceled) throw new ConflictException('Evento de cancelamento nao e mais aplicavel.');
     return canceled.id;
+  }
+
+  private async beginOrResumeReplay() {
+    return this.prisma.$transaction(async (tx) => {
+      const state = await lockReferralRuntimeControlForRecovery(tx);
+      const pendingRows = await tx.$queryRaw<Array<{ count: bigint }>>(Prisma.sql`
+        SELECT COUNT(*)::bigint AS "count"
+        FROM "referral_contingency_events"
+        WHERE "status" = 'PENDING'
+      `);
+      const pending = Number(pendingRows[0]?.count ?? 0n);
+
+      if (state === 'NORMAL' && pending === 0) return state;
+      if (state === 'REPLAYING') return state;
+
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "referral_runtime_control"
+        SET "state" = 'REPLAYING',
+            "replayStartedAt" = CURRENT_TIMESTAMP,
+            "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = ${referralRuntimeControlId}
+      `);
+      return 'REPLAYING' as const;
+    });
+  }
+
+  private async finalizeReplayIfDrained() {
+    return this.prisma.$transaction(async (tx) => {
+      const state = await lockReferralRuntimeControlForRecovery(tx);
+      if (state !== 'REPLAYING') return state;
+
+      const rows = await tx.$queryRaw<Array<{ pending: boolean }>>(Prisma.sql`
+        SELECT EXISTS (
+          SELECT 1 FROM "referral_contingency_events" WHERE "status" = 'PENDING'
+        ) AS "pending"
+      `);
+      if (rows[0]?.pending) return state;
+
+      await tx.$executeRaw(Prisma.sql`
+        UPDATE "referral_runtime_control"
+        SET "state" = 'NORMAL',
+            "normalActivatedAt" = CURRENT_TIMESTAMP,
+            "updatedAt" = CURRENT_TIMESTAMP
+        WHERE "id" = ${referralRuntimeControlId}
+      `);
+      return 'NORMAL' as const;
+    });
   }
 
   private createPayload(value: Prisma.JsonValue): ReferralContingencyCreatePayload {

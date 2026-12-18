@@ -15,10 +15,10 @@
     "prisma:seed:finance": "tsx prisma/seed-financial-categories.ts",
     "prisma:seed:message-templates": "tsx prisma/seed-message-templates.ts",
     "prisma:seed:plans": "tsx prisma/seed-plans.ts",
-    "referrals:reconcile-historical": "tsx prisma/reconcile-historical-referrals.ts",
-    "referrals:rollback-preflight": "tsx prisma/referral-rollback-preflight.ts",
-    "referrals:replay-contingency": "tsx prisma/replay-referral-contingency-events.ts",
-    "referrals:inspect-schema67": "tsx prisma/inspect-referral-schema67.ts"
+    "referrals:reconcile-historical": "node dist/src/operations/reconcile-historical-referrals.js",
+    "referrals:rollback-preflight": "node dist/src/operations/referral-rollback-preflight.js",
+    "referrals:replay-contingency": "node dist/src/operations/replay-referral-contingency-events.js",
+    "referrals:inspect-schema67": "node dist/src/operations/inspect-referral-schema67.js"
   },
   "dependencies": {
     "@crm-novo/shared": "workspace:*",

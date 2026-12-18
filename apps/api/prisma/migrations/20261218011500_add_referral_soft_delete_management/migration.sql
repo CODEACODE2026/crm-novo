@@ -11,6 +11,7 @@ CREATE TYPE "ReferralContingencyEventType" AS ENUM (
 );
 
 CREATE TYPE "ReferralContingencyEventStatus" AS ENUM ('PENDING', 'APPLIED');
+CREATE TYPE "ReferralRuntimeState" AS ENUM ('CONTINGENCY', 'REPLAYING', 'NORMAL');
 
 ALTER TABLE "referrals"
   ADD COLUMN "deletedAt" TIMESTAMP(3),
@@ -69,5 +70,18 @@ CREATE INDEX "referral_contingency_events_status_sequence_idx"
   ON "referral_contingency_events"("status", "sequence");
 CREATE INDEX "referral_contingency_events_type_status_idx"
   ON "referral_contingency_events"("type", "status");
+
+CREATE TABLE "referral_runtime_control" (
+  "id" TEXT NOT NULL,
+  "state" "ReferralRuntimeState" NOT NULL DEFAULT 'NORMAL',
+  "contingencyActivatedAt" TIMESTAMP(3),
+  "replayStartedAt" TIMESTAMP(3),
+  "normalActivatedAt" TIMESTAMP(3) DEFAULT CURRENT_TIMESTAMP,
+  "updatedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT "referral_runtime_control_pkey" PRIMARY KEY ("id"),
+  CONSTRAINT "referral_runtime_control_singleton_check" CHECK ("id" = 'GLOBAL')
+);
+
+INSERT INTO "referral_runtime_control" ("id", "state") VALUES ('GLOBAL', 'NORMAL');
 
 COMMIT;

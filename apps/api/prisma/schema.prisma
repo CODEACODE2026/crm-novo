@@ -92,6 +92,12 @@ enum ReferralContingencyEventStatus {
   APPLIED
 }
 
+enum ReferralRuntimeState {
+  CONTINGENCY
+  REPLAYING
+  NORMAL
+}
+
 enum ReceivableStatus {
   PENDENTE
   PAGO
@@ -1681,6 +1687,17 @@ model ReferralContingencyEvent {
   @@index([status, sequence])
   @@index([type, status])
   @@map("referral_contingency_events")
+}
+
+model ReferralRuntimeControl {
+  id                     String               @id
+  state                  ReferralRuntimeState @default(NORMAL)
+  contingencyActivatedAt DateTime?
+  replayStartedAt        DateTime?
+  normalActivatedAt      DateTime?            @default(now())
+  updatedAt              DateTime             @updatedAt
+
+  @@map("referral_runtime_control")
 }
 
 model ClientStatusHistory {

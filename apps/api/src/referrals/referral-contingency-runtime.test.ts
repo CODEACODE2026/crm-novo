@@ -52,6 +52,9 @@ describe('referral schema-67 contingency runtime', () => {
     expect(packager).toContain('chmod 0755 "$target"/prisma-engines/schema-engine-*');
     expect(packager).toContain('PRISMA_SCHEMA_ENGINE_BINARY');
     expect(packager).toContain('PRISMA_QUERY_ENGINE_LIBRARY');
+    expect(packager).toContain('dist/src/operations/inspect-referral-schema67.js');
+    expect(packager).toContain('dist/src/operations/replay-referral-contingency-events.js');
+    expect(packager).toContain('OPERATIONAL_CLIS=COMPILED_NODE_NO_PACKAGE_MANAGER');
   });
 
   it('prohibits legacy rollback after migration 67 without a conditional preflight', () => {
@@ -62,6 +65,12 @@ describe('referral schema-67 contingency runtime', () => {
     expect(runbook).toContain('nunca para `61977f9`');
     expect(runbook).toContain('COMMIT incerto');
     expect(runbook).toContain('INCOMPATIBLE_OR_PARTIAL');
-    expect(runbook).toContain('referrals:replay-contingency');
+    expect(runbook).toContain('CONTINGENCY → REPLAYING → NORMAL');
+    expect(runbook).toContain('node dist/src/operations/inspect-referral-schema67.js');
+    expect(runbook).toContain(
+      'node dist/src/operations/replay-referral-contingency-events.js --limit 100',
+    );
+    expect(runbook).not.toContain('pnpm referrals:inspect-schema67');
+    expect(runbook).not.toContain('pnpm referrals:replay-contingency');
   });
 });

@@ -1967,6 +1967,7 @@ export class FinanceService {
     const paymentDate = parseBusinessDate(dto.paymentDate);
 
     const result = await this.prisma.$transaction(async (tx) => {
+      await this.referralsService?.lockOperationalFence?.(tx);
       const receivables = await this.findGroupedPaymentReceivables(tx, receivableIds);
       const totalAmount = this.sumReceivables(receivables);
 
@@ -2423,6 +2424,7 @@ export class FinanceService {
 
     try {
       const transaction = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService?.lockOperationalFence?.(tx);
         const receivable = await tx.receivable.findUnique({
           where: { id },
           include: {
@@ -2653,6 +2655,7 @@ export class FinanceService {
     actorUserId: string | null,
   ) {
     const synced = await this.prisma.$transaction(async (tx) => {
+      await this.referralsService?.lockOperationalFence?.(tx);
       const current = await tx.paymentIntent.findUnique({ where: { id } });
 
       if (!current) {

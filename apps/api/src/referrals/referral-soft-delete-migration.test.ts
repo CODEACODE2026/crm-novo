@@ -22,6 +22,14 @@ describe('referral soft-delete migration contract', () => {
     expect(migration).toContain('CREATE TABLE "referral_contingency_events"');
     expect(migration).toContain('"sequence" BIGSERIAL NOT NULL');
     expect(migration).toContain('"referral_contingency_events_idempotencyKey_key"');
+    expect(migration).toContain(
+      "CREATE TYPE \"ReferralRuntimeState\" AS ENUM ('CONTINGENCY', 'REPLAYING', 'NORMAL')",
+    );
+    expect(migration).toContain('CREATE TABLE "referral_runtime_control"');
+    expect(migration).toContain('"referral_runtime_control_singleton_check"');
+    expect(migration).toContain(
+      'INSERT INTO "referral_runtime_control" ("id", "state") VALUES (\'GLOBAL\', \'NORMAL\')',
+    );
     expect(migration).not.toContain('DROP TABLE');
     expect(migration).not.toContain('DELETE FROM');
   });
@@ -36,5 +44,6 @@ describe('referral soft-delete migration contract', () => {
     expect(schema).toContain('supersedesReferralId      String?            @unique');
     expect(schema).toContain('deletedBy                 User?');
     expect(schema).toContain('model ReferralContingencyEvent');
+    expect(schema).toContain('model ReferralRuntimeControl');
   });
 });

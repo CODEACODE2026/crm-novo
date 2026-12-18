@@ -18,19 +18,24 @@ Existem dois artefatos independentes do mesmo commit aprovado:
   `REFERRAL_RUNTIME_MODE=SCHEMA67_CONTINGENCY_READ_ONLY`, preserva consultas e todos os demais
   módulos, mas bloqueia mutações administrativas de Indicações.
 
-O modo de contingência não usa lock global. Hooks indiretos de Indicações chamados por pagamentos,
-ativação ou cancelamento registram um evento durável na mesma transação da operação de origem. Não
-alteram a indicação enquanto a contingência está ativa, permitindo que Billing, Recovery, PIX,
-recebíveis e provedores continuem operando. O candidato reproduz esses eventos em ordem de sequência,
-com idempotência e lock de linha, depois da volta ao modo normal.
+O modo de contingência ativa o singleton durável `referral_runtime_control` antes de aceitar tráfego.
+O estado percorre exclusivamente `CONTINGENCY → REPLAYING → NORMAL`. Hooks indiretos de Indicações
+chamados por pagamentos, ativação ou cancelamento registram um evento durável na mesma transação da
+operação de origem enquanto o estado não for `NORMAL`. Mutações manuais conflitantes retornam
+`503 / REFERRAL_RECOVERY_IN_PROGRESS` durante a recuperação.
+
+Produtores mantêm um advisory lock transacional compartilhado; replay e transições mantêm o mesmo
+lock em modo exclusivo. Assim, produtores financeiros continuam concorrentes entre si, mas o replay
+nunca ultrapassa um insert ainda sem COMMIT, inclusive quando uma sequência posterior confirma
+primeiro. A drenagem vazia e a transição para `NORMAL` acontecem atomicamente sob o fence exclusivo.
 
 ## Preparação reproduzível
 
 Execute em checkout limpo do commit aprovado, fora da VPS produtiva:
 
 ```bash
-scripts/release/prepare-referral-management1-runtimes.sh /caminho/novo/REFERRAL-MANAGEMENT1-FIX2
-cd /caminho/novo/REFERRAL-MANAGEMENT1-FIX2
+scripts/release/prepare-referral-management1-runtimes.sh /caminho/novo/REFERRAL-MANAGEMENT1-FIX4
+cd /caminho/novo/REFERRAL-MANAGEMENT1-FIX4
 sha256sum --check SHA256SUMS
 ```
 
@@ -51,6 +56,10 @@ grep -Fx 'ENTRYPOINT=dist/src/main-referral-contingency.js' contingency/RELEASE-
 (cd contingency && sha256sum --check RELEASE-CONTENTS-SHA256SUMS)
 test -x candidate/prisma-engines/schema-engine-debian-openssl-1.1.x
 test -x contingency/prisma-engines/schema-engine-debian-openssl-1.1.x
+test -f candidate/dist/src/operations/inspect-referral-schema67.js
+test -f candidate/dist/src/operations/replay-referral-contingency-events.js
+test -f contingency/dist/src/operations/inspect-referral-schema67.js
+test -f contingency/dist/src/operations/replay-referral-contingency-events.js
 ```
 
 Não prossiga sem os dois runtimes extraídos e validados.
@@ -65,7 +74,9 @@ Não prossiga sem os dois runtimes extraídos e validados.
 
    ```bash
    cd "$CANDIDATE"
-   pnpm referrals:inspect-schema67
+   export PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"
+   export PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x"
+   node dist/src/operations/inspect-referral-schema67.js
    ```
 
 6. Aplicar exclusivamente a migration 67 com os caminhos selados, sem download ou cache externo:
@@ -82,7 +93,8 @@ Não prossiga sem os dois runtimes extraídos e validados.
 
 7. Depois que `migrate deploy` for iniciado, trate falha de conexão, timeout ou resposta ausente como
    **COMMIT incerto**. Não inicie candidato, contingência nem `61977f9`. Execute
-   `pnpm referrals:inspect-schema67` usando o runtime candidato:
+   `node dist/src/operations/inspect-referral-schema67.js` usando o runtime candidato. Esse comando
+   é JavaScript compilado e não depende de `pnpm`, Corepack, `tsx`, cache ou rede:
    - `SCHEMA_67_CONFIRMED`: `61977f9` fica proibido; prossiga somente com candidato/contingência;
    - `SCHEMA_66_CONFIRMED`: a transação foi integralmente revertida e a release anterior pode ser
      reiniciada após autorização;
@@ -95,8 +107,8 @@ Não prossiga sem os dois runtimes extraídos e validados.
 10. Validar health, logs, migration 67, Billing e Recovery. Liberar tráfego somente após esses gates.
 
 A API permanece parada entre os passos 4 e 7. Portanto, nenhum writer cria a corrida entre migration
-e cutover. Não há fence global persistente nem alteração de comportamento em Billing/Recovery após o
-serviço voltar.
+e cutover. O singleton e o advisory lock existem somente para coordenar Indicações; não alteram dados
+de Billing/Recovery e não serializam produtores financeiros entre si.
 
 ## Contingência depois da migration 67
 
@@ -109,31 +121,44 @@ Se o candidato falhar depois do `COMMIT` da migration:
 5. Validar health, login, clientes, financeiro, Billing, Recovery, PIX, WhatsApp e consultas de
    Indicações.
 6. Confirmar que mutações administrativas de Indicações retornam
-   `503 / REFERRAL_CONTINGENCY_READ_ONLY` e que nenhum evento operacional novo de Indicações foi
-   aplicado; hooks indiretos devem aumentar somente a fila `referral_contingency_events`.
+   `503 / REFERRAL_CONTINGENCY_READ_ONLY` e que o singleton está em `CONTINGENCY`; nenhum evento
+   operacional novo de Indicações pode ser aplicado diretamente, e hooks indiretos devem aumentar
+   somente a fila `referral_contingency_events`.
 7. Manter criação, edição, cancelamento, exclusão, replay e aplicação de benefício suspensas até um
    novo candidato schema-67-aware ser aprovado.
 
-Para retornar ao candidato, repita stop/drain, valide o artefato candidato, troque o symlink
-atomicamente e só então reinicie. Não execute down migration, não restaure backup sobre dados novos e
-não use `61977f9` como contingência.
+Para retornar ao candidato, pare e drene a contingência, valide o artefato candidato e mantenha a API
+parada durante a primeira drenagem. Não execute down migration, não restaure backup sobre dados novos
+e não use `61977f9` como contingência.
 
-Depois que o candidato estiver saudável, execute o replay em lotes. O comando para no primeiro evento
-incompatível, mantém esse evento pendente e pode ser retomado após correção; eventos aplicados não são
-repetidos:
+Execute o replay compilado em lotes. O primeiro lote muda duravelmente `CONTINGENCY → REPLAYING`.
+Cada evento aplicado e sua marca `APPLIED` confirmam na mesma transação. O comando para no primeiro
+evento incompatível, mantém o estado `REPLAYING`, deixa esse evento `PENDING` e pode ser retomado após
+correção ou restart; eventos aplicados não são repetidos:
 
 ```bash
 cd "$CANDIDATE"
-pnpm referrals:replay-contingency -- --limit 100
+export PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"
+export PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x"
+node dist/src/operations/replay-referral-contingency-events.js --limit 100
 ```
 
-Repita até `pending=0`. Só então encerre formalmente a contingência. Não aplique benefício manualmente
-para contornar evento pendente.
+Repita até `pending=0` e confirme `referral_runtime_control.state=NORMAL`. A última drenagem e a troca
+de estado são atômicas. Só então troque `current` para o candidato, inicie e valide health/login,
+Indicações, Billing, Recovery, PIX, provedores e WhatsApp. Não aplique benefício manualmente para
+contornar evento pendente.
+
+Se for necessário reiniciar a contingência durante `REPLAYING`, seu bootstrap retorna o singleton a
+`CONTINGENCY` antes de abrir a porta e os hooks continuam enfileirando. Na próxima janela, pare a API e
+retome o mesmo comando de replay. Nunca altere o estado manualmente por SQL.
 
 ## Preflight diagnóstico
 
 ```bash
-pnpm --filter @crm-novo/api referrals:rollback-preflight
+cd "$CANDIDATE"
+export PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"
+export PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x"
+node dist/src/operations/referral-rollback-preflight.js
 ```
 
 O comando sempre informa `legacyRuntimeSafe=false`,

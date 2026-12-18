@@ -44,6 +44,10 @@ pnpm --dir "$repo_root" --filter @crm-novo/api deploy --legacy --offline \
 
 test -f "$stage_root/base/dist/src/main-referral-candidate.js"
 test -f "$stage_root/base/dist/src/main-referral-contingency.js"
+test -f "$stage_root/base/dist/src/operations/inspect-referral-schema67.js"
+test -f "$stage_root/base/dist/src/operations/replay-referral-contingency-events.js"
+test -f "$stage_root/base/dist/src/operations/referral-rollback-preflight.js"
+test -f "$stage_root/base/dist/src/operations/reconcile-historical-referrals.js"
 test -f "$stage_root/base/prisma/schema.prisma"
 test -d "$stage_root/base/prisma/migrations"
 test -x "$stage_root/base/node_modules/.bin/prisma"
@@ -77,6 +81,7 @@ create_profile() {
     "ENTRYPOINT=$entrypoint" \
     "SCHEMA_COMPATIBILITY=67" \
     "LEGACY_61977F9_ALLOWED=false" \
+    "OPERATIONAL_CLIS=COMPILED_NODE_NO_PACKAGE_MANAGER" \
     > "$target/RELEASE-IDENTITY"
   printf '%s\n' \
     '#!/usr/bin/env bash' \

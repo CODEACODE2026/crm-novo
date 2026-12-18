@@ -64,6 +64,7 @@ export class ReferralReconciliationService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await this.referralsService.assertManualWritesAllowed(tx);
       const referral = await this.findReferral(tx, referralId);
       const candidate = await this.inspectReferral(tx, referral);
 

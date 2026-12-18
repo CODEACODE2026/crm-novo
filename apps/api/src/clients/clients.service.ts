@@ -349,6 +349,7 @@ export class ClientsService {
 
     try {
       const client = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService.lockOperationalFence?.(tx);
         const created = await tx.client.create({
           data: {
             name: dto.name.trim(),
@@ -524,6 +525,7 @@ export class ClientsService {
 
     try {
       const reference = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService.lockOperationalFence?.(tx);
         let created = await tx.clientReference.create({
           data: {
             clientId,
@@ -736,6 +738,7 @@ export class ClientsService {
 
     const changedAt = new Date();
     await this.prisma.$transaction(async (tx) => {
+      await this.referralsService.lockOperationalFence?.(tx);
       await tx.clientReference.update({
         where: { id },
         data: {

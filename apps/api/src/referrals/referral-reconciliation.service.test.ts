@@ -216,6 +216,7 @@ function createReconciliationFixture() {
   };
 
   const referralsService = {
+    assertManualWritesAllowed: vi.fn().mockResolvedValue(undefined),
     qualifyAfterInitialActivation: vi.fn(
       async (
         transaction: typeof tx,

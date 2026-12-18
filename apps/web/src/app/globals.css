@@ -6547,6 +6547,11 @@ a {
   background: var(--surface-soft);
 }
 
+.conversation-attach-menu button:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
 .conversation-saved-sticker-picker {
   position: absolute;
   bottom: calc(100% + 8px);
@@ -6852,8 +6857,9 @@ video.conversation-saved-sticker-preview {
   box-sizing: border-box;
   display: block;
   min-height: 44px;
-  max-height: 120px;
-  resize: vertical;
+  max-height: 144px;
+  overflow-y: hidden;
+  resize: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-soft);
@@ -18158,7 +18164,7 @@ tbody tr:hover,
 
   .conversation-composer textarea {
     min-height: 44px;
-    max-height: 96px;
+    max-height: 128px;
     padding: 8px 10px;
     resize: none;
   }

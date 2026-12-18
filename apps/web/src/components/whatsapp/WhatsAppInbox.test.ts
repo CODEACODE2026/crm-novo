@@ -34,6 +34,7 @@ import {
   contactRelevantReceivable,
   contactReceivablesForReference,
   conversationComposerActionMode,
+  conversationComposerTextareaMetrics,
   conversationInitials,
   conversationMessageFooterLabel,
   conversationPixCopyButtonLabel,
@@ -74,6 +75,7 @@ import {
   shouldReadVisibleConversationOnReturn,
   shouldRetryActiveConversationRead,
   shouldSuppressPreparedSuccessorPresence,
+  shouldSendConversationComposerOnEnter,
   sortContactReferences,
   stopConversationPixCopyEvent,
   summarizeConversationReactions,
@@ -2598,7 +2600,8 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
     expect(slashKeyDownSource).toContain('moveActiveQuickReply(-1)');
     expect(slashKeyDownSource).toContain("event.key === 'Escape'");
     expect(slashKeyDownSource).toContain('setQuickReplySlashDismissedDraft(draft)');
-    expect(slashKeyDownSource).toContain('event.nativeEvent.isComposing');
+    expect(whatsAppInboxSource).toContain('const isComposing = event.nativeEvent.isComposing');
+    expect(slashKeyDownSource).toContain('if (isComposing) return;');
     expect(slashKeyDownSource).not.toContain('onSend');
     expect(slashKeyDownSource).not.toContain('onCancelReply');
     expect(slashKeyDownSource).not.toContain('onRemoveMedia');
@@ -2611,6 +2614,71 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
     expect(globalStylesSource).toContain('env(safe-area-inset-left)');
     expect(globalStylesSource).toContain('env(safe-area-inset-right)');
     expect(globalStylesSource).toContain(".conversation-quick-reply-option[aria-selected='true']");
+  });
+
+  it('keeps Enter safe on mobile and preserves the desktop keyboard contract', () => {
+    expect(
+      shouldSendConversationComposerOnEnter({
+        isComposing: false,
+        isMobile: false,
+        key: 'Enter',
+        shiftKey: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldSendConversationComposerOnEnter({
+        isComposing: false,
+        isMobile: true,
+        key: 'Enter',
+        shiftKey: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldSendConversationComposerOnEnter({
+        isComposing: false,
+        isMobile: false,
+        key: 'Enter',
+        shiftKey: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldSendConversationComposerOnEnter({
+        isComposing: true,
+        isMobile: false,
+        key: 'Enter',
+        shiftKey: false,
+      }),
+    ).toBe(false);
+    expect(whatsAppInboxSource).toContain('enterKeyHint="enter"');
+    expect(whatsAppInboxSource).toContain("'(max-width: 620px), (pointer: coarse)'");
+  });
+
+  it('auto-expands the composer until its limit and then enables internal scrolling', () => {
+    expect(conversationComposerTextareaMetrics(72, 144)).toEqual({
+      height: 72,
+      overflowY: 'hidden',
+    });
+    expect(conversationComposerTextareaMetrics(260, 144)).toEqual({
+      height: 144,
+      overflowY: 'auto',
+    });
+    expect(whatsAppInboxSource).toContain("textarea.style.height = 'auto'");
+    expect(whatsAppInboxSource).toContain('resizeComposerTextarea();');
+    expect(globalStylesSource).toContain('max-height: 144px;');
+    expect(globalStylesSource).toContain('max-height: 128px;');
+    expect(globalStylesSource).toContain('overflow-y: hidden;');
+  });
+
+  it('moves PIX into the actions menu without changing the existing modal callback', () => {
+    const toolsStart = whatsAppInboxSource.indexOf('<div className="conversation-composer-tools">');
+    const toolsEnd = whatsAppInboxSource.indexOf('</div>', toolsStart);
+    const toolsSource = whatsAppInboxSource.slice(toolsStart, toolsEnd);
+
+    expect(whatsAppInboxSource).toContain('<span>Enviar PIX</span>');
+    expect(whatsAppInboxSource).toContain('onOpenPix();');
+    expect(whatsAppInboxSource).toContain('setAttachmentMenuOpen(false)');
+    expect(whatsAppInboxSource).toContain('label="Abrir ações"');
+    expect(toolsSource).not.toContain('icon={QrCode}');
   });
 
   it('positions mobile slash quick replies inside the visual viewport above the composer', () => {
@@ -2692,9 +2760,12 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
   });
 
   it('registers visual viewport and window listeners only while slash quick replies are visible', () => {
-    const quickReplyViewportEffectStart = whatsAppInboxSource.indexOf(
+    const quickReplyViewportGuard = whatsAppInboxSource.indexOf(
+      'function updateQuickReplyMenuViewportStyle()',
+    );
+    const quickReplyViewportEffectStart = whatsAppInboxSource.lastIndexOf(
       'useLayoutEffect(() => {',
-      whatsAppInboxSource.indexOf('quickReplyMenuViewportStyle'),
+      quickReplyViewportGuard,
     );
     const quickReplyViewportEffectEnd = whatsAppInboxSource.indexOf(
       'useEffect(() => {',
@@ -4256,7 +4327,7 @@ describe('WhatsAppInbox unread reconciliation helpers', () => {
     expect(globalStylesSource).toContain('min-height: 56px;');
     expect(globalStylesSource).toContain('padding: 6px 8px max(6px, env(safe-area-inset-bottom));');
     expect(globalStylesSource).toContain('min-height: 44px;');
-    expect(globalStylesSource).toContain('max-height: 96px;');
+    expect(globalStylesSource).toContain('max-height: 128px;');
     expect(globalStylesSource).toContain('var(--chat-viewport-height, 100svh)');
   });
 

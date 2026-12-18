@@ -6589,6 +6589,31 @@ export function conversationComposerActionMode(
   return draft.trim() || selectedMedia || sending ? 'SEND' : 'VOICE';
 }
 
+export function shouldSendConversationComposerOnEnter({
+  isComposing,
+  isMobile,
+  key,
+  shiftKey,
+}: {
+  isComposing: boolean;
+  isMobile: boolean;
+  key: string;
+  shiftKey: boolean;
+}) {
+  return key === 'Enter' && !shiftKey && !isComposing && !isMobile;
+}
+
+export function conversationComposerTextareaMetrics(scrollHeight: number, maxHeight: number) {
+  const safeMaxHeight = Number.isFinite(maxHeight) && maxHeight > 0 ? maxHeight : 144;
+  const safeScrollHeight = Number.isFinite(scrollHeight) && scrollHeight > 0 ? scrollHeight : 0;
+  const height = Math.min(safeScrollHeight, safeMaxHeight);
+
+  return {
+    height,
+    overflowY: safeScrollHeight > safeMaxHeight ? ('auto' as const) : ('hidden' as const),
+  };
+}
+
 export function shouldSuppressPreparedSuccessorPresence(
   conversation: Pick<WhatsAppConversation, 'continuityPreparation'> | null | undefined,
 ) {
@@ -8546,6 +8571,21 @@ function ConversationComposer({
   const savedStickerDeleteCandidate =
     savedStickers.find((sticker) => sticker.id === deleteSavedStickerConfirmId) ?? null;
 
+  const resizeComposerTextarea = useCallback(() => {
+    const textarea = composerRef.current;
+    if (!textarea) return;
+
+    textarea.style.height = 'auto';
+    const computedMaxHeight = Number.parseFloat(window.getComputedStyle(textarea).maxHeight);
+    const metrics = conversationComposerTextareaMetrics(textarea.scrollHeight, computedMaxHeight);
+    textarea.style.height = `${metrics.height}px`;
+    textarea.style.overflowY = metrics.overflowY;
+  }, [composerRef]);
+
+  useLayoutEffect(() => {
+    resizeComposerTextarea();
+  }, [draft, resizeComposerTextarea]);
+
   useEffect(() => {
     onVoiceRecordingChangeRef.current = onVoiceRecordingChange;
   }, [onVoiceRecordingChange]);
@@ -9303,27 +9343,45 @@ function ConversationComposer({
         <div ref={attachmentMenuRef} className="conversation-attach-control">
           <IconButton
             icon={Plus}
-            label="Anexar arquivo"
-            disabled={blocked || mediaBlocked || recording || sending}
+            label="Abrir ações"
+            disabled={
+              blocked || recording || sending || (mediaBlocked && stickersBlocked && pixBlocked)
+            }
             onClick={() => {
               setAttachmentMenuOpen((current) => !current);
             }}
           />
           {attachmentMenuOpen ? (
             <div className="conversation-attach-menu">
-              <button type="button" onClick={() => imageInputRef.current?.click()}>
+              <button
+                disabled={mediaBlocked}
+                type="button"
+                onClick={() => imageInputRef.current?.click()}
+              >
                 <ImageIcon aria-hidden="true" size={16} />
                 <span>Imagem</span>
               </button>
-              <button type="button" onClick={() => documentInputRef.current?.click()}>
+              <button
+                disabled={mediaBlocked}
+                type="button"
+                onClick={() => documentInputRef.current?.click()}
+              >
                 <FileText aria-hidden="true" size={16} />
                 <span>Documento</span>
               </button>
-              <button type="button" onClick={() => audioInputRef.current?.click()}>
+              <button
+                disabled={mediaBlocked}
+                type="button"
+                onClick={() => audioInputRef.current?.click()}
+              >
                 <FileAudio aria-hidden="true" size={16} />
                 <span>Áudio</span>
               </button>
-              <button type="button" onClick={() => videoInputRef.current?.click()}>
+              <button
+                disabled={mediaBlocked}
+                type="button"
+                onClick={() => videoInputRef.current?.click()}
+              >
                 <FileVideo aria-hidden="true" size={16} />
                 <span>Vídeo</span>
               </button>
@@ -9333,6 +9391,18 @@ function ConversationComposer({
                   <span>Figurinhas</span>
                 </button>
               ) : null}
+              <button
+                aria-label="Abrir opções de cobrança PIX"
+                disabled={pixBlocked}
+                type="button"
+                onClick={() => {
+                  setAttachmentMenuOpen(false);
+                  onOpenPix();
+                }}
+              >
+                <QrCode aria-hidden="true" size={16} />
+                <span>Enviar PIX</span>
+              </button>
             </div>
           ) : null}
           <input
@@ -9376,12 +9446,6 @@ function ConversationComposer({
             }}
           />
         </div>
-        <IconButton
-          icon={QrCode}
-          label="Abrir opções de cobrança PIX"
-          disabled={blocked || pixBlocked || recording || sending}
-          onClick={onOpenPix}
-        />
       </div>
       {savedStickerPickerOpen ? (
         <div ref={savedStickerPickerRef} className="conversation-saved-sticker-picker">
@@ -9601,13 +9665,20 @@ function ConversationComposer({
           ref={composerRef}
           disabled={blocked || textBlocked}
           placeholder="Digite uma mensagem..."
+          enterKeyHint="enter"
           rows={2}
           value={draft}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => {
+            resizeComposerTextarea();
+            onChange(event.target.value);
+          }}
           onBlur={onBlur}
           onKeyDown={(event) => {
+            const isMobile = window.matchMedia('(max-width: 620px), (pointer: coarse)').matches;
+            const isComposing = event.nativeEvent.isComposing;
+
             if (quickReplySlashMenuOpen) {
-              if (event.nativeEvent.isComposing) return;
+              if (isComposing) return;
               if (event.key === 'Escape') {
                 event.preventDefault();
                 setQuickReplySlashDismissedDraft(draft);
@@ -9623,7 +9694,7 @@ function ConversationComposer({
                 moveActiveQuickReply(-1);
                 return;
               }
-              if (event.key === 'Enter' && !event.shiftKey) {
+              if (event.key === 'Enter' && !event.shiftKey && !isMobile) {
                 event.preventDefault();
                 selectActiveQuickReply();
                 return;
@@ -9634,7 +9705,14 @@ function ConversationComposer({
               onCancelReply();
               return;
             }
-            if (event.key === 'Enter' && !event.shiftKey) {
+            if (
+              shouldSendConversationComposerOnEnter({
+                isComposing,
+                isMobile,
+                key: event.key,
+                shiftKey: event.shiftKey,
+              })
+            ) {
               event.preventDefault();
               if (shouldShowSendAction) {
                 onSend();

@@ -28,6 +28,8 @@ import { ListReferralsDto } from './dto/list-referrals.dto';
 import { UpdateReferralDto } from './dto/update-referral.dto';
 import {
   inspectReferralQualificationEvidence,
+  lockActiveReferralByReference,
+  lockReferralById,
   lockReferralInitialActivationEvidence,
 } from './referral-qualification';
 
@@ -274,8 +276,9 @@ export class ReferralsService {
 
   async update(id: string, dto: UpdateReferralDto, actorUserId: string) {
     const referral = await this.prisma.$transaction(async (tx) => {
-      const current = await tx.referral.findUnique({
-        where: { id },
+      await lockReferralById(tx, id);
+      const current = await tx.referral.findFirst({
+        where: { id, deletedAt: null },
         include: {
           referredClient: { include: { references: true } },
           referredClientReference: true,
@@ -300,6 +303,7 @@ export class ReferralsService {
         where: {
           id,
           status: 'PENDING',
+          deletedAt: null,
           updatedAt: new Date(dto.expectedUpdatedAt),
         },
         data: {
@@ -487,6 +491,7 @@ export class ReferralsService {
     receivableId: string,
     actorUserId: string | null,
   ) {
+    await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },
       include: {
@@ -520,7 +525,7 @@ export class ReferralsService {
 
     const qualifiedAt = new Date();
     const updated = await tx.referral.updateMany({
-      where: { id: referral.id, status: 'PENDING' },
+      where: { id: referral.id, status: 'PENDING', deletedAt: null },
       data: { status: 'QUALIFIED', qualifiedAt, qualificationReceivableId: receivableId },
     });
 
@@ -573,6 +578,7 @@ export class ReferralsService {
     reason: string | null,
     actorUserId: string | null,
   ) {
+    await lockActiveReferralByReference(tx, referredClientReferenceId);
     const referral = await tx.referral.findFirst({
       where: { referredClientReferenceId, deletedAt: null },
       include: {
@@ -594,7 +600,7 @@ export class ReferralsService {
     const canceledAt = new Date();
     const cancellationReason = reason || 'Cliente indicado cancelado antes do primeiro pagamento.';
     const updated = await tx.referral.updateMany({
-      where: { id: referral.id, status: 'PENDING' },
+      where: { id: referral.id, status: 'PENDING', deletedAt: null },
       data: {
         status: 'CANCELED',
         canceledAt,
@@ -639,6 +645,7 @@ export class ReferralsService {
 
   async applyReward(id: string, dto: ApplyReferralRewardDto, actorUserId: string) {
     const referral = await this.prisma.$transaction(async (tx) => {
+      await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
         where: { id, deletedAt: null },
         include: {
@@ -788,6 +795,7 @@ export class ReferralsService {
     }
 
     const referral = await this.prisma.$transaction(async (tx) => {
+      await lockReferralById(tx, id);
       const current = await tx.referral.findFirst({
         where: { id, deletedAt: null },
         include: {
@@ -871,6 +879,7 @@ export class ReferralsService {
     }
 
     const referral = await this.prisma.$transaction(async (tx) => {
+      await lockReferralById(tx, id);
       const current = await tx.referral.findUnique({
         where: { id },
         include: {
@@ -968,7 +977,7 @@ export class ReferralsService {
   ) {
     if (!created.referredClientReferenceId) return false;
 
-    const previous = await tx.referral.findFirst({
+    const candidate = await tx.referral.findFirst({
       where: {
         id: { not: created.id },
         referredClientId: created.referredClientId,
@@ -984,7 +993,29 @@ export class ReferralsService {
       orderBy: [{ deletedAt: 'desc' }, { id: 'desc' }],
     });
 
+    if (!candidate) return false;
+    await lockReferralById(tx, candidate.id);
+    const previous = await tx.referral.findFirst({
+      where: {
+        id: candidate.id,
+        referredClientId: created.referredClientId,
+        referredClientReferenceId: created.referredClientReferenceId,
+        deletedAt: { not: null },
+        status: { in: ['QUALIFIED', 'CANCELED'] },
+        qualificationReceivableId: { not: null },
+        appliedAt: null,
+        rewardClientReferenceId: null,
+        appliedPreviousDueDate: null,
+        appliedNewDueDate: null,
+      },
+    });
+
     if (!previous?.qualificationReceivableId) return false;
+    if (previous.referrerClientId !== created.referrerClientId) {
+      throw new ConflictException(
+        'A qualificacao paga pertence a outro indicador e nao pode ser transferida.',
+      );
+    }
     const qualificationReceivableId = previous.qualificationReceivableId;
 
     const evidence = await inspectReferralQualificationEvidence(
@@ -1000,6 +1031,9 @@ export class ReferralsService {
     const released = await tx.referral.updateMany({
       where: {
         id: previous.id,
+        referredClientId: created.referredClientId,
+        referredClientReferenceId: created.referredClientReferenceId,
+        referrerClientId: created.referrerClientId,
         deletedAt: { not: null },
         qualificationReceivableId,
         appliedAt: null,

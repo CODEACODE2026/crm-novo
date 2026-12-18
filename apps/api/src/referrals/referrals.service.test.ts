@@ -1324,7 +1324,7 @@ describe('ReferralsService', () => {
     ).rejects.toBeInstanceOf(ConflictException);
   });
 
-  it('recreates a deleted qualified referral by transferring its unique payment evidence', async () => {
+  it('recreates a deleted qualified referral for the same parties by transferring evidence', async () => {
     const fake = createReferralPrisma();
     const service = new ReferralsService(fake.prisma as never);
     const referredReference = fake.clientReferences[1]!;
@@ -1360,7 +1360,7 @@ describe('ReferralsService', () => {
       {
         referredClientId: fake.clients[1]!.id,
         referredClientReferenceId: fake.clientReferences[1]!.id,
-        referrerClientId: fake.clients[2]!.id,
+        referrerClientId: fake.clients[0]!.id,
         rewardType: 'FREE_MONTH',
       },
       actorUserId,
@@ -1376,6 +1376,52 @@ describe('ReferralsService', () => {
     );
     expect(
       fake.referrals.filter((item) => item.qualificationReceivableId === 'initial-transfer'),
+    ).toHaveLength(1);
+  });
+
+  it('rejects qualification transfer to a different referrer', async () => {
+    const fake = createReferralPrisma();
+    const service = new ReferralsService(fake.prisma as never);
+    const referredReference = fake.clientReferences[1]!;
+    referredReference.status = 'ATIVO';
+    fake.receivables.push({
+      id: 'initial-owned-by-first-referrer',
+      clientId: fake.clients[1]!.id,
+      clientReferenceId: referredReference.id,
+      purpose: 'INITIAL_ACTIVATION',
+      status: 'PAGO',
+      clientReference: referredReference,
+    });
+    const first = await service.createManual(
+      {
+        referredClientId: fake.clients[1]!.id,
+        referredClientReferenceId: referredReference.id,
+        referrerClientId: fake.clients[0]!.id,
+        rewardType: 'FREE_MONTH',
+      },
+      actorUserId,
+    );
+    await service.delete(
+      first.id,
+      { reason: 'Arquivamento auditado.', expectedUpdatedAt: first.updatedAt },
+      actorUserId,
+    );
+
+    await expect(
+      service.createManual(
+        {
+          referredClientId: fake.clients[1]!.id,
+          referredClientReferenceId: referredReference.id,
+          referrerClientId: fake.clients[2]!.id,
+          rewardType: 'FREE_MONTH',
+        },
+        actorUserId,
+      ),
+    ).rejects.toThrow('A qualificacao paga pertence a outro indicador');
+    expect(
+      fake.referrals.filter(
+        (item) => item.qualificationReceivableId === 'initial-owned-by-first-referrer',
+      ),
     ).toHaveLength(1);
   });
 

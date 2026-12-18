@@ -549,7 +549,7 @@ export class ReportsService {
   }
 
   private async referrals(query: ListReportDto, take: number) {
-    const where: Prisma.ReferralWhereInput = {};
+    const where: Prisma.ReferralWhereInput = { deletedAt: null };
     const createdRange = this.dateRange(query);
 
     if (createdRange) where.createdAt = createdRange;

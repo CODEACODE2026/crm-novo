@@ -111,7 +111,7 @@ export class ReferralReconciliationService {
     }
 
     return tx.referral.findMany({
-      where: { status: 'PENDING' },
+      where: { status: 'PENDING', deletedAt: null },
       include: {
         referredClient: { include: { references: true } },
         referredClientReference: true,
@@ -136,6 +136,10 @@ export class ReferralReconciliationService {
 
     if (!referral) {
       throw new NotFoundException('Indicacao nao encontrada.');
+    }
+
+    if (referral.deletedAt) {
+      throw new BadRequestException('Indicacao excluida nao pode ser reconciliada.');
     }
 
     return referral;

@@ -12,10 +12,11 @@ describe('ReferralsController management contract', () => {
     ]);
   });
 
-  it('forwards the authenticated actor to manual creation and pending edit', async () => {
+  it('forwards the authenticated actor to manual creation, pending edit, and soft deletion', async () => {
     const service = {
       createManual: vi.fn().mockResolvedValue({ id: 'referral-id' }),
       update: vi.fn().mockResolvedValue({ id: 'referral-id' }),
+      delete: vi.fn().mockResolvedValue({ id: 'referral-id', deletedAt: new Date().toISOString() }),
     };
     const controller = new ReferralsController(service as never);
     const request = { user: { id: 'actor-id', role: 'ADMIN' } } as never;
@@ -30,11 +31,28 @@ describe('ReferralsController management contract', () => {
       rewardType: 'FREE_MONTH' as const,
       expectedUpdatedAt: '2026-10-19T00:00:00.000Z',
     };
+    const deleteDto = {
+      reason: 'Cadastro incorreto.',
+      expectedUpdatedAt: '2026-10-19T00:00:00.000Z',
+    };
 
     await controller.create(createDto, request);
     await controller.update('referral-id', updateDto, request);
+    await controller.delete('referral-id', deleteDto, request);
 
     expect(service.createManual).toHaveBeenCalledWith(createDto, 'actor-id');
     expect(service.update).toHaveBeenCalledWith('referral-id', updateDto, 'actor-id');
+    expect(service.delete).toHaveBeenCalledWith('referral-id', deleteDto, 'actor-id');
+  });
+
+  it('loads reward options from the authoritative referral service', async () => {
+    const service = {
+      rewardOptions: vi.fn().mockResolvedValue({ referralId: 'referral-id', references: [] }),
+    };
+    const controller = new ReferralsController(service as never);
+
+    await controller.rewardOptions('referral-id');
+
+    expect(service.rewardOptions).toHaveBeenCalledWith('referral-id');
   });
 });

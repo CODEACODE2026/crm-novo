@@ -50,6 +50,7 @@ enum ClientEventType {
   REFERRAL_QUALIFIED
   REFERRAL_REWARD_APPLIED
   REFERRAL_CANCELED
+  REFERRAL_DELETED
 }
 
 enum ReferralStatus {
@@ -76,6 +77,8 @@ enum ReferralHistoryAction {
   UPDATED
   CANCELED
   REWARD_APPLIED
+  DELETED
+  QUALIFICATION_TRANSFERRED
 }
 
 enum ReceivableStatus {
@@ -369,6 +372,7 @@ model User {
   createdTransactions                   FinancialTransaction[]                     @relation("FinancialTransactionCreatedBy")
   createdReferrals                      Referral[]                                 @relation("ReferralCreatedBy")
   canceledReferrals                     Referral[]                                 @relation("ReferralCanceledBy")
+  deletedReferrals                      Referral[]                                 @relation("ReferralDeletedBy")
   referralHistoryEntries                ReferralHistory[]                          @relation("ReferralHistoryActor")
   createdPaymentGroups                  PaymentGroup[]                             @relation("PaymentGroupCreatedBy")
   receivableAuditEvents                 ReceivableAuditEvent[]                     @relation("ReceivableAuditEventActor")
@@ -1580,7 +1584,7 @@ model FinancialTransaction {
 model Referral {
   id                        String             @id @default(uuid()) @db.Uuid
   referredClientId          String             @db.Uuid
-  referredClientReferenceId String?            @unique @db.Uuid
+  referredClientReferenceId String?            @db.Uuid
   referrerClientId          String             @db.Uuid
   status                    ReferralStatus     @default(PENDING)
   rewardType                ReferralRewardType @default(FREE_MONTH)
@@ -1597,6 +1601,10 @@ model Referral {
   qualificationReceivableId String?            @unique @db.Uuid
   createdByUserId           String?            @db.Uuid
   canceledByUserId          String?            @db.Uuid
+  deletedAt                 DateTime?
+  deletionReason            String?
+  deletedByUserId           String?            @db.Uuid
+  supersedesReferralId      String?            @unique @db.Uuid
   createdAt                 DateTime           @default(now())
   updatedAt                 DateTime           @updatedAt
   referredClient            Client             @relation("ReferralReferredClient", fields: [referredClientId], references: [id], onDelete: Restrict)
@@ -1606,6 +1614,9 @@ model Referral {
   qualificationReceivable   Receivable?        @relation("ReferralQualificationReceivable", fields: [qualificationReceivableId], references: [id], onDelete: SetNull)
   createdBy                 User?              @relation("ReferralCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   canceledBy                User?              @relation("ReferralCanceledBy", fields: [canceledByUserId], references: [id], onDelete: SetNull)
+  deletedBy                 User?              @relation("ReferralDeletedBy", fields: [deletedByUserId], references: [id], onDelete: SetNull)
+  supersedesReferral        Referral?           @relation("ReferralSupersession", fields: [supersedesReferralId], references: [id], onDelete: Restrict)
+  supersededByReferral      Referral?           @relation("ReferralSupersession")
   history                   ReferralHistory[]
 
   @@index([referrerClientId])
@@ -1615,6 +1626,8 @@ model Referral {
   @@index([origin])
   @@index([rewardClientReferenceId])
   @@index([canceledByUserId])
+  @@index([deletedByUserId])
+  @@index([deletedAt])
   @@index([createdAt])
   @@index([qualifiedAt])
   @@index([appliedAt])

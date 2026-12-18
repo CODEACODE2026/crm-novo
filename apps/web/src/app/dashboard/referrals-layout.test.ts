@@ -186,7 +186,7 @@ describe('referrals UI 2.0 presentation source', () => {
     expect(dashboardSource).toContain('Confirmar cancelamento');
   });
 
-  it('adds manual creation and pending-only editing without exposing destructive deletion', () => {
+  it('adds manual creation, pending-only editing, and guarded soft deletion', () => {
     expect(dashboardSource).toContain('Nova indicação');
     expect(dashboardSource).toContain('function ReferralManagementModal');
     expect(dashboardSource).toContain("management.mode === 'create'");
@@ -204,7 +204,12 @@ describe('referrals UI 2.0 presentation source', () => {
     expect(dashboardSource).toContain('expectedUpdatedAt: management.referral.updatedAt');
     expect(apiSource).toContain("return apiFetch<Referral>('/referrals'");
     expect(apiSource).toContain("method: 'PATCH'");
-    expect(dashboardSource).not.toContain('Excluir indicação');
+    expect(dashboardSource).toContain('Excluir indicação incorreta');
+    expect(dashboardSource).toContain('Confirmar exclusão');
+    expect(dashboardSource).toContain('deletionReason.trim().length < 3');
+    expect(dashboardSource).toContain("referral.status !== 'REWARDED'");
+    expect(apiSource).toContain('export function deleteReferral(');
+    expect(apiSource).toContain("method: 'POST'");
     expect(dashboardSource).toContain('if (!management || managementSavingRef.current) return;');
     expect(dashboardSource).toContain('managementSavingRef.current = true;');
     expect(dashboardSource).toContain('if (referralMutationRef.current) return;');

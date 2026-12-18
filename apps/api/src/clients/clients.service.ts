@@ -62,10 +62,12 @@ type ClientWithRelations = Prisma.ClientGetPayload<{
       };
     };
     referralsReceived: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClientReference: true; referrerClient: true };
     };
     referralsMade: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClient: true; referredClientReference: true };
     };
@@ -85,10 +87,12 @@ type ClientDetailWithRelations = Prisma.ClientGetPayload<{
       };
     };
     referralsReceived: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClientReference: true; referrerClient: true };
     };
     referralsMade: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClient: true; referredClientReference: true };
     };
@@ -205,10 +209,12 @@ export class ClientsService {
             },
           },
           referralsReceived: {
+            where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             include: { referredClientReference: true, referrerClient: true },
           },
           referralsMade: {
+            where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             include: { referredClient: true, referredClientReference: true },
           },
@@ -285,10 +291,12 @@ export class ClientsService {
           },
         },
         referralsReceived: {
+          where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
           include: { referredClientReference: true, referrerClient: true },
         },
         referralsMade: {
+          where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
           include: { referredClient: true, referredClientReference: true },
         },

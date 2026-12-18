@@ -213,8 +213,8 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
         where: { referralId: fixture.referralId, action: 'QUALIFIED' },
       }),
     ).resolves.toBe(0);
-    const createdReferral = await prisma.referral.findUniqueOrThrow({
-      where: { referredClientReferenceId: referredReference.id },
+    const createdReferral = await prisma.referral.findFirstOrThrow({
+      where: { referredClientReferenceId: referredReference.id, deletedAt: null },
       include: { history: true },
     });
     expect(createdReferral.history.map((entry) => entry.action)).toEqual(['CREATED', 'QUALIFIED']);
@@ -305,6 +305,141 @@ describe.skipIf(!runDatabaseTests)('Referral management PostgreSQL concurrency',
         fixture.actorId,
       ),
     ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('releases a canceled reference only after audited soft deletion', async () => {
+    const fixture = await createFixture();
+    const service = createService();
+    const canceled = await service.cancel(
+      fixture.referralId,
+      { reason: 'Cadastro manual incorreto.' },
+      fixture.actorId,
+    );
+
+    await service.delete(
+      fixture.referralId,
+      {
+        reason: 'Liberar referencia apos revisao administrativa.',
+        expectedUpdatedAt: canceled.updatedAt,
+      },
+      fixture.actorId,
+    );
+
+    const recreated = await service.createManual(
+      {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: fixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+      },
+      fixture.actorId,
+    );
+
+    expect(recreated).toMatchObject({
+      referredClientReferenceId: fixture.referredClientReferenceId,
+      deletedAt: null,
+    });
+    await expect(
+      prisma.referral.count({
+        where: {
+          referredClientReferenceId: fixture.referredClientReferenceId,
+          deletedAt: null,
+        },
+      }),
+    ).resolves.toBe(1);
+    await expect(
+      prisma.referralHistory.count({
+        where: { referralId: fixture.referralId, action: 'DELETED' },
+      }),
+    ).resolves.toBe(1);
+  });
+
+  it('transfers one paid qualification to a recreated referral without duplicating evidence', async () => {
+    const fixture = await createFixture();
+    const service = createService();
+    const evidence = await prisma.receivable.create({
+      data: {
+        clientId: fixture.referredClientId,
+        clientReferenceId: fixture.referredClientReferenceId,
+        purpose: 'INITIAL_ACTIVATION',
+        description: 'Qualification transfer evidence',
+        amount: 100,
+        dueDate: parseBusinessDate('2026-01-31'),
+        status: 'PAGO',
+        paidAt: parseBusinessDate('2026-01-31'),
+      },
+    });
+    const qualified = await prisma.referral.update({
+      where: { id: fixture.referralId },
+      data: { qualificationReceivableId: evidence.id },
+    });
+    const deleted = await service.delete(
+      fixture.referralId,
+      {
+        reason: 'Indicador incorreto; preservar qualificacao paga.',
+        expectedUpdatedAt: qualified.updatedAt.toISOString(),
+      },
+      fixture.actorId,
+    );
+    expect(deleted.status).toBe('QUALIFIED');
+
+    const recreated = await service.createManual(
+      {
+        referredClientId: fixture.referredClientId,
+        referredClientReferenceId: fixture.referredClientReferenceId,
+        referrerClientId: fixture.referrerClientId,
+        rewardType: 'FREE_MONTH',
+      },
+      fixture.actorId,
+    );
+
+    expect(recreated).toMatchObject({
+      status: 'QUALIFIED',
+      qualificationReceivableId: evidence.id,
+      supersedesReferralId: fixture.referralId,
+    });
+    await expect(
+      prisma.referral.count({ where: { qualificationReceivableId: evidence.id } }),
+    ).resolves.toBe(1);
+    await expect(
+      prisma.referralHistory.count({
+        where: { action: 'QUALIFICATION_TRANSFERRED', referralId: recreated.id },
+      }),
+    ).resolves.toBe(1);
+  });
+
+  it('keeps reward application and soft deletion mutually exclusive', async () => {
+    const fixture = await createFixture({ rewardType: 'FREE_MONTH' });
+    const service = createService();
+    const current = await prisma.referral.findUniqueOrThrow({ where: { id: fixture.referralId } });
+
+    const outcomes = await Promise.allSettled([
+      service.applyReward(
+        fixture.referralId,
+        { clientReferenceId: fixture.referrerReferenceId },
+        fixture.actorId,
+      ),
+      service.delete(
+        fixture.referralId,
+        {
+          reason: 'Exclusao concorrente controlada.',
+          expectedUpdatedAt: current.updatedAt.toISOString(),
+        },
+        fixture.actorId,
+      ),
+    ]);
+    const referral = await prisma.referral.findUniqueOrThrow({ where: { id: fixture.referralId } });
+
+    expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
+    expect(outcomes.filter((outcome) => outcome.status === 'rejected')).toHaveLength(1);
+    if (referral.status === 'REWARDED') {
+      expect(referral.deletedAt).toBeNull();
+      expect(referral.appliedAt).not.toBeNull();
+    } else {
+      expect(referral.status).toBe('QUALIFIED');
+      expect(referral.deletedAt).not.toBeNull();
+      expect(referral.appliedAt).toBeNull();
+    }
   });
 
   it('cancels only the referral attached to the requested reference', async () => {

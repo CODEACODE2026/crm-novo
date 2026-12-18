@@ -23,6 +23,7 @@ import { ReceivableCycleService } from '../receivable-cycle/receivable-cycle.ser
 import { ApplyReferralRewardDto } from './dto/apply-referral-reward.dto';
 import { CancelReferralDto } from './dto/cancel-referral.dto';
 import { CreateReferralDto } from './dto/create-referral.dto';
+import { DeleteReferralDto } from './dto/delete-referral.dto';
 import { ListReferralsDto } from './dto/list-referrals.dto';
 import { UpdateReferralDto } from './dto/update-referral.dto';
 import {
@@ -63,6 +64,7 @@ export type CreateReferralInput = {
 };
 
 const pageSizeLimit = 100;
+const rewardEligibleReferenceStatuses = ['ATIVO', 'PENDENTE_PAGAMENTO', 'INATIVO'] as const;
 
 @Injectable()
 export class ReferralsService {
@@ -145,6 +147,77 @@ export class ReferralsService {
     return this.presentReferral(referral);
   }
 
+  async rewardOptions(id: string) {
+    const referral = await this.prisma.referral.findFirst({
+      where: { id, deletedAt: null },
+      select: {
+        id: true,
+        status: true,
+        rewardType: true,
+        referrerClientId: true,
+        referrerClient: { select: { id: true, name: true } },
+      },
+    });
+
+    if (!referral) throw new NotFoundException('Indicacao ativa nao encontrada.');
+
+    if (referral.rewardType !== 'FREE_MONTH') {
+      return {
+        referralId: referral.id,
+        referrerClient: referral.referrerClient,
+        eligible: false,
+        reasonCode: 'REWARD_TYPE_NOT_FREE_MONTH',
+        reason: 'Esta indicacao nao utiliza o beneficio de mes gratis.',
+        references: [],
+      };
+    }
+
+    if (referral.status !== 'QUALIFIED') {
+      return {
+        referralId: referral.id,
+        referrerClient: referral.referrerClient,
+        eligible: false,
+        reasonCode: 'REFERRAL_NOT_QUALIFIED',
+        reason: 'A indicacao precisa estar qualificada para aplicar o beneficio.',
+        references: [],
+      };
+    }
+
+    const allReferences = await this.prisma.clientReference.findMany({
+      where: { clientId: referral.referrerClientId },
+      include: { plan: true },
+      orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+    });
+    const references = allReferences
+      .filter((reference) => this.isRewardEligibleReferenceStatus(reference.status))
+      .map((reference) => ({
+        id: reference.id,
+        reference: reference.reference,
+        status: reference.status,
+        dueDate: formatBusinessDate(reference.dueDate),
+        billingAnchorDay: reference.billingAnchorDay,
+        plan: { id: reference.plan.id, name: reference.plan.name },
+      }));
+
+    const eligible = references.length > 0;
+    return {
+      referralId: referral.id,
+      referrerClient: referral.referrerClient,
+      eligible,
+      reasonCode: eligible
+        ? null
+        : allReferences.length === 0
+          ? 'REFERRER_HAS_NO_REFERENCES'
+          : 'NO_ELIGIBLE_REFERENCE_STATUS',
+      reason: eligible
+        ? null
+        : allReferences.length === 0
+          ? 'O cliente indicador nao possui referencias cadastradas.'
+          : 'As referencias do indicador estao canceladas ou indisponiveis para o beneficio.',
+      references,
+    };
+  }
+
   async createManual(dto: CreateReferralDto, actorUserId: string) {
     const referralId = await this.prisma.$transaction(async (tx) => {
       await lockReferralInitialActivationEvidence(
@@ -168,21 +241,29 @@ export class ReferralsService {
         throw new BadRequestException('Cliente indicador obrigatorio para indicacao manual.');
       }
 
-      const evidence = await inspectReferralQualificationEvidence(
+      const qualificationTransferred = await this.transferDeletedQualification(
         tx,
-        created.status,
-        created.referredClientId,
-        created.referredClientReferenceId!,
+        created,
+        actorUserId,
       );
 
-      if (evidence.eligible && evidence.receivable) {
-        await this.qualifyAfterInitialActivation(
+      if (!qualificationTransferred) {
+        const evidence = await inspectReferralQualificationEvidence(
           tx,
+          created.status,
           created.referredClientId,
           created.referredClientReferenceId!,
-          evidence.receivable.id,
-          actorUserId,
         );
+
+        if (evidence.eligible && evidence.receivable) {
+          await this.qualifyAfterInitialActivation(
+            tx,
+            created.referredClientId,
+            created.referredClientReferenceId!,
+            evidence.receivable.id,
+            actorUserId,
+          );
+        }
       }
 
       return created.id;
@@ -275,24 +356,37 @@ export class ReferralsService {
       throw new BadRequestException('Cliente nao pode indicar a si mesmo.');
     }
 
-    const [referredClient, referrerClient, referredClientReference, unresolvedLegacy] =
-      await Promise.all([
-        tx.client.findUnique({ where: { id: input.referredClientId } }),
-        tx.client.findUnique({ where: { id: input.referrerClientId } }),
-        tx.clientReference.findFirst({
-          where: {
-            id: input.referredClientReferenceId,
-            clientId: input.referredClientId,
-          },
-        }),
-        tx.referral.findFirst({
-          where: {
-            referredClientId: input.referredClientId,
-            referredClientReferenceId: null,
-            status: 'PENDING',
-          },
-        }),
-      ]);
+    const [
+      referredClient,
+      referrerClient,
+      referredClientReference,
+      unresolvedLegacy,
+      existingReferral,
+    ] = await Promise.all([
+      tx.client.findUnique({ where: { id: input.referredClientId } }),
+      tx.client.findUnique({ where: { id: input.referrerClientId } }),
+      tx.clientReference.findFirst({
+        where: {
+          id: input.referredClientReferenceId,
+          clientId: input.referredClientId,
+        },
+      }),
+      tx.referral.findFirst({
+        where: {
+          referredClientId: input.referredClientId,
+          referredClientReferenceId: null,
+          status: 'PENDING',
+          deletedAt: null,
+        },
+      }),
+      tx.referral.findFirst({
+        where: {
+          referredClientReferenceId: input.referredClientReferenceId,
+          deletedAt: null,
+        },
+        select: { id: true, status: true },
+      }),
+    ]);
 
     if (!referredClient) {
       throw new NotFoundException('Cliente indicado nao encontrado.');
@@ -315,6 +409,14 @@ export class ReferralsService {
     if (unresolvedLegacy) {
       throw new ConflictException(
         'Cliente possui indicacao legada pendente sem referencia definida.',
+      );
+    }
+
+    if (existingReferral) {
+      throw new ConflictException(
+        existingReferral.status === 'CANCELED'
+          ? 'Referencia possui indicacao cancelada. Exclua a indicacao cancelada antes de cadastrar outra.'
+          : 'Referencia indicada ja possui indicacao ativa.',
       );
     }
 
@@ -369,7 +471,9 @@ export class ReferralsService {
       return referral;
     } catch (error) {
       if (this.isUniqueConstraint(error)) {
-        throw new ConflictException('Referencia indicada ja possui indicacao.');
+        throw new ConflictException(
+          'Referencia indicada ja possui indicacao. Atualize a lista e tente novamente.',
+        );
       }
 
       throw error;
@@ -383,8 +487,8 @@ export class ReferralsService {
     receivableId: string,
     actorUserId: string | null,
   ) {
-    const referral = await tx.referral.findUnique({
-      where: { referredClientReferenceId },
+    const referral = await tx.referral.findFirst({
+      where: { referredClientReferenceId, deletedAt: null },
       include: {
         referredClient: { include: { references: true } },
         referredClientReference: true,
@@ -469,8 +573,8 @@ export class ReferralsService {
     reason: string | null,
     actorUserId: string | null,
   ) {
-    const referral = await tx.referral.findUnique({
-      where: { referredClientReferenceId },
+    const referral = await tx.referral.findFirst({
+      where: { referredClientReferenceId, deletedAt: null },
       include: {
         referredClient: { include: { references: true } },
         referredClientReference: true,
@@ -535,8 +639,8 @@ export class ReferralsService {
 
   async applyReward(id: string, dto: ApplyReferralRewardDto, actorUserId: string) {
     const referral = await this.prisma.$transaction(async (tx) => {
-      const current = await tx.referral.findUnique({
-        where: { id },
+      const current = await tx.referral.findFirst({
+        where: { id, deletedAt: null },
         include: {
           referredClient: { include: { references: true } },
           referredClientReference: true,
@@ -557,7 +661,7 @@ export class ReferralsService {
       const rewardValue = this.resolveRewardValue(current, dto);
       const appliedAt = new Date();
       const claimed = await tx.referral.updateMany({
-        where: { id, status: 'QUALIFIED' },
+        where: { id, status: 'QUALIFIED', deletedAt: null },
         data: { status: 'REWARDED', appliedAt },
       });
 
@@ -583,7 +687,7 @@ export class ReferralsService {
           where: {
             id: dto.clientReferenceId,
             clientId: current.referrerClientId,
-            status: { in: ['ATIVO', 'PENDENTE_PAGAMENTO', 'INATIVO'] },
+            status: { in: [...rewardEligibleReferenceStatuses] },
           },
         });
 
@@ -684,8 +788,8 @@ export class ReferralsService {
     }
 
     const referral = await this.prisma.$transaction(async (tx) => {
-      const current = await tx.referral.findUnique({
-        where: { id },
+      const current = await tx.referral.findFirst({
+        where: { id, deletedAt: null },
         include: {
           referredClient: { include: { references: true } },
           referredClientReference: true,
@@ -708,7 +812,7 @@ export class ReferralsService {
 
       const canceledAt = new Date();
       const claimed = await tx.referral.updateMany({
-        where: { id, status: current.status },
+        where: { id, status: current.status, deletedAt: null },
         data: {
           status: 'CANCELED',
           canceledAt,
@@ -760,11 +864,224 @@ export class ReferralsService {
     return this.presentReferral(referral);
   }
 
+  async delete(id: string, dto: DeleteReferralDto, actorUserId: string) {
+    const reason = dto.reason.trim();
+    if (reason.length < 3) {
+      throw new BadRequestException('Motivo da exclusao deve ter ao menos 3 caracteres.');
+    }
+
+    const referral = await this.prisma.$transaction(async (tx) => {
+      const current = await tx.referral.findUnique({
+        where: { id },
+        include: {
+          referredClient: { include: { references: true } },
+          referredClientReference: true,
+          referrerClient: { include: { references: true } },
+          rewardClientReference: true,
+        },
+      });
+
+      if (!current) throw new NotFoundException('Indicacao nao encontrada.');
+      if (current.deletedAt) return current;
+
+      if (
+        current.status === 'REWARDED' ||
+        current.appliedAt ||
+        current.rewardClientReferenceId ||
+        current.appliedPreviousDueDate ||
+        current.appliedNewDueDate
+      ) {
+        throw new ConflictException('Indicacao com beneficio aplicado nao pode ser excluida.');
+      }
+
+      const deletedAt = new Date();
+      const deleted = await tx.referral.updateMany({
+        where: {
+          id,
+          deletedAt: null,
+          updatedAt: new Date(dto.expectedUpdatedAt),
+          status: { in: ['PENDING', 'QUALIFIED', 'CANCELED'] },
+          appliedAt: null,
+          rewardClientReferenceId: null,
+          appliedPreviousDueDate: null,
+          appliedNewDueDate: null,
+        },
+        data: { deletedAt, deletedByUserId: actorUserId, deletionReason: reason },
+      });
+
+      if (deleted.count !== 1) {
+        throw new ConflictException(
+          'Indicacao alterada por outro processo. Atualize os dados e tente novamente.',
+        );
+      }
+
+      const updated = await tx.referral.findUniqueOrThrow({
+        where: { id },
+        include: {
+          referredClient: { include: { references: true } },
+          referredClientReference: true,
+          referrerClient: { include: { references: true } },
+          rewardClientReference: true,
+        },
+      });
+
+      await this.recordHistory(tx, {
+        referralId: id,
+        action: 'DELETED',
+        actorUserId,
+        reason,
+        before: current,
+        after: updated,
+      });
+
+      await tx.clientEvent.createMany({
+        data: [
+          {
+            clientId: current.referredClientId,
+            type: 'REFERRAL_DELETED',
+            title: 'Indicacao excluida do fluxo operacional.',
+            description: reason,
+            metadata: { referralId: id, referrerClientId: current.referrerClientId },
+            createdByUserId: actorUserId,
+          },
+          {
+            clientId: current.referrerClientId,
+            type: 'REFERRAL_DELETED',
+            title: `Indicacao de ${current.referredClient.name} excluida do fluxo operacional.`,
+            description: reason,
+            metadata: { referralId: id, referredClientId: current.referredClientId },
+            createdByUserId: actorUserId,
+          },
+        ],
+      });
+
+      return updated;
+    });
+
+    return this.presentReferral(referral);
+  }
+
+  private async transferDeletedQualification(
+    tx: Prisma.TransactionClient,
+    created: Referral,
+    actorUserId: string,
+  ) {
+    if (!created.referredClientReferenceId) return false;
+
+    const previous = await tx.referral.findFirst({
+      where: {
+        id: { not: created.id },
+        referredClientId: created.referredClientId,
+        referredClientReferenceId: created.referredClientReferenceId,
+        deletedAt: { not: null },
+        status: { in: ['QUALIFIED', 'CANCELED'] },
+        qualificationReceivableId: { not: null },
+        appliedAt: null,
+        rewardClientReferenceId: null,
+        appliedPreviousDueDate: null,
+        appliedNewDueDate: null,
+      },
+      orderBy: [{ deletedAt: 'desc' }, { id: 'desc' }],
+    });
+
+    if (!previous?.qualificationReceivableId) return false;
+    const qualificationReceivableId = previous.qualificationReceivableId;
+
+    const evidence = await inspectReferralQualificationEvidence(
+      tx,
+      created.status,
+      created.referredClientId,
+      created.referredClientReferenceId,
+    );
+    if (!evidence.eligible || evidence.receivable?.id !== qualificationReceivableId) {
+      return false;
+    }
+
+    const released = await tx.referral.updateMany({
+      where: {
+        id: previous.id,
+        deletedAt: { not: null },
+        qualificationReceivableId,
+        appliedAt: null,
+      },
+      data: { qualificationReceivableId: null },
+    });
+    if (released.count !== 1) {
+      throw new ConflictException('A qualificacao anterior foi alterada por outro processo.');
+    }
+
+    const qualifiedAt = previous.qualifiedAt ?? new Date();
+    const qualified = await tx.referral.updateMany({
+      where: { id: created.id, status: 'PENDING', deletedAt: null },
+      data: {
+        status: 'QUALIFIED',
+        qualifiedAt,
+        qualificationReceivableId,
+        supersedesReferralId: previous.id,
+      },
+    });
+    if (qualified.count !== 1) {
+      throw new ConflictException('A nova indicacao foi alterada por outro processo.');
+    }
+
+    const [previousAfter, createdAfter] = await Promise.all([
+      tx.referral.findUniqueOrThrow({ where: { id: previous.id } }),
+      tx.referral.findUniqueOrThrow({ where: { id: created.id } }),
+    ]);
+    const transferReason = 'Qualificacao transferida para nova indicacao apos exclusao auditada.';
+
+    await this.recordHistory(tx, {
+      referralId: previous.id,
+      action: 'QUALIFICATION_TRANSFERRED',
+      actorUserId,
+      reason: transferReason,
+      before: previous,
+      after: previousAfter,
+    });
+    await this.recordHistory(tx, {
+      referralId: created.id,
+      action: 'QUALIFICATION_TRANSFERRED',
+      actorUserId,
+      reason: transferReason,
+      before: created,
+      after: createdAfter,
+    });
+
+    await tx.clientEvent.createMany({
+      data: [
+        {
+          clientId: created.referredClientId,
+          type: 'REFERRAL_QUALIFIED',
+          title: 'Qualificacao de indicacao recuperada apos recriacao auditada.',
+          metadata: {
+            referralId: created.id,
+            supersedesReferralId: previous.id,
+            receivableId: qualificationReceivableId,
+          },
+          createdByUserId: actorUserId,
+        },
+        {
+          clientId: created.referrerClientId,
+          type: 'REFERRAL_QUALIFIED',
+          title: 'Indicacao recriada manteve a qualificacao financeira comprovada.',
+          metadata: {
+            referralId: created.id,
+            supersedesReferralId: previous.id,
+            receivableId: qualificationReceivableId,
+          },
+          createdByUserId: actorUserId,
+        },
+      ],
+    });
+
+    return true;
+  }
+
   private buildWhere(
     query: ListReferralsDto,
     options: { includeStatus?: boolean } = {},
   ): Prisma.ReferralWhereInput {
-    const where: Prisma.ReferralWhereInput = {};
+    const where: Prisma.ReferralWhereInput = { deletedAt: null };
     const includeStatus = options.includeStatus ?? true;
 
     if (includeStatus && query.status) where.status = query.status;
@@ -838,6 +1155,7 @@ export class ReferralsService {
       qualifiedAt: referral.qualifiedAt?.toISOString() ?? null,
       appliedAt: referral.appliedAt?.toISOString() ?? null,
       canceledAt: referral.canceledAt?.toISOString() ?? null,
+      deletedAt: referral.deletedAt?.toISOString() ?? null,
       appliedPreviousDueDate: referral.appliedPreviousDueDate
         ? formatBusinessDate(referral.appliedPreviousDueDate)
         : null,
@@ -907,6 +1225,10 @@ export class ReferralsService {
     return client.references.length === 1 ? client.references[0] : null;
   }
 
+  private isRewardEligibleReferenceStatus(status: string) {
+    return rewardEligibleReferenceStatuses.some((eligibleStatus) => eligibleStatus === status);
+  }
+
   private validateRewardInput(
     rewardType: ReferralRewardType,
     rewardValue: number | Prisma.Decimal | null | undefined,
@@ -946,6 +1268,10 @@ export class ReferralsService {
         | 'cancellationReason'
         | 'appliedPreviousDueDate'
         | 'appliedNewDueDate'
+        | 'deletedAt'
+        | 'deletionReason'
+        | 'deletedByUserId'
+        | 'supersedesReferralId'
       >;
       after?: Pick<
         Referral,
@@ -965,6 +1291,10 @@ export class ReferralsService {
         | 'cancellationReason'
         | 'appliedPreviousDueDate'
         | 'appliedNewDueDate'
+        | 'deletedAt'
+        | 'deletionReason'
+        | 'deletedByUserId'
+        | 'supersedesReferralId'
       >;
     },
   ) {
@@ -999,6 +1329,10 @@ export class ReferralsService {
       | 'cancellationReason'
       | 'appliedPreviousDueDate'
       | 'appliedNewDueDate'
+      | 'deletedAt'
+      | 'deletionReason'
+      | 'deletedByUserId'
+      | 'supersedesReferralId'
     >,
   ): Prisma.InputJsonObject {
     return {
@@ -1022,6 +1356,10 @@ export class ReferralsService {
       appliedNewDueDate: referral.appliedNewDueDate
         ? formatBusinessDate(referral.appliedNewDueDate)
         : null,
+      deletedAt: referral.deletedAt?.toISOString() ?? null,
+      deletionReason: referral.deletionReason,
+      deletedByUserId: referral.deletedByUserId,
+      supersedesReferralId: referral.supersedesReferralId,
     };
   }
 

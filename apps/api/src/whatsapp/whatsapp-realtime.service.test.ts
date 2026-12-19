@@ -1,6 +1,26 @@
 import { EventEmitter } from 'events';
 import { describe, expect, it, vi } from 'vitest';
+import type { AuthSessionRevocationEvent } from '../auth/auth-session-events.service';
 import { WhatsAppRealtimeService } from './whatsapp-realtime.service';
+
+const authenticatedUser = {
+  id: 'user-id',
+  name: 'Admin',
+  email: 'admin@example.com',
+  role: 'ADMIN' as const,
+  authVersion: 1,
+  sessionFamilyId: 'family-id',
+  sessionId: 'session-id',
+};
+
+function realtimeService() {
+  const service = new WhatsAppRealtimeService(
+    { isSessionActive: vi.fn().mockResolvedValue(true) } as never,
+    { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+  );
+  service.onModuleInit();
+  return service;
+}
 
 function sseClient() {
   const request = new EventEmitter();
@@ -9,6 +29,7 @@ function sseClient() {
     setHeader: vi.fn(),
     flushHeaders: vi.fn(),
     write: vi.fn(),
+    end: vi.fn(),
   });
 
   return { request, response };
@@ -16,10 +37,10 @@ function sseClient() {
 
 describe('WhatsAppRealtimeService', () => {
   it('connects an SSE subscriber with safe headers and removes it on disconnect', () => {
-    const service = new WhatsAppRealtimeService();
+    const service = realtimeService();
     const { request, response } = sseClient();
 
-    service.subscribe(request as never, response as never);
+    service.subscribe(request as never, response as never, authenticatedUser);
 
     expect(response.status).toHaveBeenCalledWith(200);
     expect(response.setHeader).toHaveBeenCalledWith('Content-Type', 'text/event-stream');
@@ -33,12 +54,12 @@ describe('WhatsAppRealtimeService', () => {
   });
 
   it('broadcasts minimal message events with direction to multiple subscribers', () => {
-    const service = new WhatsAppRealtimeService();
+    const service = realtimeService();
     const first = sseClient();
     const second = sseClient();
 
-    service.subscribe(first.request as never, first.response as never);
-    service.subscribe(second.request as never, second.response as never);
+    service.subscribe(first.request as never, first.response as never, authenticatedUser);
+    service.subscribe(second.request as never, second.response as never, authenticatedUser);
     service.emitMessageCreated('conversation-1', 'message-1', 'INBOUND');
 
     for (const client of [first, second]) {
@@ -54,10 +75,10 @@ describe('WhatsAppRealtimeService', () => {
   });
 
   it('keeps non-created realtime events compatible without direction', () => {
-    const service = new WhatsAppRealtimeService();
+    const service = realtimeService();
     const { request, response } = sseClient();
 
-    service.subscribe(request as never, response as never);
+    service.subscribe(request as never, response as never, authenticatedUser);
     service.emitConversationUpdated('conversation-1');
     service.emitMessageUpdated('conversation-1', 'message-1');
 
@@ -68,10 +89,10 @@ describe('WhatsAppRealtimeService', () => {
   });
 
   it('broadcasts sanitized ephemeral conversation presence events', () => {
-    const service = new WhatsAppRealtimeService();
+    const service = realtimeService();
     const { request, response } = sseClient();
 
-    service.subscribe(request as never, response as never);
+    service.subscribe(request as never, response as never, authenticatedUser);
     service.emitConversationPresence('conversation-1', 'recording_audio');
     service.emitConversationPresence('conversation-1', null);
 
@@ -86,13 +107,13 @@ describe('WhatsAppRealtimeService', () => {
     expect(writes).not.toContain('token');
   });
 
-  it('sends heartbeat pings without message payload data', () => {
+  it('sends heartbeat pings without message payload data', async () => {
     vi.useFakeTimers();
-    const service = new WhatsAppRealtimeService();
+    const service = realtimeService();
     const { request, response } = sseClient();
 
-    service.subscribe(request as never, response as never);
-    vi.advanceTimersByTime(25000);
+    service.subscribe(request as never, response as never, authenticatedUser);
+    await vi.advanceTimersByTimeAsync(25000);
 
     const writes = response.write.mock.calls.map(([chunk]) => String(chunk)).join('');
     expect(writes).toContain('event: ping');
@@ -101,5 +122,31 @@ describe('WhatsAppRealtimeService', () => {
 
     service.onModuleDestroy();
     vi.useRealTimers();
+  });
+
+  it('closes matching SSE subscribers when the session family is revoked', () => {
+    let revoke: ((event: AuthSessionRevocationEvent) => void) | null = null;
+    const service = new WhatsAppRealtimeService(
+      { isSessionActive: vi.fn().mockResolvedValue(true) } as never,
+      {
+        subscribe: vi.fn((listener: (event: AuthSessionRevocationEvent) => void) => {
+          revoke = listener;
+          return () => undefined;
+        }),
+      } as never,
+    );
+    service.onModuleInit();
+    const { request, response } = sseClient();
+    service.subscribe(request as never, response as never, authenticatedUser);
+
+    const publish = revoke as unknown as (event: {
+      scope: 'family';
+      familyId: string;
+      userId: string;
+    }) => void;
+    publish({ scope: 'family', familyId: 'family-id', userId: 'user-id' });
+
+    expect(response.end).toHaveBeenCalledOnce();
+    expect(service.subscriberCount()).toBe(0);
   });
 });

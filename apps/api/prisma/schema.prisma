@@ -12,6 +12,27 @@ enum UserRole {
   ADMIN
 }
 
+enum AuthSessionRevokeReason {
+  LOGOUT
+  LOGOUT_ALL
+  PASSWORD_CHANGED
+  ADMIN_RECOVERY
+  REFRESH_REUSE
+  USER_DISABLED
+}
+
+enum AuthSecurityEventType {
+  LOGIN_SUCCEEDED
+  LOGIN_FAILED
+  LOGIN_LOCKED
+  SESSION_REFRESHED
+  LOGOUT
+  LOGOUT_ALL
+  PASSWORD_CHANGED
+  ADMIN_RECOVERY
+  REFRESH_REUSE_DETECTED
+}
+
 enum ClientStatus {
   PENDENTE_PAGAMENTO
   ATIVO
@@ -377,8 +398,16 @@ model User {
   passwordHash                          String
   role                                  UserRole                                   @default(ADMIN)
   active                                Boolean                                    @default(true)
+  authVersion                           Int                                        @default(1)
+  passwordChangedAt                     DateTime?
+  failedLoginCount                      Int                                        @default(0)
+  failedLoginWindowStartedAt            DateTime?
+  lockedUntil                           DateTime?
+  lastLoginAt                           DateTime?
   createdAt                             DateTime                                   @default(now())
   updatedAt                             DateTime                                   @updatedAt
+  authSessions                          AuthSession[]
+  authSecurityEvents                    AuthSecurityEvent[]
   createdClientEvents                   ClientEvent[]                              @relation("ClientEventCreatedBy")
   changedClientStatuses                 ClientStatusHistory[]                      @relation("ClientStatusChangedBy")
   inactivatedReferences                 ClientReference[]                          @relation("ClientReferenceInactivatedBy")
@@ -400,6 +429,44 @@ model User {
   createdConversationPreparations       WhatsAppConversationSuccessorPreparation[] @relation("WhatsAppConversationPreparationCreatedBy")
 
   @@map("users")
+}
+
+model AuthSession {
+  id               String                   @id @default(uuid()) @db.Uuid
+  familyId         String                   @db.Uuid
+  userId           String                   @db.Uuid
+  refreshTokenHash String                   @unique @db.Char(64)
+  authVersion      Int
+  parentSessionId  String?                  @db.Uuid
+  expiresAt        DateTime
+  lastSeenAt       DateTime                 @default(now())
+  consumedAt       DateTime?
+  revokedAt        DateTime?
+  revokeReason     AuthSessionRevokeReason?
+  createdAt        DateTime                 @default(now())
+  updatedAt        DateTime                 @updatedAt
+  user             User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  parentSession    AuthSession?             @relation("AuthSessionRotation", fields: [parentSessionId], references: [id], onDelete: SetNull)
+  childSessions    AuthSession[]            @relation("AuthSessionRotation")
+
+  @@index([userId, revokedAt])
+  @@index([familyId, revokedAt])
+  @@index([expiresAt])
+  @@map("auth_sessions")
+}
+
+model AuthSecurityEvent {
+  id         String                @id @default(uuid()) @db.Uuid
+  userId     String?               @db.Uuid
+  type       AuthSecurityEventType
+  sessionId  String?               @db.Uuid
+  metadata   Json?
+  occurredAt DateTime              @default(now())
+  user       User?                 @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([userId, occurredAt])
+  @@index([type, occurredAt])
+  @@map("auth_security_events")
 }
 
 model Plan {

@@ -1,4 +1,5 @@
-import { IsEmail, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsString, MaxLength, MinLength } from 'class-validator';
+import { accountPasswordMaxCharacters } from '../password-policy';
 
 export class LoginDto {
   @IsEmail()
@@ -6,5 +7,6 @@ export class LoginDto {
 
   @IsString()
   @MinLength(8)
+  @MaxLength(accountPasswordMaxCharacters)
   password!: string;
 }

@@ -1,5 +1,11 @@
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import type { Request, Response } from 'express';
+import { AuthService } from '../auth/auth.service';
+import type { AuthenticatedUser } from '../auth/authenticated-user';
+import {
+  AuthSessionEventsService,
+  type AuthSessionRevocationEvent,
+} from '../auth/auth-session-events.service';
 
 export type WhatsAppRealtimeEventType =
   'conversation.presence' | 'conversation.updated' | 'message.created' | 'message.updated';
@@ -17,15 +23,31 @@ interface WhatsAppRealtimeSubscriber {
   id: number;
   response: Response;
   heartbeat: NodeJS.Timeout;
+  familyId: string;
+  sessionId: string;
+  userId: string;
 }
 
 @Injectable()
-export class WhatsAppRealtimeService implements OnModuleDestroy {
+export class WhatsAppRealtimeService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(WhatsAppRealtimeService.name);
   private readonly subscribers = new Map<number, WhatsAppRealtimeSubscriber>();
   private nextSubscriberId = 1;
+  private unsubscribeRevocations: (() => void) | null = null;
 
-  subscribe(request: Request, response: Response) {
+  constructor(
+    @Inject(AuthService) private readonly auth: AuthService,
+    @Inject(AuthSessionEventsService)
+    private readonly sessionEvents: AuthSessionEventsService,
+  ) {}
+
+  onModuleInit() {
+    this.unsubscribeRevocations = this.sessionEvents.subscribe((event) => {
+      this.disconnectRevokedSessions(event);
+    });
+  }
+
+  subscribe(request: Request, response: Response, user: AuthenticatedUser) {
     const subscriberId = this.nextSubscriberId++;
 
     response.status(200);
@@ -37,13 +59,16 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
     response.write('retry: 5000\n\n');
 
     const heartbeat = setInterval(() => {
-      this.writePing(subscriberId);
+      void this.writePing(subscriberId);
     }, 25000);
 
     this.subscribers.set(subscriberId, {
       id: subscriberId,
       response,
       heartbeat,
+      familyId: user.sessionFamilyId,
+      sessionId: user.sessionId,
+      userId: user.id,
     });
 
     this.logger.log(`SSE connected subscriber=${subscriberId} count=${this.subscribers.size}`);
@@ -103,8 +128,9 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
   }
 
   onModuleDestroy() {
+    this.unsubscribeRevocations?.();
     for (const subscriberId of this.subscribers.keys()) {
-      this.unsubscribe(subscriberId);
+      this.unsubscribe(subscriberId, true);
     }
   }
 
@@ -128,7 +154,7 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
     }
   }
 
-  private writePing(subscriberId: number) {
+  private async writePing(subscriberId: number) {
     const subscriber = this.subscribers.get(subscriberId);
 
     if (!subscriber) {
@@ -136,6 +162,11 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
     }
 
     try {
+      const active = await this.auth.isSessionActive(subscriber.sessionId, subscriber.userId);
+      if (!active) {
+        this.unsubscribe(subscriberId, true);
+        return;
+      }
       subscriber.response.write('event: ping\n');
       subscriber.response.write('data: {}\n\n');
     } catch (error) {
@@ -148,7 +179,16 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
     }
   }
 
-  private unsubscribe(subscriberId: number) {
+  private disconnectRevokedSessions(event: AuthSessionRevocationEvent) {
+    for (const [subscriberId, subscriber] of this.subscribers) {
+      const matches =
+        subscriber.userId === event.userId &&
+        (event.scope === 'user' || subscriber.familyId === event.familyId);
+      if (matches) this.unsubscribe(subscriberId, true);
+    }
+  }
+
+  private unsubscribe(subscriberId: number, closeResponse = false) {
     const subscriber = this.subscribers.get(subscriberId);
 
     if (!subscriber) {
@@ -157,6 +197,7 @@ export class WhatsAppRealtimeService implements OnModuleDestroy {
 
     clearInterval(subscriber.heartbeat);
     this.subscribers.delete(subscriberId);
+    if (closeResponse && !subscriber.response.writableEnded) subscriber.response.end();
     this.logger.log(`SSE disconnected subscriber=${subscriberId} count=${this.subscribers.size}`);
   }
 }

@@ -180,7 +180,18 @@ describe('WhatsAppController conversation inbox endpoints', () => {
       attendanceAnalytics as never,
     );
     const response = { setHeader: vi.fn() };
-    const request = { on: vi.fn() };
+    const request = {
+      on: vi.fn(),
+      user: {
+        id: 'user-id',
+        name: 'Admin',
+        email: 'admin@example.com',
+        role: 'ADMIN',
+        authVersion: 1,
+        sessionFamilyId: 'family-id',
+        sessionId: 'session-id',
+      },
+    };
 
     await expect(subject.listConversations({ page: 1, limit: 20 })).resolves.toEqual({
       items: [],
@@ -431,7 +442,7 @@ describe('WhatsAppController conversation inbox endpoints', () => {
       page: 1,
       limit: 5,
     });
-    expect(realtime.subscribe).toHaveBeenCalledWith(request, response);
+    expect(realtime.subscribe).toHaveBeenCalledWith(request, response, request.user);
   });
 });
 

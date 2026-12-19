@@ -2,12 +2,16 @@
 
 import React, { useEffect, useState, type ReactNode } from 'react';
 import {
+  ChevronDown,
   ChevronLeft,
+  KeyRound,
+  LogOut,
   Menu,
   type LucideIcon,
   PanelLeftClose,
   PanelLeftOpen,
   User,
+  Users,
   X,
 } from 'lucide-react';
 
@@ -25,11 +29,15 @@ interface AdminShellProps<T extends string> {
   disabledItems?: ReadonlyArray<{ label: string; icon: LucideIcon }>;
   items: ReadonlyArray<AdminNavItem<T>>;
   onNavigate: (id: T) => void;
+  onChangePassword?: () => void;
+  onLogout?: () => void;
+  onLogoutAll?: () => void;
   onToggleCollapsed: () => void;
   subtitle?: string;
   title: string;
   topbarActions?: ReactNode;
   userName?: string | undefined;
+  userEmail?: string | undefined;
 }
 
 export function AdminShell<T extends string>({
@@ -39,26 +47,37 @@ export function AdminShell<T extends string>({
   disabledItems = [],
   items,
   onNavigate,
+  onChangePassword,
+  onLogout,
+  onLogoutAll,
   onToggleCollapsed,
   subtitle,
   title,
   topbarActions,
   userName,
+  userEmail,
 }: AdminShellProps<T>) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [accountMenuOpen, setAccountMenuOpen] = useState(false);
 
   useEffect(() => {
-    if (!mobileMenuOpen) return undefined;
+    if (!mobileMenuOpen && !accountMenuOpen) return undefined;
 
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         setMobileMenuOpen(false);
+        setAccountMenuOpen(false);
       }
     }
 
     document.addEventListener('keydown', closeOnEscape);
     return () => document.removeEventListener('keydown', closeOnEscape);
-  }, [mobileMenuOpen]);
+  }, [accountMenuOpen, mobileMenuOpen]);
+
+  function runAccountAction(action: (() => void) | undefined) {
+    setAccountMenuOpen(false);
+    action?.();
+  }
 
   function handleNavigate(id: T) {
     onNavigate(id);
@@ -150,7 +169,12 @@ export function AdminShell<T extends string>({
           })}
         </nav>
 
-        <div className="sidebar-footer">
+        <button
+          aria-expanded={accountMenuOpen}
+          className="sidebar-footer"
+          type="button"
+          onClick={() => setAccountMenuOpen((open) => !open)}
+        >
           <span className="profile-avatar" aria-hidden="true">
             {userName?.slice(0, 1).toUpperCase() || 'A'}
           </span>
@@ -158,7 +182,7 @@ export function AdminShell<T extends string>({
             <strong>{userName || 'Admin'}</strong>
             <small>Perfil</small>
           </span>
-        </div>
+        </button>
       </aside>
 
       <main className="main-area">
@@ -184,16 +208,64 @@ export function AdminShell<T extends string>({
           </div>
           <div className="topbar-actions">
             {topbarActions}
-            <span
+            <button
+              aria-expanded={accountMenuOpen}
+              aria-haspopup="menu"
               aria-label={`Usuário ${userName || 'Admin'}`}
               className="topbar-user"
               title={userName || 'Admin'}
+              type="button"
+              onClick={() => setAccountMenuOpen((open) => !open)}
             >
               <User aria-hidden="true" size={15} />
               {userName || 'Admin'}
-            </span>
+              <ChevronDown aria-hidden="true" className="topbar-user-chevron" size={14} />
+            </button>
           </div>
         </header>
+
+        {accountMenuOpen ? (
+          <>
+            <button
+              aria-label="Fechar menu da conta"
+              className="account-menu-backdrop"
+              type="button"
+              onClick={() => setAccountMenuOpen(false)}
+            />
+            <section className="account-menu" role="menu" aria-label="Menu da conta">
+              <div className="account-menu-identity">
+                <span className="profile-avatar" aria-hidden="true">
+                  {userName?.slice(0, 1).toUpperCase() || 'A'}
+                </span>
+                <span>
+                  <strong>{userName || 'Admin'}</strong>
+                  <small>{userEmail || 'Conta administrativa'}</small>
+                </span>
+              </div>
+              <button
+                role="menuitem"
+                type="button"
+                onClick={() => runAccountAction(onChangePassword)}
+              >
+                <KeyRound aria-hidden="true" size={16} />
+                Alterar senha
+              </button>
+              <button role="menuitem" type="button" onClick={() => runAccountAction(onLogout)}>
+                <LogOut aria-hidden="true" size={16} />
+                Sair do sistema
+              </button>
+              <button
+                className="danger"
+                role="menuitem"
+                type="button"
+                onClick={() => runAccountAction(onLogoutAll)}
+              >
+                <Users aria-hidden="true" size={16} />
+                Sair de todos os dispositivos
+              </button>
+            </section>
+          </>
+        ) : null}
 
         <section className="content">{children}</section>
       </main>

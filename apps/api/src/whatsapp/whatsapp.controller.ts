@@ -297,8 +297,8 @@ export class WhatsAppController {
   }
 
   @Get('events')
-  events(@Req() request: Request, @Res() response: Response) {
-    this.realtime.subscribe(request, response);
+  events(@Req() request: AuthenticatedRequest, @Res() response: Response) {
+    this.realtime.subscribe(request, response, request.user);
   }
 
   @Post('conversations/start')

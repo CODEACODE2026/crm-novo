@@ -64,9 +64,10 @@ describe('CHAT22 mobile Inbox history and authentication', () => {
   });
 
   it('redirects only confirmed unauthorized session responses to login', () => {
-    expect(dashboardSource).toContain('response.status === 401 || response.status === 403');
+    expect(dashboardSource).toContain('err instanceof ApiError');
+    expect(dashboardSource).toContain('err.status === 401 || err.status === 403');
     expect(dashboardSource).toContain("window.location.replace('/login')");
-    expect(dashboardSource).toContain("if (!response.ok) throw new Error('Falha temporária");
+    expect(dashboardSource).toContain('const payload = await getCurrentAccount(controller.signal)');
     expect(dashboardSource).not.toContain("catch {\n        window.location.assign('/login')");
   });
 
@@ -80,7 +81,7 @@ describe('CHAT22 mobile Inbox history and authentication', () => {
   });
 
   it('replaces the login route after login and redirects an already authenticated visitor', () => {
-    expect(loginSource).toContain("fetch(buildApiUrl('/auth/me')");
+    expect(loginSource).toContain('getCurrentAccount(controller.signal)');
     expect(loginSource).toContain("router.replace('/dashboard')");
     expect(loginSource).not.toContain("window.location.assign('/dashboard')");
     expect(loginSource).toContain('const controller = new AbortController();');

@@ -53,7 +53,9 @@ export function createOriginProtectionMiddleware(allowedOrigins: string[]) {
         return;
       }
 
-      const hasAuthCookie = Boolean(request.cookies?.crm_novo_auth);
+      const hasAuthCookie = Boolean(
+        request.cookies?.crm_novo_auth || request.cookies?.crm_novo_refresh,
+      );
       if (!hasAuthCookie) {
         next();
         return;

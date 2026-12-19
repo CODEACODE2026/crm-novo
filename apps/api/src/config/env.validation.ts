@@ -17,6 +17,10 @@ const weakSecretPatterns = [
 export function validateEnv(config: EnvConfig) {
   const nodeEnv = config.NODE_ENV ?? 'development';
 
+  validateOptionalIntegerRange(config, 'AUTH_REFRESH_EXPIRES_DAYS', 1, 30);
+  validateOptionalIntegerRange(config, 'AUTH_REFRESH_CONCURRENCY_GRACE_SECONDS', 1, 15);
+  validateOptionalIntegerRange(config, 'BCRYPT_ROUNDS', 12, 15);
+
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_ENABLED');
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_CLIENT_WRITE_ENABLED');
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_MANUAL_SEND_ENABLED');
@@ -89,6 +93,21 @@ export function validateEnv(config: EnvConfig) {
   }
 
   return config;
+}
+
+function validateOptionalIntegerRange(
+  config: EnvConfig,
+  key: string,
+  minimum: number,
+  maximum: number,
+) {
+  const value = config[key];
+  if (value === undefined || value === '') return;
+  if (!/^\d+$/.test(value)) throw new Error(`${key} deve ser inteiro.`);
+  const parsed = Number(value);
+  if (parsed < minimum || parsed > maximum) {
+    throw new Error(`${key} deve estar entre ${minimum} e ${maximum}.`);
+  }
 }
 
 function validateOptionalCountryAllowlist(config: EnvConfig, key: string) {

@@ -1,4 +1,5 @@
 import { buildApiUrl } from './api';
+import type { AuthenticatedUser } from '@crm-novo/shared';
 
 export class ApiError extends Error {
   constructor(
@@ -12,6 +13,8 @@ export class ApiError extends Error {
 }
 
 let unauthorizedRedirectInFlight = false;
+let refreshSessionInFlight: Promise<boolean> | null = null;
+export const authSessionEndedEvent = 'crm:auth-session-ended';
 
 export function clearChatPixManualAttemptRefs() {
   if (typeof window === 'undefined') return;
@@ -35,8 +38,73 @@ function redirectToLoginOnce() {
   }
 
   unauthorizedRedirectInFlight = true;
-  clearChatPixManualAttemptRefs();
+  clearSensitiveSessionState();
   window.location.assign('/login');
+}
+
+export function clearSensitiveSessionState() {
+  clearChatPixManualAttemptRefs();
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new Event(authSessionEndedEvent));
+  }
+}
+
+export async function refreshAuthSession() {
+  if (!refreshSessionInFlight) {
+    refreshSessionInFlight = fetch(buildApiUrl('/auth/refresh'), {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+    })
+      .then((response) => response.ok)
+      .catch(() => false)
+      .finally(() => {
+        refreshSessionInFlight = null;
+      });
+  }
+  return refreshSessionInFlight;
+}
+
+export async function getCurrentAccount(signal?: AbortSignal) {
+  const init: RequestInit = {
+    credentials: 'include',
+    ...(signal ? { signal } : {}),
+  };
+  let response = await fetch(buildApiUrl('/auth/me'), init);
+  if (response.status === 401 && (await refreshAuthSession())) {
+    response = await fetch(buildApiUrl('/auth/me'), init);
+  }
+  if (!response.ok) throw new ApiError('Não autenticado.', response.status);
+  return (await response.json()) as { user: AuthenticatedUser };
+}
+
+export async function logoutAccount(allDevices = false) {
+  const path = allDevices ? '/auth/logout-all' : '/auth/logout';
+  const init: RequestInit = {
+    method: 'POST',
+    credentials: 'include',
+    headers: { 'Content-Type': 'application/json' },
+  };
+  let response = await fetch(buildApiUrl(path), init);
+  if (allDevices && response.status === 401 && (await refreshAuthSession())) {
+    response = await fetch(buildApiUrl(path), init);
+  }
+  if (!response.ok && response.status !== 401) {
+    throw new ApiError('Não foi possível encerrar a sessão.', response.status);
+  }
+  clearSensitiveSessionState();
+}
+
+export async function changeAccountPassword(payload: {
+  currentPassword: string;
+  newPassword: string;
+  confirmation: string;
+}) {
+  await apiFetch<{ ok: true }>('/auth/change-password', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+  clearSensitiveSessionState();
 }
 
 export type ClientStatus = 'PENDENTE_PAGAMENTO' | 'ATIVO' | 'INATIVO' | 'CANCELADO';
@@ -2211,7 +2279,7 @@ function paymentPayload(payload: PaymentPayloadInput) {
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const body = init?.body;
   const isFormData = typeof FormData !== 'undefined' && body instanceof FormData;
-  const response = await fetch(buildApiUrl(path), {
+  let response = await fetch(buildApiUrl(path), {
     credentials: 'include',
     headers: {
       ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
@@ -2219,6 +2287,18 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     },
     ...init,
   });
+
+  const canRefresh = !['/auth/login', '/auth/refresh', '/auth/logout'].includes(path);
+  if (response.status === 401 && canRefresh && (await refreshAuthSession())) {
+    response = await fetch(buildApiUrl(path), {
+      credentials: 'include',
+      headers: {
+        ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+        ...(init?.headers ?? {}),
+      },
+      ...init,
+    });
+  }
 
   if (response.status === 401) {
     redirectToLoginOnce();

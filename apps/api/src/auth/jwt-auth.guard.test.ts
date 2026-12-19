@@ -21,6 +21,9 @@ describe('JwtAuthGuard', () => {
     name: 'Admin',
     email: 'admin@example.com',
     role: 'ADMIN',
+    authVersion: 1,
+    sessionFamilyId: 'family-id',
+    sessionId: 'session-id',
   };
 
   it('authenticates a valid JWT cookie', async () => {

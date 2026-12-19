@@ -11,7 +11,9 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  authSessionEndedEvent,
   createWhatsAppRealtimeEventSource,
+  getCurrentAccount,
   listWhatsAppConversations,
   type WhatsAppConversationSummary,
   type WhatsAppRealtimeEvent,
@@ -69,6 +71,7 @@ export function useWhatsAppRealtimeManager(enabled = true): WhatsAppRealtimeCont
   const [conversationPresence, setConversationPresence] = useState<InboundConversationPresenceMap>(
     {},
   );
+  const [reconnectSequence, setReconnectSequence] = useState(0);
   const handlersRef = useRef(new Set<WhatsAppRealtimeHandler>());
   const conversationPresenceTimeoutsRef = useRef<Record<string, number>>({});
   const activeConversationIdRef = useRef<string | null>(null);
@@ -256,7 +259,19 @@ export function useWhatsAppRealtimeManager(enabled = true): WhatsAppRealtimeCont
       setRealtimeConnected(true);
       void refreshSummary();
     };
-    const handleError = () => setRealtimeConnected(false);
+    const handleError = () => {
+      setRealtimeConnected(false);
+      void getCurrentAccount()
+        .then(() => {
+          eventSource.close();
+          setReconnectSequence((current) => current + 1);
+        })
+        .catch(() => undefined);
+    };
+    const handleSessionEnded = () => {
+      eventSource.close();
+      setRealtimeConnected(false);
+    };
     const handleMessage = (event: MessageEvent<string>) => {
       try {
         const payload = JSON.parse(event.data) as WhatsAppRealtimeEvent;
@@ -273,6 +288,7 @@ export function useWhatsAppRealtimeManager(enabled = true): WhatsAppRealtimeCont
     eventSource.addEventListener('message.updated', handleMessage);
     eventSource.addEventListener('conversation.updated', handleMessage);
     eventSource.addEventListener('conversation.presence', handleMessage);
+    window.addEventListener(authSessionEndedEvent, handleSessionEnded);
 
     return () => {
       eventSource.removeEventListener('open', handleOpen);
@@ -281,11 +297,18 @@ export function useWhatsAppRealtimeManager(enabled = true): WhatsAppRealtimeCont
       eventSource.removeEventListener('message.updated', handleMessage);
       eventSource.removeEventListener('conversation.updated', handleMessage);
       eventSource.removeEventListener('conversation.presence', handleMessage);
+      window.removeEventListener(authSessionEndedEvent, handleSessionEnded);
       eventSource.close();
       setRealtimeConnected(false);
       Object.keys(conversationPresenceTimeoutsRef.current).forEach(clearConversationPresenceTimer);
     };
-  }, [clearConversationPresenceTimer, enabled, handleRealtimeEvent, refreshSummary]);
+  }, [
+    clearConversationPresenceTimer,
+    enabled,
+    handleRealtimeEvent,
+    reconnectSequence,
+    refreshSummary,
+  ]);
 
   return useMemo(
     () => ({

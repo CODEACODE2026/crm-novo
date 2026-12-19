@@ -4,7 +4,7 @@ import { FormEvent, useEffect, useState } from 'react';
 import { LogIn } from 'lucide-react';
 import { useRouter } from 'next/navigation';
 import { buildApiUrl } from '../../lib/api';
-import { clearChatPixManualAttemptRefs } from '../../lib/crm-api';
+import { clearChatPixManualAttemptRefs, getCurrentAccount } from '../../lib/crm-api';
 
 export default function LoginPage() {
   const router = useRouter();
@@ -20,14 +20,9 @@ export default function LoginPage() {
 
     async function checkExistingSession() {
       try {
-        const response = await fetch(buildApiUrl('/auth/me'), {
-          credentials: 'include',
-          signal: controller.signal,
-        });
-        if (response.ok) {
-          router.replace('/dashboard');
-          return;
-        }
+        await getCurrentAccount(controller.signal);
+        if (active) router.replace('/dashboard');
+        return;
       } catch (err) {
         if (!active || (err instanceof Error && err.name === 'AbortError')) return;
       } finally {

@@ -63,6 +63,10 @@ Backend:
 - `DATABASE_URL`.
 - `JWT_SECRET`.
 - `JWT_EXPIRES_IN`.
+- `AUTH_REFRESH_EXPIRES_DAYS`: validade do refresh token opaco; opcional,
+  entre 1 e 30 dias (padrao 7).
+- `AUTH_REFRESH_CONCURRENCY_GRACE_SECONDS`: janela curta para rotacao
+  simultanea legitima entre abas; opcional, entre 1 e 15 segundos (padrao 5).
 - `CORS_ORIGIN`.
 - `BCRYPT_ROUNDS`.
 - `APP_TIMEZONE=America/Sao_Paulo`.
@@ -94,6 +98,12 @@ Backend:
 - `ADMIN_EMAIL`.
 - `ADMIN_NAME`.
 - `ADMIN_PASSWORD`.
+
+`ADMIN_EMAIL`, `ADMIN_NAME` e `ADMIN_PASSWORD` servem somente para criar o
+administrador inicial. O seed e create-only: se o usuario ja existir, nao
+altera nome, senha, papel, bloqueio ou status. Recuperacao posterior deve usar
+o CLI compilado `node dist/src/operations/recover-admin-access.js` em terminal
+privado e interativo.
 
 Criar `apps/api/.env` local a partir de `apps/api/.env.example`. Esse arquivo
 nao deve ser versionado.
@@ -166,7 +176,8 @@ pnpm --filter @crm-novo/api prisma:seed
 ```
 
 `prisma migrate deploy` aplica migrations existentes. Em desenvolvimento de nova
-schema, usar migration nova e versionada.
+schema, usar migration nova e versionada. `prisma:seed` deve ser executado
+somente no bootstrap inicial; nao e mecanismo de redefinicao de senha.
 
 ## Execucao Local
 

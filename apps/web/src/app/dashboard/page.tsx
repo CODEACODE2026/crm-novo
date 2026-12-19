@@ -89,8 +89,8 @@ import {
   parseBusinessDate,
   type AuthenticatedUser,
 } from '@crm-novo/shared';
-import { buildApiUrl } from '../../lib/api';
 import { ClientForm } from '../../components/clients/client-form';
+import { AccountSecurityModal } from '../../components/auth/account-security-modal';
 import {
   isValidMercadoPagoPayerEmail,
   mercadoPagoPayerEmailOrNull,
@@ -154,6 +154,7 @@ import {
   cancelReceivable,
   cancelPaymentIntent,
   clearChatPixManualAttemptRefs,
+  changeAccountPassword,
   confirmMockPaymentIntent,
   confirmRenewalReversal,
   confirmReferenceRenewal,
@@ -213,6 +214,7 @@ import {
   listWhatsAppQuickRepliesAdmin,
   downloadReportCsv,
   logoutWhatsApp,
+  logoutAccount,
   payReceivable,
   payReceivables,
   importLegacyClients,
@@ -251,6 +253,7 @@ import {
   getBillingSummary,
   generateCurrentCycleReceivable,
   getHealthStatus,
+  getCurrentAccount,
   getRecoverySummary,
   getRecoveryAutomationSettings,
   getReferral,
@@ -720,6 +723,9 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
   const [loadingSession, setLoadingSession] = useState(true);
   const [sessionError, setSessionError] = useState('');
   const [sessionReloadSequence, setSessionReloadSequence] = useState(0);
+  const [accountPasswordOpen, setAccountPasswordOpen] = useState(false);
+  const [accountActionBusy, setAccountActionBusy] = useState(false);
+  const [accountActionError, setAccountActionError] = useState('');
   const [view, setView] = useState<View>(initialView);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
@@ -811,23 +817,16 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
       setSessionError('');
 
       try {
-        const response = await fetch(buildApiUrl('/auth/me'), {
-          credentials: 'include',
-          signal: controller.signal,
-        });
-
-        if (response.status === 401 || response.status === 403) {
+        const payload = await getCurrentAccount(controller.signal);
+        if (controller.signal.aborted) return;
+        if (active) setUser(payload.user);
+      } catch (err) {
+        if (!active || (err instanceof Error && err.name === 'AbortError')) return;
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           clearChatPixManualAttemptRefs();
           window.location.replace('/login');
           return;
         }
-
-        if (!response.ok) throw new Error('Falha temporária ao validar a sessão.');
-
-        const payload = (await response.json()) as { user: AuthenticatedUser };
-        if (active) setUser(payload.user);
-      } catch (err) {
-        if (!active || (err instanceof Error && err.name === 'AbortError')) return;
         setSessionError(
           err instanceof Error
             ? err.message
@@ -1332,6 +1331,36 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
     );
   }
 
+  async function handleAccountLogout(allDevices: boolean) {
+    setAccountActionBusy(true);
+    setError('');
+    try {
+      await logoutAccount(allDevices);
+      window.location.replace('/login');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível encerrar a sessão.');
+      setAccountActionBusy(false);
+    }
+  }
+
+  async function handleAccountPasswordChange(payload: {
+    currentPassword: string;
+    newPassword: string;
+    confirmation: string;
+  }) {
+    setAccountActionBusy(true);
+    setAccountActionError('');
+    try {
+      await changeAccountPassword(payload);
+      window.location.replace('/login');
+    } catch (err) {
+      setAccountActionError(
+        err instanceof Error ? err.message : 'Não foi possível alterar a senha.',
+      );
+      setAccountActionBusy(false);
+    }
+  }
+
   if (loadingSession) {
     return (
       <main className="login-page">
@@ -1397,6 +1426,13 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
           </button>
         }
         userName={user?.name}
+        userEmail={user?.email}
+        onChangePassword={() => {
+          setAccountActionError('');
+          setAccountPasswordOpen(true);
+        }}
+        onLogout={() => void handleAccountLogout(false)}
+        onLogoutAll={() => void handleAccountLogout(true)}
         onNavigate={handlePrimaryNavigation}
         onToggleCollapsed={() => setSidebarCollapsed((current) => !current)}
       >
@@ -1693,6 +1729,15 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
           />
         ) : null}
       </AdminShell>
+      <AccountSecurityModal
+        busy={accountActionBusy}
+        error={accountActionError}
+        open={accountPasswordOpen}
+        onClose={() => {
+          if (!accountActionBusy) setAccountPasswordOpen(false);
+        }}
+        onSubmit={handleAccountPasswordChange}
+      />
     </WhatsAppRealtimeProvider>
   );
 }

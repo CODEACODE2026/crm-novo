@@ -41,7 +41,9 @@ export class MercadoPagoPaymentProvider implements PaymentProvider {
     const email = this.requireEmail(input.payerEmail);
     const idempotencyKey = this.requireIdentifier(input.idempotencyKey, 'idempotencia', 128);
     const externalReference = this.requireExternalReference(input.externalReference);
-    const access = await this.credentials.getActiveMercadoPagoAccess();
+    const access = input.credentialAccess
+      ? this.requireReservedAccess(input.credentialAccess)
+      : await this.credentials.getActiveMercadoPagoAccess();
     const amount = input.amount.toFixed(2);
     const response = await this.apiClient.createOrder(access.token, idempotencyKey, {
       type: 'online',
@@ -104,6 +106,30 @@ export class MercadoPagoPaymentProvider implements PaymentProvider {
       providerAccountIdHash: transaction.providerAccountIdHash ?? null,
       providerApplicationId: transaction.providerApplicationId ?? null,
       environmentProofExpiresAt: transaction.environmentProofExpiresAt ?? null,
+    };
+  }
+
+  private requireReservedAccess(
+    access: NonNullable<CreatePixInput['credentialAccess']>,
+  ): MercadoPagoCredentialAccess {
+    if (
+      access.provider !== 'MERCADO_PAGO' ||
+      !access.token ||
+      !access.credentialId ||
+      !access.environment ||
+      !access.credentialFingerprint ||
+      !access.accountIdHash ||
+      !access.proofExpiresAt
+    ) {
+      throw new BadRequestException('Identidade reservada do Mercado Pago esta incompleta.');
+    }
+    return {
+      token: access.token,
+      credentialId: access.credentialId,
+      environment: access.environment,
+      credentialFingerprint: access.credentialFingerprint,
+      accountIdHash: access.accountIdHash,
+      proofExpiresAt: access.proofExpiresAt,
     };
   }
 

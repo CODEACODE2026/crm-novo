@@ -352,6 +352,9 @@ export interface PaymentIntent {
   externalDepixId: string | null;
   blockchainTxId: string | null;
   status: PaymentIntentStatus;
+  remoteState?: 'RESERVED' | 'DISPATCHING' | 'UNCERTAIN' | 'CONFIRMED' | null;
+  confirmationPending?: boolean;
+  resultUncertain?: boolean;
   amount: string;
   pixCopyPaste: string | null;
   qrCodeData: string | null;

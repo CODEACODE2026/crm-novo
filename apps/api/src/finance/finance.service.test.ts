@@ -4086,7 +4086,7 @@ describe('FinanceService', () => {
     expect(intent.provider).toBe('FASTFLOW');
   });
 
-  it('keeps default provider selection when grouped PIX is created without an explicit provider', async () => {
+  it('persists the resolved fallback provider before grouped PIX creation', async () => {
     const fake = createGroupedFinancePrisma();
     const service = new FinanceService(
       fake.prisma as never,
@@ -4101,7 +4101,7 @@ describe('FinanceService', () => {
     );
 
     const input = fake.provider.createPix.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(input).not.toHaveProperty('provider');
+    expect(input).toHaveProperty('provider', 'MOCK');
   });
 
   it('persists a grouped PIX when the provider result has a normalized numeric transaction ID', async () => {
@@ -6002,13 +6002,26 @@ describe('FinanceService', () => {
       qrCodeData: 'qr-code-data',
       expiresAt: new Date('2026-10-10T00:30:00.000Z'),
     } as never);
-    fake.tx.paymentIntent.update = vi.fn(() => {
-      throw new Prisma.PrismaClientValidationError(
-        'Argument providerTransactionId: Expected String or Null, provided Int.',
-        { clientVersion: 'test' },
-      );
-    });
-    fake.prisma.paymentIntent.update = fake.tx.paymentIntent.update;
+    const originalUpdateMany = fake.tx.paymentIntent.updateMany;
+    fake.tx.paymentIntent.updateMany = vi.fn(
+      (args: {
+        where: {
+          id?: string | { not: string };
+          receivableId?: string;
+          status?: { in?: string[]; not?: string };
+        };
+        data: Record<string, unknown>;
+      }) => {
+        if ('providerTransactionId' in args.data) {
+          throw new Prisma.PrismaClientValidationError(
+            'Argument providerTransactionId: Expected String or Null, provided Int.',
+            { clientVersion: 'test' },
+          );
+        }
+        return originalUpdateMany(args);
+      },
+    );
+    fake.prisma.paymentIntent.updateMany = fake.tx.paymentIntent.updateMany;
     const service = new FinanceService(
       fake.prisma as never,
       fake.provider,
@@ -6906,13 +6919,20 @@ describe('FinanceService', () => {
     );
 
     const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
-    const originalUpdate = fake.prisma.paymentIntent.update;
-    let updateCalls = 0;
-    fake.prisma.paymentIntent.update = vi.fn(
-      (args: { where: { id: string }; data: Record<string, unknown> }) => {
-        updateCalls += 1;
-        if (updateCalls === 2) throw new Error('forced local persistence failure');
-        return originalUpdate(args);
+    const originalUpdateMany = fake.prisma.paymentIntent.updateMany;
+    fake.prisma.paymentIntent.updateMany = vi.fn(
+      (args: {
+        where: {
+          id?: string | { not: string };
+          receivableId?: string;
+          status?: { in?: string[]; not?: string };
+        };
+        data: Record<string, unknown>;
+      }) => {
+        if ('providerTransactionId' in args.data) {
+          throw new Error('forced local persistence failure');
+        }
+        return originalUpdateMany(args);
       },
     );
 

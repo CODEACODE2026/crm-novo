@@ -16098,7 +16098,14 @@ function pixProviderSelectionLabel(
     : paymentProviderDisplay(provider);
 }
 
-function paymentIntentStatusLabel(status: PaymentIntentStatus) {
+function paymentIntentStatusLabel(
+  status: PaymentIntentStatus,
+  remoteState?: PaymentIntent['remoteState'],
+) {
+  if (remoteState === 'UNCERTAIN') return 'Resultado externo incerto';
+  if (remoteState === 'RESERVED' || remoteState === 'DISPATCHING') {
+    return 'Confirmação pendente';
+  }
   const labels: Record<PaymentIntentStatus, string> = {
     CREATED: 'Criado',
     WAITING_PAYMENT: 'Aguardando pagamento',
@@ -16137,7 +16144,16 @@ function paymentIntentStatusTone(status: PaymentIntentStatus) {
   return 'info';
 }
 
-function paymentIntentStatusSummary(status: PaymentIntentStatus) {
+function paymentIntentStatusSummary(
+  status: PaymentIntentStatus,
+  remoteState?: PaymentIntent['remoteState'],
+) {
+  if (remoteState === 'UNCERTAIN') {
+    return 'O provider pode ter criado a cobrança. Não gere outra; faça a recuperação segura.';
+  }
+  if (remoteState === 'RESERVED' || remoteState === 'DISPATCHING') {
+    return 'A criação externa ainda não foi confirmada. Este PIX não está disponível para uso.';
+  }
   const summaries: Record<PaymentIntentStatus, string> = {
     CREATED: 'PIX criado. Aguarde o processamento antes de orientar o cliente.',
     WAITING_PAYMENT: 'PIX disponível para pagamento.',
@@ -19015,7 +19031,7 @@ function ManualPixChargeContent({
       {pixIntent ? (
         <section className="pix-panel manual-pix-result manual-pix-full">
           <div className="pix-status-row">
-            <strong>{paymentIntentStatusLabel(pixIntent.status)}</strong>
+            <strong>{paymentIntentStatusLabel(pixIntent.status, pixIntent.remoteState)}</strong>
             <span>{paymentProviderDisplay(pixIntent.provider)}</span>
           </div>
           <dl className="detail-list compact-detail-list pix-current-details">
@@ -20436,12 +20452,14 @@ function PixReceivableModal({
                 className={`pix-status-badge tone-${paymentIntentStatusTone(activeIntent.status)}`}
               >
                 <ActiveStatusIcon aria-hidden="true" size={15} />
-                {paymentIntentStatusLabel(activeIntent.status)}
+                {paymentIntentStatusLabel(activeIntent.status, activeIntent.remoteState)}
               </span>
               <strong>
-                {isPaidPix ? 'Pagamento confirmado' : paymentIntentStatusLabel(activeIntent.status)}
+                {isPaidPix
+                  ? 'Pagamento confirmado'
+                  : paymentIntentStatusLabel(activeIntent.status, activeIntent.remoteState)}
               </strong>
-              <p>{paymentIntentStatusSummary(activeIntent.status)}</p>
+              <p>{paymentIntentStatusSummary(activeIntent.status, activeIntent.remoteState)}</p>
               <div className="pix-amount-row">
                 <span>Valor</span>
                 <strong>{formatCurrency(activeIntent.amount ?? receivable.amount)}</strong>

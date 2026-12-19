@@ -81,8 +81,13 @@ const prisma = {
   paymentIntent: {
     findFirst: vi.fn(),
     findUnique: vi.fn(),
+    findUniqueOrThrow: vi.fn(),
     create: vi.fn(),
     update: vi.fn(),
+    updateMany: vi.fn(),
+  },
+  paymentIntentRemoteEvent: {
+    create: vi.fn(),
   },
   clientEvent: {
     create: vi.fn(),
@@ -229,8 +234,9 @@ function mockReceivable() {
 }
 
 function mockCreatedIntent() {
-  prisma.paymentIntent.create.mockImplementation(({ data }) =>
-    Promise.resolve({
+  let currentIntent: Record<string, unknown> | null = null;
+  prisma.paymentIntent.create.mockImplementation(({ data }) => {
+    currentIntent = {
       id: 'payment-intent-1',
       receivableId: data.receivableId,
       paymentGroupId: null,
@@ -250,21 +256,18 @@ function mockCreatedIntent() {
       failureMessage: null,
       createdAt: fixedNow,
       updatedAt: fixedNow,
-    }),
-  );
-  prisma.paymentIntent.update.mockImplementation(({ data }) =>
-    Promise.resolve({
-      id: 'payment-intent-1',
-      receivableId: 'receivable-1',
-      paymentGroupId: null,
-      paidAt: null,
-      failureCode: null,
-      failureMessage: null,
-      createdAt: fixedNow,
-      updatedAt: fixedNow,
-      ...data,
-    }),
-  );
+    };
+    return Promise.resolve(currentIntent);
+  });
+  prisma.paymentIntent.update.mockImplementation(({ data }) => {
+    currentIntent = { ...currentIntent, ...data, updatedAt: fixedNow };
+    return Promise.resolve(currentIntent);
+  });
+  prisma.paymentIntent.updateMany.mockImplementation(({ data }) => {
+    currentIntent = { ...currentIntent, ...data, updatedAt: fixedNow };
+    return Promise.resolve({ count: 1 });
+  });
+  prisma.paymentIntent.findUniqueOrThrow.mockImplementation(() => Promise.resolve(currentIntent));
 }
 
 describe('Payment provider DI pipeline', () => {
@@ -380,6 +383,32 @@ describe('Payment provider DI pipeline', () => {
       payer_phone: '5544999999999',
       notification_url: 'https://crm.example.test/payment-webhooks/fastflow',
     });
+  });
+
+  it('uses the credential identity reserved before a concurrent provider configuration change', async () => {
+    app = await NestFactory.createApplicationContext(PaymentProviderDiTestModule, {
+      logger: false,
+    });
+    const provider = app.get(FastFlowPaymentProvider);
+
+    await provider.createPix({
+      ...pixInput(),
+      credentialAccess: {
+        provider: 'FASTFLOW',
+        token: 'reserved-fastflow-token',
+        credentialId: '11111111-1111-4111-8111-111111111111',
+        environment: 'PRODUCTION',
+        credentialFingerprint: 'sha256:reserved-fastflow-token',
+        accountIdHash: null,
+        proofExpiresAt: null,
+      },
+    });
+
+    expect(apiClient.createTransaction).toHaveBeenCalledWith(
+      'reserved-fastflow-token',
+      expect.any(Object),
+    );
+    expect(prisma.paymentProviderCredential.findFirst).not.toHaveBeenCalled();
   });
 
   it('normalizes numeric FastFlow transaction IDs to the internal string contract', async () => {
@@ -659,7 +688,7 @@ describe('Payment provider DI pipeline', () => {
     });
 
     expect(apiClient.createTransaction).toHaveBeenCalledTimes(1);
-    expect(prisma.paymentIntent.update).toHaveBeenCalledWith(
+    expect(prisma.paymentIntent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           provider: 'FASTFLOW',
@@ -694,7 +723,7 @@ describe('Payment provider DI pipeline', () => {
       status: 'WAITING_PAYMENT',
       amount: '30.00',
     });
-    expect(prisma.paymentIntent.update).toHaveBeenCalledWith(
+    expect(prisma.paymentIntent.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({
           providerTransactionId: '75148',

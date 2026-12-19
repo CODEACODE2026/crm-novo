@@ -19,7 +19,12 @@ abstract class BaseFastDepixPaymentProvider implements PaymentProvider {
 
   async createPix(input: CreatePixInput): Promise<PaymentProviderPix> {
     this.ensureWithinProviderLimit(input.amount);
-    const token = await this.credentials.getActiveToken(this.providerCode);
+    const reservedAccess = input.credentialAccess;
+    if (reservedAccess && reservedAccess.provider !== this.providerCode) {
+      throw new BadRequestException('Identidade reservada pertence a outro provider PIX.');
+    }
+    const token =
+      reservedAccess?.token ?? (await this.credentials.getActiveToken(this.providerCode));
 
     if (!token) {
       throw new NotFoundException('Credencial de pagamento nao configurada.');
@@ -49,6 +54,11 @@ abstract class BaseFastDepixPaymentProvider implements PaymentProvider {
       pixCopyPaste,
       qrCodeData: response.qr_code ?? null,
       expiresAt: this.parseExpiration(response, input.expiresAt) ?? input.expiresAt,
+      ...(reservedAccess?.environment ? { providerEnvironment: reservedAccess.environment } : {}),
+      providerCredentialId: reservedAccess?.credentialId ?? null,
+      providerCredentialFingerprint: reservedAccess?.credentialFingerprint ?? null,
+      providerAccountIdHash: reservedAccess?.accountIdHash ?? null,
+      environmentProofExpiresAt: reservedAccess?.proofExpiresAt ?? null,
     };
   }
 

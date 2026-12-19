@@ -41,6 +41,10 @@ function currentPix(receivable: Receivable) {
 function pixState(receivable: Receivable) {
   const intent = receivable.activePix ?? receivable.paymentIntents?.[0] ?? null;
   if (!intent) return 'PIX não gerado';
+  if (intent.remoteState === 'UNCERTAIN') return 'PIX com resultado externo incerto';
+  if (intent.remoteState === 'RESERVED' || intent.remoteState === 'DISPATCHING') {
+    return 'PIX aguardando confirmação externa';
+  }
   if (intent.status === 'PAID') return 'PIX pago';
   if (intent.expiresAt && new Date(intent.expiresAt).getTime() <= Date.now()) return 'PIX expirado';
   if (intent.status === 'WAITING_PAYMENT' && intent.pixCopyPaste) return 'PIX válido';

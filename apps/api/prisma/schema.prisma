@@ -204,6 +204,13 @@ enum PaymentIntentStatus {
   REFUNDED
 }
 
+enum PaymentIntentRemoteState {
+  RESERVED
+  DISPATCHING
+  UNCERTAIN
+  CONFIRMED
+}
+
 enum PaymentWebhookDeliveryStatus {
   RECEIVED
   PROCESSING
@@ -1438,6 +1445,12 @@ model PaymentIntent {
   lastSyncAt                    DateTime?
   failureCode                   String?
   failureMessage                String?
+  remoteState                   PaymentIntentRemoteState?
+  remoteAttemptedAt             DateTime?
+  remoteUncertainAt             DateTime?
+  remoteConfirmedAt             DateTime?
+  remoteLastErrorCode           String?
+  remoteLastErrorMessage        String?
   createdAt                     DateTime                    @default(now())
   updatedAt                     DateTime                    @updatedAt
   receivable                    Receivable?                 @relation(fields: [receivableId], references: [id], onDelete: Restrict)
@@ -1446,6 +1459,7 @@ model PaymentIntent {
   webhookDeliveries             PaymentWebhookDelivery[]
   receivableAuditEvents         ReceivableAuditEvent[]
   providerCredential            PaymentProviderCredential?  @relation(fields: [providerCredentialId], references: [id], onDelete: Restrict)
+  remoteEvents                  PaymentIntentRemoteEvent[]
 
   @@unique([provider, providerTransactionId])
   @@index([receivableId])
@@ -1455,6 +1469,20 @@ model PaymentIntent {
   @@index([status])
   @@index([expiresAt])
   @@map("payment_intents")
+}
+
+model PaymentIntentRemoteEvent {
+  id              String              @id @default(uuid()) @db.Uuid
+  paymentIntentId String              @db.Uuid
+  type            String
+  provider        PaymentProviderCode
+  metadata        Json?
+  createdAt       DateTime            @default(now())
+  paymentIntent   PaymentIntent       @relation(fields: [paymentIntentId], references: [id], onDelete: Restrict)
+
+  @@index([paymentIntentId, createdAt])
+  @@index([type, createdAt])
+  @@map("payment_intent_remote_events")
 }
 
 model PaymentWebhookDelivery {
@@ -1542,6 +1570,7 @@ model PaymentProviderCredential {
   environmentProofCredentialFingerprint String?
   environmentProofVerifiedAt            DateTime?
   environmentProofExpiresAt             DateTime?
+  providerAccountIdHash                 String?
   companyId                             String?                     @db.Uuid
   createdAt                             DateTime                    @default(now())
   updatedAt                             DateTime                    @updatedAt

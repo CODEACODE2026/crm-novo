@@ -8,12 +8,13 @@ export const CLIENT_REFERRAL_SEARCH_DEBOUNCE_MS = 300;
 
 interface ClientReferralSelectProps {
   value: string;
-  onChange: (clientId: string) => void;
+  onChange: (clientId: string, option?: ClientOption | null) => void;
   allowEmpty?: boolean;
   emptyLabel?: string;
   initialOption?: ClientOption | null;
   label?: string;
   placeholder?: string;
+  excludedClientId?: string;
 }
 
 export function ClientReferralSelect({
@@ -24,6 +25,7 @@ export function ClientReferralSelect({
   initialOption = null,
   label = 'Indicado por',
   placeholder = 'Pesquisar cliente',
+  excludedClientId,
 }: ClientReferralSelectProps) {
   const [search, setSearch] = useState('');
   const [options, setOptions] = useState<ClientOption[]>([]);
@@ -61,7 +63,7 @@ export function ClientReferralSelect({
       listClientOptions,
       (items) => {
         if (requestIdRef.current === requestId) {
-          setOptions(items);
+          setOptions(items.filter((item) => item.id !== excludedClientId));
         }
       },
       () => {
@@ -70,7 +72,7 @@ export function ClientReferralSelect({
         }
       },
     );
-  }, [search]);
+  }, [excludedClientId, search]);
 
   function selectOption(option: ClientOption | null) {
     const nextState = resolveReferralSelection(option);
@@ -79,7 +81,7 @@ export function ClientReferralSelect({
     setSearch(nextState.search);
     setOptions(nextState.options);
     setOpen(nextState.open);
-    onChange(nextState.value);
+    onChange(nextState.value, option);
   }
 
   return (

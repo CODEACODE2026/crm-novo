@@ -50,6 +50,7 @@ enum ClientEventType {
   REFERRAL_QUALIFIED
   REFERRAL_REWARD_APPLIED
   REFERRAL_CANCELED
+  REFERRAL_DELETED
 }
 
 enum ReferralStatus {
@@ -76,6 +77,25 @@ enum ReferralHistoryAction {
   UPDATED
   CANCELED
   REWARD_APPLIED
+  DELETED
+  QUALIFICATION_TRANSFERRED
+}
+
+enum ReferralContingencyEventType {
+  CREATE_PENDING
+  QUALIFY_AFTER_INITIAL_ACTIVATION
+  CANCEL_BEFORE_PAYMENT
+}
+
+enum ReferralContingencyEventStatus {
+  PENDING
+  APPLIED
+}
+
+enum ReferralRuntimeState {
+  CONTINGENCY
+  REPLAYING
+  NORMAL
 }
 
 enum ReceivableStatus {
@@ -369,6 +389,7 @@ model User {
   createdTransactions                   FinancialTransaction[]                     @relation("FinancialTransactionCreatedBy")
   createdReferrals                      Referral[]                                 @relation("ReferralCreatedBy")
   canceledReferrals                     Referral[]                                 @relation("ReferralCanceledBy")
+  deletedReferrals                      Referral[]                                 @relation("ReferralDeletedBy")
   referralHistoryEntries                ReferralHistory[]                          @relation("ReferralHistoryActor")
   createdPaymentGroups                  PaymentGroup[]                             @relation("PaymentGroupCreatedBy")
   receivableAuditEvents                 ReceivableAuditEvent[]                     @relation("ReceivableAuditEventActor")
@@ -1580,7 +1601,7 @@ model FinancialTransaction {
 model Referral {
   id                        String             @id @default(uuid()) @db.Uuid
   referredClientId          String             @db.Uuid
-  referredClientReferenceId String?            @unique @db.Uuid
+  referredClientReferenceId String?            @db.Uuid
   referrerClientId          String             @db.Uuid
   status                    ReferralStatus     @default(PENDING)
   rewardType                ReferralRewardType @default(FREE_MONTH)
@@ -1597,6 +1618,10 @@ model Referral {
   qualificationReceivableId String?            @unique @db.Uuid
   createdByUserId           String?            @db.Uuid
   canceledByUserId          String?            @db.Uuid
+  deletedAt                 DateTime?
+  deletionReason            String?
+  deletedByUserId           String?            @db.Uuid
+  supersedesReferralId      String?            @unique @db.Uuid
   createdAt                 DateTime           @default(now())
   updatedAt                 DateTime           @updatedAt
   referredClient            Client             @relation("ReferralReferredClient", fields: [referredClientId], references: [id], onDelete: Restrict)
@@ -1606,6 +1631,9 @@ model Referral {
   qualificationReceivable   Receivable?        @relation("ReferralQualificationReceivable", fields: [qualificationReceivableId], references: [id], onDelete: SetNull)
   createdBy                 User?              @relation("ReferralCreatedBy", fields: [createdByUserId], references: [id], onDelete: SetNull)
   canceledBy                User?              @relation("ReferralCanceledBy", fields: [canceledByUserId], references: [id], onDelete: SetNull)
+  deletedBy                 User?              @relation("ReferralDeletedBy", fields: [deletedByUserId], references: [id], onDelete: SetNull)
+  supersedesReferral        Referral?          @relation("ReferralSupersession", fields: [supersedesReferralId], references: [id], onDelete: Restrict)
+  supersededByReferral      Referral?          @relation("ReferralSupersession")
   history                   ReferralHistory[]
 
   @@index([referrerClientId])
@@ -1615,6 +1643,8 @@ model Referral {
   @@index([origin])
   @@index([rewardClientReferenceId])
   @@index([canceledByUserId])
+  @@index([deletedByUserId])
+  @@index([deletedAt])
   @@index([createdAt])
   @@index([qualifiedAt])
   @@index([appliedAt])
@@ -1637,6 +1667,37 @@ model ReferralHistory {
   @@index([actorUserId])
   @@index([action])
   @@map("referral_history")
+}
+
+model ReferralContingencyEvent {
+  id               String                         @id @default(uuid()) @db.Uuid
+  sequence         BigInt                         @unique @default(autoincrement())
+  idempotencyKey   String                         @unique
+  type             ReferralContingencyEventType
+  status           ReferralContingencyEventStatus @default(PENDING)
+  payload          Json
+  attempts         Int                            @default(0)
+  lastError        String?
+  resultReferralId String?                        @db.Uuid
+  occurredAt       DateTime                       @default(now())
+  processedAt      DateTime?
+  createdAt        DateTime                       @default(now())
+  updatedAt        DateTime                       @updatedAt
+
+  @@index([status, sequence])
+  @@index([type, status])
+  @@map("referral_contingency_events")
+}
+
+model ReferralRuntimeControl {
+  id                     String               @id
+  state                  ReferralRuntimeState @default(NORMAL)
+  contingencyActivatedAt DateTime?
+  replayStartedAt        DateTime?
+  normalActivatedAt      DateTime?            @default(now())
+  updatedAt              DateTime             @updatedAt
+
+  @@map("referral_runtime_control")
 }
 
 model ClientStatusHistory {

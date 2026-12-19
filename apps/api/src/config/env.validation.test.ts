@@ -19,6 +19,21 @@ function productionEnv(overrides: Record<string, string | undefined> = {}) {
 }
 
 describe('validateEnv', () => {
+  it.each(['NORMAL', 'SCHEMA67_CONTINGENCY_READ_ONLY'])(
+    'accepts REFERRAL_RUNTIME_MODE=%s',
+    (value) => {
+      expect(validateEnv({ REFERRAL_RUNTIME_MODE: value })).toMatchObject({
+        REFERRAL_RUNTIME_MODE: value,
+      });
+    },
+  );
+
+  it('rejects an unknown referral runtime mode', () => {
+    expect(() => validateEnv({ REFERRAL_RUNTIME_MODE: 'LEGACY' })).toThrow(
+      'REFERRAL_RUNTIME_MODE deve ser um de: NORMAL, SCHEMA67_CONTINGENCY_READ_ONLY.',
+    );
+  });
+
   it('defaults the international phone feature to disabled when absent', () => {
     expect(validateEnv({ NODE_ENV: 'test' }).PHONE_INTERNATIONAL_ENABLED).toBeUndefined();
   });

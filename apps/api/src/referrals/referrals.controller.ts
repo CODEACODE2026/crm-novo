@@ -17,6 +17,7 @@ import { AdminGuard } from '../auth/admin.guard';
 import { ApplyReferralRewardDto } from './dto/apply-referral-reward.dto';
 import { CancelReferralDto } from './dto/cancel-referral.dto';
 import { CreateReferralDto } from './dto/create-referral.dto';
+import { DeleteReferralDto } from './dto/delete-referral.dto';
 import { ListReferralsDto } from './dto/list-referrals.dto';
 import { UpdateReferralDto } from './dto/update-referral.dto';
 import { ReferralsService } from './referrals.service';
@@ -36,6 +37,11 @@ export class ReferralsController {
   @Get('summary')
   summary(@Query() query: ListReferralsDto) {
     return this.referralsService.summary(query);
+  }
+
+  @Get(':id/reward-options')
+  rewardOptions(@Param('id') id: string) {
+    return this.referralsService.rewardOptions(id);
   }
 
   @Get(':id')
@@ -73,5 +79,14 @@ export class ReferralsController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.referralsService.cancel(id, dto, request.user.id);
+  }
+
+  @Post(':id/delete')
+  delete(
+    @Param('id') id: string,
+    @Body() dto: DeleteReferralDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.referralsService.delete(id, dto, request.user.id);
   }
 }

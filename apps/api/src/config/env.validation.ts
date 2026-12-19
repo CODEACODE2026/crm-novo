@@ -44,6 +44,10 @@ export function validateEnv(config: EnvConfig) {
   );
   validateOptionalBooleanFlag(config, 'MERCADO_PAGO_ENABLED');
   validateOptionalBooleanFlag(config, 'MERCADO_PAGO_SANDBOX_APRO_ENABLED');
+  validateOptionalEnum(config, 'REFERRAL_RUNTIME_MODE', [
+    'NORMAL',
+    'SCHEMA67_CONTINGENCY_READ_ONLY',
+  ]);
   validateOptionalCountryAllowlist(config, 'PHONE_INTERNATIONAL_BILLING_COUNTRIES');
   validateOptionalEnum(config, 'MERCADO_PAGO_ENVIRONMENT', ['TEST', 'PRODUCTION']);
   validateOptionalPositiveInteger(config, 'MERCADO_PAGO_HTTP_TIMEOUT_MS');

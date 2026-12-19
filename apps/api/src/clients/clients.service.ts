@@ -62,10 +62,12 @@ type ClientWithRelations = Prisma.ClientGetPayload<{
       };
     };
     referralsReceived: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClientReference: true; referrerClient: true };
     };
     referralsMade: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClient: true; referredClientReference: true };
     };
@@ -85,10 +87,12 @@ type ClientDetailWithRelations = Prisma.ClientGetPayload<{
       };
     };
     referralsReceived: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClientReference: true; referrerClient: true };
     };
     referralsMade: {
+      where: { deletedAt: null };
       orderBy: { createdAt: 'desc' };
       include: { referredClient: true; referredClientReference: true };
     };
@@ -205,10 +209,12 @@ export class ClientsService {
             },
           },
           referralsReceived: {
+            where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             include: { referredClientReference: true, referrerClient: true },
           },
           referralsMade: {
+            where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             include: { referredClient: true, referredClientReference: true },
           },
@@ -285,10 +291,12 @@ export class ClientsService {
           },
         },
         referralsReceived: {
+          where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
           include: { referredClientReference: true, referrerClient: true },
         },
         referralsMade: {
+          where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
           include: { referredClient: true, referredClientReference: true },
         },
@@ -341,6 +349,7 @@ export class ClientsService {
 
     try {
       const client = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService.lockOperationalFence?.(tx);
         const created = await tx.client.create({
           data: {
             name: dto.name.trim(),
@@ -516,6 +525,7 @@ export class ClientsService {
 
     try {
       const reference = await this.prisma.$transaction(async (tx) => {
+        await this.referralsService.lockOperationalFence?.(tx);
         let created = await tx.clientReference.create({
           data: {
             clientId,
@@ -728,6 +738,7 @@ export class ClientsService {
 
     const changedAt = new Date();
     await this.prisma.$transaction(async (tx) => {
+      await this.referralsService.lockOperationalFence?.(tx);
       await tx.clientReference.update({
         where: { id },
         data: {
@@ -748,7 +759,7 @@ export class ClientsService {
             : {}),
         },
       });
-      await tx.clientStatusHistory.create({
+      const statusHistory = await tx.clientStatusHistory.create({
         data: {
           clientId: reference.clientId,
           clientReferenceId: id,
@@ -801,6 +812,7 @@ export class ClientsService {
           reference.id,
           reason,
           actorUserId,
+          statusHistory.id,
         );
       }
     });

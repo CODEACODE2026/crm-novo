@@ -157,7 +157,9 @@ export class DashboardService {
       this.prisma.recoveryCampaign.count({ where: { status: 'ATIVA' } }),
       this.prisma.messageDispatch.count({ where: { origin: 'RECOVERY', status: 'FAILED' } }),
       this.prisma.whatsAppPendingContact.count({ where: { status: 'PENDENTE' } }),
-      this.prisma.referral.count({ where: { status: 'QUALIFIED', appliedAt: null } }),
+      this.prisma.referral.count({
+        where: { status: 'QUALIFIED', appliedAt: null, deletedAt: null },
+      }),
     ]);
 
     const entriesTotal = this.decimalToNumber(entries._sum.amount);

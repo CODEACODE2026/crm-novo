@@ -244,6 +244,7 @@ import {
   applyReferralReward,
   cancelRecoveryCampaign,
   cancelReferral,
+  deleteReferral,
   getBillingAutomationSettings,
   getBillingDispatch,
   getBillingDispatchSummary,
@@ -253,6 +254,7 @@ import {
   getRecoverySummary,
   getRecoveryAutomationSettings,
   getReferral,
+  getReferralRewardOptions,
   getReferralSummary,
   listBillingDispatches,
   listMessageTemplates,
@@ -349,6 +351,7 @@ import {
   type RecoverySummary,
   type Referral,
   type ReferralRewardType,
+  type ReferralRewardOptions,
   type ReferralStatus,
   type ReferralSummary,
   type WhatsAppConnection,
@@ -4397,6 +4400,8 @@ function ReferralsView({ clients }: { clients: Client[] }) {
   const [detailLoading, setDetailLoading] = useState(false);
   const [canceling, setCanceling] = useState<Referral | null>(null);
   const [cancelReason, setCancelReason] = useState('');
+  const [deleting, setDeleting] = useState<Referral | null>(null);
+  const [deletionReason, setDeletionReason] = useState('');
   const [rewardClientReferenceId, setRewardClientReferenceId] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
@@ -4506,6 +4511,32 @@ function ReferralsView({ clients }: { clients: Client[] }) {
       await loadReferrals();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Não foi possível cancelar a indicação.');
+    } finally {
+      referralMutationRef.current = null;
+      setReferralMutation(null);
+    }
+  }
+
+  async function deleteCurrentReferral(referral: Referral) {
+    const reason = deletionReason.trim();
+    if (reason.length < 3) {
+      setError('Informe um motivo de exclusão com ao menos 3 caracteres.');
+      return;
+    }
+
+    const mutationKey = `delete:${referral.id}`;
+    if (referralMutationRef.current) return;
+    referralMutationRef.current = mutationKey;
+    setReferralMutation(mutationKey);
+    setError('');
+
+    try {
+      await deleteReferral(referral.id, reason, referral.updatedAt);
+      setDeleting(null);
+      setDeletionReason('');
+      await loadReferrals();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível excluir a indicação.');
     } finally {
       referralMutationRef.current = null;
       setReferralMutation(null);
@@ -4736,7 +4767,7 @@ function ReferralsView({ clients }: { clients: Client[] }) {
                           Aplicar benefício
                         </Button>
                       ) : null}
-                      {referral.status !== 'REWARDED' && referral.status !== 'CANCELED' ? (
+                      {referral.status !== 'REWARDED' ? (
                         <ActionMenu
                           items={[
                             ...(referral.status === 'PENDING'
@@ -4751,13 +4782,26 @@ function ReferralsView({ clients }: { clients: Client[] }) {
                                   },
                                 ]
                               : []),
+                            ...(referral.status !== 'CANCELED'
+                              ? [
+                                  {
+                                    danger: true,
+                                    icon: XCircle,
+                                    label: 'Cancelar',
+                                    onSelect: () => {
+                                      setCancelReason('');
+                                      setCanceling(referral);
+                                    },
+                                  },
+                                ]
+                              : []),
                             {
                               danger: true,
-                              icon: XCircle,
-                              label: 'Cancelar',
+                              icon: Trash2,
+                              label: 'Excluir indicação',
                               onSelect: () => {
-                                setCancelReason('');
-                                setCanceling(referral);
+                                setDeletionReason('');
+                                setDeleting(referral);
                               },
                             },
                           ]}
@@ -4799,7 +4843,6 @@ function ReferralsView({ clients }: { clients: Client[] }) {
       ) : null}
       {confirming ? (
         <ReferralRewardModal
-          clients={clients}
           referral={confirming}
           rewardClientReferenceId={rewardClientReferenceId}
           saving={referralMutation === `apply:${confirming.id}`}
@@ -4851,6 +4894,64 @@ function ReferralsView({ clients }: { clients: Client[] }) {
                   {referralMutation === `cancel:${canceling.id}`
                     ? 'Cancelando...'
                     : 'Confirmar cancelamento'}
+                </Button>
+              </div>
+            </div>
+          </section>
+        </div>
+      ) : null}
+      {deleting ? (
+        <div className="modal-backdrop" role="presentation">
+          <section className="modal referral-cancel-modal" aria-labelledby="referral-delete-title">
+            <header className="modal-header modal-header-with-icon">
+              <span className="modal-icon danger" aria-hidden="true">
+                <Trash2 size={16} />
+              </span>
+              <div>
+                <span className="metric-label">Exclusão auditável</span>
+                <h2 id="referral-delete-title">Excluir indicação incorreta</h2>
+                <p>A indicação sairá do fluxo operacional, mas seu histórico será preservado.</p>
+              </div>
+              <IconButton
+                icon={X}
+                label="Fechar exclusão da indicação"
+                disabled={referralMutation === `delete:${deleting.id}`}
+                onClick={() => setDeleting(null)}
+              />
+            </header>
+            <div className="notice warning">
+              <strong>{deleting.referredClient.name}</strong>
+              <span>
+                Benefícios já aplicados nunca podem ser excluídos. Uma nova indicação poderá ser
+                cadastrada para esta referência após a exclusão.
+              </span>
+            </div>
+            <label className="field referral-cancel-reason">
+              <span>Motivo da exclusão</span>
+              <textarea
+                value={deletionReason}
+                onChange={(event) => setDeletionReason(event.target.value)}
+              />
+            </label>
+            <div className="form-actions">
+              <div className="button-row">
+                <Button
+                  disabled={referralMutation === `delete:${deleting.id}`}
+                  onClick={() => setDeleting(null)}
+                >
+                  Voltar
+                </Button>
+                <Button
+                  disabled={
+                    referralMutation === `delete:${deleting.id}` || deletionReason.trim().length < 3
+                  }
+                  icon={Trash2}
+                  variant="danger"
+                  onClick={() => void deleteCurrentReferral(deleting)}
+                >
+                  {referralMutation === `delete:${deleting.id}`
+                    ? 'Excluindo...'
+                    : 'Confirmar exclusão'}
                 </Button>
               </div>
             </div>
@@ -4916,6 +5017,10 @@ function ReferralManagementModal({
     () => (referral ? referralClientOption(referral.referrerClient) : null),
     [referral],
   );
+  const [selectedReferrerOption, setSelectedReferrerOption] = useState<ClientOption | null>(
+    referrerOption,
+  );
+  const [selectedReferredOption, setSelectedReferredOption] = useState<ClientOption | null>(null);
 
   useEffect(() => {
     if (mode !== 'create' || !referredClientId) {
@@ -5035,8 +5140,12 @@ function ReferralManagementModal({
                 initialOption={referrerOption}
                 label="Cliente indicador"
                 placeholder="Pesquisar indicador"
+                {...(referredClientId ? { excludedClientId: referredClientId } : {})}
                 value={referrerClientId}
-                onChange={setReferrerClientId}
+                onChange={(clientId, option) => {
+                  setReferrerClientId(clientId);
+                  setSelectedReferrerOption(option ?? null);
+                }}
               />
             </div>
 
@@ -5048,9 +5157,11 @@ function ReferralManagementModal({
                   emptyLabel="Selecione o indicado"
                   label="Cliente indicado"
                   placeholder="Pesquisar indicado"
+                  {...(referrerClientId ? { excludedClientId: referrerClientId } : {})}
                   value={referredClientId}
-                  onChange={(clientId) => {
+                  onChange={(clientId, option) => {
                     setReferredClientId(clientId);
+                    setSelectedReferredOption(option ?? null);
                     setReferredClientReferenceId('');
                   }}
                 />
@@ -5137,6 +5248,23 @@ function ReferralManagementModal({
               </label>
             ) : null}
           </div>
+
+          {mode === 'create' && referredClientId && referrerClientId ? (
+            <div className="notice referral-management-review">
+              <strong>Revisão da indicação</strong>
+              <span>
+                {selectedReferrerOption?.name ?? 'Indicador selecionado'} indicou{' '}
+                {selectedReferredOption?.name ?? 'cliente selecionado'}.
+              </span>
+              <span>
+                Referência:{' '}
+                {referredClientReferences.find(
+                  (reference) => reference.id === referredClientReferenceId,
+                )?.reference ?? 'selecione uma referência'}
+                {' · '}Benefício: {referralRewardTypeLabel(rewardType)}
+              </span>
+            </div>
+          ) : null}
 
           {validationError || serverError ? (
             <div className="notice danger">{validationError || serverError}</div>
@@ -5343,6 +5471,8 @@ function referralHistoryActionLabel(action: NonNullable<Referral['history']>[num
     UPDATED: 'Dados alterados',
     REWARD_APPLIED: 'Benefício aplicado',
     CANCELED: 'Indicação cancelada',
+    DELETED: 'Indicação excluída do fluxo operacional',
+    QUALIFICATION_TRANSFERRED: 'Qualificação transferida de forma auditável',
   }[action];
 }
 
@@ -5423,7 +5553,6 @@ type ReferralProgressStep = {
 };
 
 function ReferralRewardModal({
-  clients,
   onApply,
   onChangeReference,
   onClose,
@@ -5431,7 +5560,6 @@ function ReferralRewardModal({
   rewardClientReferenceId,
   saving,
 }: {
-  clients: Client[];
   onApply: () => void;
   onChangeReference: (id: string) => void;
   onClose: () => void;
@@ -5439,9 +5567,38 @@ function ReferralRewardModal({
   rewardClientReferenceId: string;
   saving: boolean;
 }) {
-  const referrer = clients.find((client) => client.id === referral.referrerClientId);
-  const eligibleReferences =
-    referrer?.references?.filter((reference) => reference.status !== 'CANCELADO') ?? [];
+  const [options, setOptions] = useState<ReferralRewardOptions | null>(null);
+  const [optionsLoading, setOptionsLoading] = useState(referral.rewardType === 'FREE_MONTH');
+  const [optionsError, setOptionsError] = useState('');
+
+  useEffect(() => {
+    if (referral.rewardType !== 'FREE_MONTH') return;
+
+    let active = true;
+    setOptionsLoading(true);
+    setOptionsError('');
+    void getReferralRewardOptions(referral.id)
+      .then((result) => {
+        if (active) setOptions(result);
+      })
+      .catch((error: unknown) => {
+        if (!active) return;
+        setOptionsError(
+          error instanceof Error
+            ? error.message
+            : 'Não foi possível carregar as referências elegíveis.',
+        );
+      })
+      .finally(() => {
+        if (active) setOptionsLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [referral.id, referral.rewardType]);
+
+  const eligibleReferences = options?.references ?? [];
   const selectedReference = eligibleReferences.find(
     (reference) => reference.id === rewardClientReferenceId,
   );
@@ -5449,7 +5606,7 @@ function ReferralRewardModal({
   const canApplyFreeMonthReward =
     Boolean(rewardClientReferenceId) && Boolean(selectedReference) && Boolean(freeMonthPreview);
   const isApplyDisabled =
-    saving || (referral.rewardType === 'FREE_MONTH' && !canApplyFreeMonthReward);
+    saving || optionsLoading || (referral.rewardType === 'FREE_MONTH' && !canApplyFreeMonthReward);
 
   return (
     <div className="modal-backdrop" role="presentation">
@@ -5495,10 +5652,13 @@ function ReferralRewardModal({
               </p>
               <select
                 required
+                disabled={optionsLoading || Boolean(optionsError) || !options?.eligible}
                 value={rewardClientReferenceId}
                 onChange={(event) => onChangeReference(event.target.value)}
               >
-                <option value="">Selecione uma referência</option>
+                <option value="">
+                  {optionsLoading ? 'Carregando referências...' : 'Selecione uma referência'}
+                </option>
                 {eligibleReferences.map((reference) => (
                   <option key={reference.id} value={reference.id}>
                     {reference.reference} · {reference.plan.name} · próximo vencimento{' '}
@@ -5507,6 +5667,13 @@ function ReferralRewardModal({
                 ))}
               </select>
             </label>
+            {optionsError ? <div className="notice danger">{optionsError}</div> : null}
+            {!optionsLoading && !optionsError && options && !options.eligible ? (
+              <div className="notice warning">
+                <strong>Nenhuma referência elegível</strong>
+                <span>{options.reason}</span>
+              </div>
+            ) : null}
             {selectedReference ? (
               <div className="selected-reward-reference">
                 <span>Referência que receberá o benefício</span>
@@ -5549,7 +5716,7 @@ function ReferralRewardModal({
   );
 }
 
-function buildFreeMonthPreview(reference?: ClientReference) {
+function buildFreeMonthPreview(reference?: Pick<ClientReference, 'dueDate' | 'billingAnchorDay'>) {
   if (!reference) {
     return null;
   }

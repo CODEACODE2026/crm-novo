@@ -89,6 +89,7 @@ function createReferralPrisma() {
     clientId: client.id,
     reference: client.reference,
     planId: client.planId,
+    plan: { id: client.planId, name: 'Plano teste' },
     recurringValue: client.recurringValue,
     dueDate: client.dueDate,
     billingAnchorDay: client.billingAnchorDay,
@@ -99,6 +100,7 @@ function createReferralPrisma() {
     updatedAt: client.updatedAt,
   }));
   const events: Array<Record<string, unknown>> = [];
+  const contingencyEvents: Array<Record<string, unknown>> = [];
   const history: Array<Record<string, unknown>> = [];
   const renewals: Array<Record<string, unknown>> = [];
   const receivables: Array<
@@ -117,13 +119,34 @@ function createReferralPrisma() {
       where,
       data,
     }: {
-      where: { id: string; status?: string; updatedAt?: Date };
+      where: {
+        id: string;
+        status?: string | { in: string[] };
+        updatedAt?: Date;
+        deletedAt?: null;
+        appliedAt?: null;
+        rewardClientReferenceId?: null;
+        appliedPreviousDueDate?: null;
+        appliedNewDueDate?: null;
+        qualificationReceivableId?: string;
+      };
       data: object;
     }) => {
       const referral = referrals.find(
         (item) =>
           item.id === where.id &&
-          (where.status === undefined || item.status === where.status) &&
+          (where.status === undefined ||
+            item.status === where.status ||
+            (typeof where.status !== 'string' &&
+              where.status.in.includes(item.status as string))) &&
+          (where.deletedAt === undefined ||
+            (where.deletedAt === null ? item.deletedAt === null : item.deletedAt !== null)) &&
+          (where.appliedAt !== null || item.appliedAt === null) &&
+          (where.rewardClientReferenceId !== null || item.rewardClientReferenceId === null) &&
+          (where.appliedPreviousDueDate !== null || item.appliedPreviousDueDate === null) &&
+          (where.appliedNewDueDate !== null || item.appliedNewDueDate === null) &&
+          (where.qualificationReceivableId === undefined ||
+            item.qualificationReceivableId === where.qualificationReceivableId) &&
           (where.updatedAt === undefined ||
             (item.updatedAt as Date).getTime() === where.updatedAt.getTime()),
       );
@@ -160,7 +183,8 @@ function createReferralPrisma() {
   });
 
   const tx: MockTx = {
-    $queryRaw: vi.fn().mockResolvedValue([]),
+    $queryRaw: vi.fn().mockResolvedValue([{ state: 'NORMAL' }]),
+    $executeRaw: vi.fn().mockResolvedValue(1),
     client: {
       findUnique: ({ where }: { where: { id: string } }) =>
         Promise.resolve(clients.find((client) => client.id === where.id) ?? null),
@@ -169,6 +193,14 @@ function createReferralPrisma() {
         if (!client) throw new Error('missing client');
         Object.assign(client, data);
         return Promise.resolve(client);
+      },
+    },
+    referralContingencyEvent: {
+      createMany: ({ data }: { data: Record<string, unknown> }) => {
+        if (!contingencyEvents.some((event) => event.idempotencyKey === data.idempotencyKey)) {
+          contingencyEvents.push(data);
+        }
+        return Promise.resolve({ count: 1 });
       },
     },
     clientReference: {
@@ -191,12 +223,18 @@ function createReferralPrisma() {
         Object.assign(reference, data);
         return Promise.resolve(reference);
       },
+      findMany: ({ where }: { where: { clientId: string } }) =>
+        Promise.resolve(
+          clientReferences.filter((reference) => reference.clientId === where.clientId),
+        ),
     },
     referral: {
       create: ({ data }: { data: Record<string, unknown> }) => {
         if (
           referrals.some(
-            (referral) => referral.referredClientReferenceId === data.referredClientReferenceId,
+            (referral) =>
+              referral.referredClientReferenceId === data.referredClientReferenceId &&
+              !referral.deletedAt,
           )
         ) {
           throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
@@ -218,7 +256,12 @@ function createReferralPrisma() {
           canceledAt: null,
           cancellationReason: null,
           qualificationReceivableId: null,
+          rewardClientReferenceId: null,
           canceledByUserId: null,
+          deletedAt: null,
+          deletionReason: null,
+          deletedByUserId: null,
+          supersedesReferralId: null,
           appliedPreviousDueDate: null,
           appliedNewDueDate: null,
           createdAt: new Date('2026-09-12T00:00:00.000Z'),
@@ -244,17 +287,44 @@ function createReferralPrisma() {
           ) ?? null;
         return Promise.resolve(referral && include ? includeClients(referral) : referral);
       },
-      findFirst: ({ where }: { where: Record<string, unknown> }) =>
-        Promise.resolve(
+      findUniqueOrThrow: ({ where, include }: { where: { id: string }; include?: unknown }) => {
+        const referral = referrals.find((item) => item.id === where.id);
+        if (!referral) throw new Error('missing referral');
+        return Promise.resolve(include ? includeClients(referral) : referral);
+      },
+      findFirst: ({
+        where,
+        include,
+      }: {
+        where: {
+          id?: { not?: string };
+          referredClientId?: string;
+          referredClientReferenceId?: string;
+          status?: string | { in?: string[] };
+          deletedAt?: null | { not?: null };
+          qualificationReceivableId?: { not?: null };
+        };
+        include?: unknown;
+      }) => {
+        const statusValues = typeof where.status === 'string' ? null : where.status?.in;
+        const referral =
           referrals.find(
             (item) =>
+              (where.id?.not === undefined || item.id !== where.id.not) &&
               (where.referredClientId === undefined ||
                 item.referredClientId === where.referredClientId) &&
               (where.referredClientReferenceId === undefined ||
                 item.referredClientReferenceId === where.referredClientReferenceId) &&
-              (where.status === undefined || item.status === where.status),
-          ) ?? null,
-        ),
+              (where.status === undefined ||
+                item.status === where.status ||
+                statusValues?.includes(item.status as string)) &&
+              (where.deletedAt !== null || item.deletedAt === null) &&
+              (where.deletedAt?.not === undefined || item.deletedAt !== null) &&
+              (where.qualificationReceivableId?.not === undefined ||
+                item.qualificationReceivableId !== null),
+          ) ?? null;
+        return Promise.resolve(referral && include ? includeClients(referral) : referral);
+      },
       updateMany: referralUpdateMany,
       update: ({
         where,
@@ -361,6 +431,7 @@ function createReferralPrisma() {
   return {
     clientReferences,
     clients,
+    contingencyEvents,
     events,
     history,
     prisma,
@@ -593,7 +664,7 @@ describe('ReferralsService', () => {
     expect(fake.prisma.referral.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ skip: 10, take: 10 }),
     );
-    expect(fake.prisma.referral.count).toHaveBeenCalledWith({ where: {} });
+    expect(fake.prisma.referral.count).toHaveBeenCalledWith({ where: { deletedAt: null } });
   });
 
   it('applies search, referrer and status filters to findMany and count', async () => {
@@ -1156,7 +1227,9 @@ describe('ReferralsService', () => {
     expect(replay.cancellationReason).toBe('Lançamento incorreto.');
     expect(fake.history).toHaveLength(historyCount);
     expect(fake.referralUpdateMany).toHaveBeenCalledWith(
-      expect.objectContaining({ where: { id: created!.id, status: 'QUALIFIED' } }),
+      expect.objectContaining({
+        where: { id: created!.id, status: 'QUALIFIED', deletedAt: null },
+      }),
     );
   });
 
@@ -1202,6 +1275,167 @@ describe('ReferralsService', () => {
     ).rejects.toBeInstanceOf(ConflictException);
   });
 
+  it('lists reward references from the referrer independently of client pagination', async () => {
+    const fake = createReferralPrisma();
+    const service = new ReferralsService(fake.prisma as never);
+    const created = await service.createPending(fake.prisma as never, {
+      referredClientId: fake.clients[1]!.id,
+      referredClientReferenceId: fake.clientReferences[1]!.id,
+      referrerClientId: fake.clients[0]!.id,
+    });
+    await service.qualifyAfterInitialActivation(
+      fake.prisma as never,
+      fake.clients[1]!.id,
+      fake.clientReferences[1]!.id,
+      'initial-paid',
+      actorUserId,
+    );
+
+    await expect(service.rewardOptions(created!.id)).resolves.toMatchObject({
+      eligible: true,
+      references: [{ id: fake.clientReferences[0]!.id, status: 'ATIVO' }],
+    });
+  });
+
+  it('soft deletes an unapplied referral and permanently blocks rewarded deletion', async () => {
+    const fake = createReferralPrisma();
+    const service = new ReferralsService(fake.prisma as never);
+    const created = await service.createPending(fake.prisma as never, {
+      referredClientId: fake.clients[1]!.id,
+      referredClientReferenceId: fake.clientReferences[1]!.id,
+      referrerClientId: fake.clients[0]!.id,
+    });
+
+    const deleted = await service.delete(
+      created!.id,
+      {
+        reason: 'Cadastro incorreto.',
+        expectedUpdatedAt: created!.updatedAt.toISOString(),
+      },
+      actorUserId,
+    );
+    expect(deleted).toMatchObject({
+      deletionReason: 'Cadastro incorreto.',
+      deletedByUserId: actorUserId,
+    });
+    expect(fake.history.at(-1)).toMatchObject({ action: 'DELETED' });
+
+    fake.referrals[0]!.status = 'REWARDED';
+    fake.referrals[0]!.deletedAt = null;
+    fake.referrals[0]!.appliedAt = new Date();
+    await expect(
+      service.delete(
+        created!.id,
+        {
+          reason: 'Não permitido.',
+          expectedUpdatedAt: (fake.referrals[0]!.updatedAt as Date).toISOString(),
+        },
+        actorUserId,
+      ),
+    ).rejects.toBeInstanceOf(ConflictException);
+  });
+
+  it('recreates a deleted qualified referral for the same parties by transferring evidence', async () => {
+    const fake = createReferralPrisma();
+    const service = new ReferralsService(fake.prisma as never);
+    const referredReference = fake.clientReferences[1]!;
+    referredReference.status = 'ATIVO';
+    fake.receivables.push({
+      id: 'initial-transfer',
+      clientId: fake.clients[1]!.id,
+      clientReferenceId: referredReference.id,
+      purpose: 'INITIAL_ACTIVATION',
+      status: 'PAGO',
+      clientReference: referredReference,
+    });
+
+    const first = await service.createManual(
+      {
+        referredClientId: fake.clients[1]!.id,
+        referredClientReferenceId: fake.clientReferences[1]!.id,
+        referrerClientId: fake.clients[0]!.id,
+        rewardType: 'FREE_MONTH',
+      },
+      actorUserId,
+    );
+    await service.delete(
+      first.id,
+      {
+        reason: 'Indicador informado incorretamente.',
+        expectedUpdatedAt: first.updatedAt,
+      },
+      actorUserId,
+    );
+
+    const recreated = await service.createManual(
+      {
+        referredClientId: fake.clients[1]!.id,
+        referredClientReferenceId: fake.clientReferences[1]!.id,
+        referrerClientId: fake.clients[0]!.id,
+        rewardType: 'FREE_MONTH',
+      },
+      actorUserId,
+    );
+
+    expect(recreated).toMatchObject({
+      status: 'QUALIFIED',
+      qualificationReceivableId: 'initial-transfer',
+      supersedesReferralId: first.id,
+    });
+    expect(fake.referrals.find((item) => item.id === first.id)?.qualificationReceivableId).toBe(
+      null,
+    );
+    expect(
+      fake.referrals.filter((item) => item.qualificationReceivableId === 'initial-transfer'),
+    ).toHaveLength(1);
+  });
+
+  it('rejects qualification transfer to a different referrer', async () => {
+    const fake = createReferralPrisma();
+    const service = new ReferralsService(fake.prisma as never);
+    const referredReference = fake.clientReferences[1]!;
+    referredReference.status = 'ATIVO';
+    fake.receivables.push({
+      id: 'initial-owned-by-first-referrer',
+      clientId: fake.clients[1]!.id,
+      clientReferenceId: referredReference.id,
+      purpose: 'INITIAL_ACTIVATION',
+      status: 'PAGO',
+      clientReference: referredReference,
+    });
+    const first = await service.createManual(
+      {
+        referredClientId: fake.clients[1]!.id,
+        referredClientReferenceId: referredReference.id,
+        referrerClientId: fake.clients[0]!.id,
+        rewardType: 'FREE_MONTH',
+      },
+      actorUserId,
+    );
+    await service.delete(
+      first.id,
+      { reason: 'Arquivamento auditado.', expectedUpdatedAt: first.updatedAt },
+      actorUserId,
+    );
+
+    await expect(
+      service.createManual(
+        {
+          referredClientId: fake.clients[1]!.id,
+          referredClientReferenceId: referredReference.id,
+          referrerClientId: fake.clients[2]!.id,
+          rewardType: 'FREE_MONTH',
+        },
+        actorUserId,
+      ),
+    ).rejects.toThrow('A qualificacao paga pertence a outro indicador');
+    expect(
+      fake.referrals.filter(
+        (item) => item.qualificationReceivableId === 'initial-owned-by-first-referrer',
+      ),
+    ).toHaveLength(1);
+  });
+
   it('models CREDIT and CUSTOM without automatic financial movement', async () => {
     const fake = createReferralPrisma();
     const service = new ReferralsService(fake.prisma as never);
@@ -1231,5 +1465,55 @@ describe('ReferralsService', () => {
         rewardType: 'CUSTOM',
       }),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('makes referral writes read-only without blocking indirect financial hooks in contingency', async () => {
+    const fake = createReferralPrisma();
+    (fake.prisma as { $queryRaw: ReturnType<typeof vi.fn> }).$queryRaw.mockResolvedValue([
+      { state: 'CONTINGENCY' },
+    ]);
+    const config = {
+      get: (key: string) =>
+        key === 'REFERRAL_RUNTIME_MODE' ? 'SCHEMA67_CONTINGENCY_READ_ONLY' : undefined,
+    };
+    const service = new ReferralsService(fake.prisma as never, undefined, config as never);
+    const input = {
+      referredClientId: fake.clients[1]!.id,
+      referredClientReferenceId: fake.clientReferences[1]!.id,
+      referrerClientId: fake.clients[0]!.id,
+      rewardType: 'FREE_MONTH' as const,
+    };
+
+    await expect(service.createManual(input, actorUserId)).rejects.toMatchObject({
+      response: { code: 'REFERRAL_CONTINGENCY_READ_ONLY' },
+      status: 503,
+    });
+    await expect(service.createPending(fake.prisma as never, input)).resolves.toBeNull();
+    await expect(
+      service.qualifyAfterInitialActivation(
+        fake.prisma as never,
+        input.referredClientId,
+        input.referredClientReferenceId,
+        'receivable-1',
+        actorUserId,
+      ),
+    ).resolves.toBeNull();
+    await expect(
+      service.cancelPendingForReferenceBeforePayment(
+        fake.prisma as never,
+        input.referredClientId,
+        input.referredClientReferenceId,
+        'Cancelamento financeiro.',
+        actorUserId,
+      ),
+    ).resolves.toBeNull();
+    expect(fake.referrals).toHaveLength(0);
+    expect(fake.events).toHaveLength(0);
+    expect(fake.contingencyEvents).toHaveLength(3);
+    expect(fake.contingencyEvents.map((event) => event.type)).toEqual([
+      'CREATE_PENDING',
+      'QUALIFY_AFTER_INITIAL_ACTIVATION',
+      'CANCEL_BEFORE_PAYMENT',
+    ]);
   });
 });

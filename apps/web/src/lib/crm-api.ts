@@ -210,7 +210,13 @@ export type ReferralStatus = 'PENDING' | 'QUALIFIED' | 'REWARDED' | 'CANCELED';
 export type ReferralRewardType = 'FREE_MONTH' | 'CREDIT' | 'CUSTOM';
 export type ReferralOrigin = 'AUTOMATIC' | 'MANUAL';
 export type ReferralHistoryAction =
-  'CREATED' | 'QUALIFIED' | 'UPDATED' | 'CANCELED' | 'REWARD_APPLIED';
+  | 'CREATED'
+  | 'QUALIFIED'
+  | 'UPDATED'
+  | 'CANCELED'
+  | 'REWARD_APPLIED'
+  | 'DELETED'
+  | 'QUALIFICATION_TRANSFERRED';
 export type RenewalStatus = 'ACTIVE' | 'REVERTED';
 
 export interface Renewal {
@@ -489,6 +495,10 @@ export interface Referral {
   appliedAt: string | null;
   canceledAt: string | null;
   cancellationReason: string | null;
+  deletedAt: string | null;
+  deletionReason: string | null;
+  deletedByUserId: string | null;
+  supersedesReferralId: string | null;
   appliedPreviousDueDate: string | null;
   appliedNewDueDate: string | null;
   createdAt: string;
@@ -514,6 +524,27 @@ export interface Referral {
     newDueDate: string | null;
     requiresClientReferenceSelection?: boolean;
   } | null;
+}
+
+export interface ReferralRewardOptions {
+  referralId: string;
+  referrerClient: { id: string; name: string };
+  eligible: boolean;
+  reasonCode:
+    | 'REWARD_TYPE_NOT_FREE_MONTH'
+    | 'REFERRAL_NOT_QUALIFIED'
+    | 'REFERRER_HAS_NO_REFERENCES'
+    | 'NO_ELIGIBLE_REFERENCE_STATUS'
+    | null;
+  reason: string | null;
+  references: Array<{
+    id: string;
+    reference: string;
+    status: ClientStatus;
+    dueDate: string;
+    billingAnchorDay: number;
+    plan: { id: string; name: string };
+  }>;
 }
 
 export type ReferralTargetReference = Pick<ClientReference, 'id' | 'reference' | 'status'>;
@@ -2744,6 +2775,10 @@ export function getReferral(id: string) {
   return apiFetch<Referral>(`/referrals/${id}`);
 }
 
+export function getReferralRewardOptions(id: string) {
+  return apiFetch<ReferralRewardOptions>(`/referrals/${id}/reward-options`);
+}
+
 export function createReferral(payload: {
   referredClientId: string;
   referredClientReferenceId: string;
@@ -2788,6 +2823,13 @@ export function cancelReferral(id: string, reason: string) {
   return apiFetch<Referral>(`/referrals/${id}/cancel`, {
     method: 'POST',
     body: JSON.stringify({ reason }),
+  });
+}
+
+export function deleteReferral(id: string, reason: string, expectedUpdatedAt: string) {
+  return apiFetch<Referral>(`/referrals/${id}/delete`, {
+    method: 'POST',
+    body: JSON.stringify({ reason, expectedUpdatedAt }),
   });
 }
 

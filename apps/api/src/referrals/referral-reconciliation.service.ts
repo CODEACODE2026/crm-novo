@@ -64,6 +64,7 @@ export class ReferralReconciliationService {
     }
 
     return this.prisma.$transaction(async (tx) => {
+      await this.referralsService.assertManualWritesAllowed(tx);
       const referral = await this.findReferral(tx, referralId);
       const candidate = await this.inspectReferral(tx, referral);
 
@@ -111,7 +112,7 @@ export class ReferralReconciliationService {
     }
 
     return tx.referral.findMany({
-      where: { status: 'PENDING' },
+      where: { status: 'PENDING', deletedAt: null },
       include: {
         referredClient: { include: { references: true } },
         referredClientReference: true,
@@ -136,6 +137,10 @@ export class ReferralReconciliationService {
 
     if (!referral) {
       throw new NotFoundException('Indicacao nao encontrada.');
+    }
+
+    if (referral.deletedAt) {
+      throw new BadRequestException('Indicacao excluida nao pode ser reconciliada.');
     }
 
     return referral;

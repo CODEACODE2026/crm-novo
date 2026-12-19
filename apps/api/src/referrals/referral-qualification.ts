@@ -3,6 +3,28 @@ import type { PrismaService } from '../common/prisma/prisma.service';
 
 type ReferralQualificationTx = Prisma.TransactionClient | PrismaService;
 
+export async function lockReferralById(tx: ReferralQualificationTx, referralId: string) {
+  await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT "id"
+    FROM "referrals"
+    WHERE "id" = ${referralId}::uuid
+    FOR UPDATE
+  `);
+}
+
+export async function lockActiveReferralByReference(
+  tx: ReferralQualificationTx,
+  referredClientReferenceId: string,
+) {
+  await tx.$queryRaw<Array<{ id: string }>>(Prisma.sql`
+    SELECT "id"
+    FROM "referrals"
+    WHERE "referredClientReferenceId" = ${referredClientReferenceId}::uuid
+      AND "deletedAt" IS NULL
+    FOR UPDATE
+  `);
+}
+
 export async function lockReferralInitialActivationEvidence(
   tx: ReferralQualificationTx,
   referredClientId: string,

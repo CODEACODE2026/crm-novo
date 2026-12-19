@@ -17,6 +17,10 @@ exists.
 - Never restore an old `JWT_SECRET`; doing so can reactivate a stateless token in a legacy runtime.
 - Never run a seed from a legacy runtime during rollback. Its historical seed can overwrite the
   database password from `ADMIN_PASSWORD`.
+- After schema 68 is confirmed, never start a legacy stateless-auth runtime. Rotating
+  `JWT_SECRET` does not make it safe because it would issue new non-revocable tokens.
+- Both the candidate and contingency runtimes must declare `AUTH_SESSION_MODE=REVOCABLE_SCHEMA68`.
+  The contingency changes only Referrals to `CONTINGENCY`; authentication remains schema-68-aware.
 
 ## Preflight
 
@@ -25,9 +29,32 @@ exists.
 3. Confirm the runtime has a strong `JWT_SECRET`, `BCRYPT_ROUNDS=12..15`, and optional values:
    `AUTH_REFRESH_EXPIRES_DAYS=1..30` and
    `AUTH_REFRESH_CONCURRENCY_GRACE_SECONDS=1..15`.
-4. Run `prisma validate`, generate the client, typecheck, tests, and build.
-5. Confirm there are exactly 68 migration directories and only migration 68 differs from the
-   approved 67-migration baseline.
+4. Confirm `node --version` is exactly `v22.16.0` and verify the archive's internal manifest.
+5. Set both sealed Prisma engine paths from the extracted archive and run:
+
+   ```bash
+   node dist/src/operations/inspect-auth-schema68.js
+   ./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma
+   ```
+
+6. Confirm there are exactly 68 migration directories and migrations 1 through 67 match the
+   approved baseline byte-for-byte.
+
+## Uncertain migration COMMIT (fail-closed)
+
+If the migration connection is lost or its COMMIT result is unknown, keep every API runtime
+stopped. Run the compiled inspector and `prisma migrate status` with the sealed engines from the
+archive. The inspector verifies the migration row and checksum plus every column, table, enum,
+index and foreign key created by migration 68.
+
+- `SCHEMA_67_CONFIRMED`: migration 68 did not commit; only the schema-68 candidate may apply it.
+- `SCHEMA_68_CONFIRMED`: migration 68 committed; start only this release's candidate or
+  contingency runtime.
+- `INCOMPATIBLE_OR_PARTIAL` or exit code `2`: start nothing. Resolve the authoritative database
+  state before any retry.
+
+Never infer success from a disconnected client, and never start a legacy runtime after
+`SCHEMA_68_CONFIRMED`.
 
 ## Migration and cutover
 
@@ -36,8 +63,11 @@ exists.
 3. Apply migrations from the release artifact:
 
    ```bash
+   export PRISMA_QUERY_ENGINE_LIBRARY="$PWD/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"
+   export PRISMA_SCHEMA_ENGINE_BINARY="$PWD/prisma-engines/schema-engine-debian-openssl-1.1.x"
    ./node_modules/.bin/prisma migrate deploy --schema=prisma/schema.prisma
    ./node_modules/.bin/prisma migrate status --schema=prisma/schema.prisma
+   node dist/src/operations/inspect-auth-schema68.js
    ```
 
 4. Do **not** run `prisma:seed` for an existing installation.
@@ -54,21 +84,22 @@ exists.
 
 ## Rollback without token reactivation
 
-Do not roll migration 68 down. Its schema is additive and the previous runtime tolerates the extra
-columns and tables.
+Do not roll migration 68 down. A legacy stateless-auth runtime is prohibited even though its SQL
+queries might tolerate the additive columns and tables.
 
 1. Stop the new runtime.
-2. Create a **new** strong `JWT_SECRET` through the deployment secret manager. Do not reuse or
-   restore the secret that signed any earlier JWT.
-3. Start the previous runtime only after the new secret is installed.
-4. Do not run the previous runtime's seed.
-5. Require every operator to log in again. The new secret makes all previously issued and revoked
-   JWTs cryptographically invalid to the legacy runtime.
-6. Keep migration 68 tables for audit and for the next forward cutover.
-7. On a later forward cutover, JWTs issued by the legacy runtime are rejected because they lack
-   `sid`, `fid`, and `av`.
+2. Preserve the current `JWT_SECRET`, database password hash, migration 68 tables and session/audit
+   records. Do not seed.
+3. Verify the packaged contingency identity has `SCHEMA_COMPATIBILITY=68`,
+   `AUTH_SESSION_MODE=REVOCABLE_SCHEMA68` and `REFERRAL_RUNTIME_MODE=CONTINGENCY`.
+4. Start only that contingency runtime. It preserves JWT `sid`/`fid`/`av` validation, refresh
+   rotation, durable revocation and SSE termination while putting Referrals behind the FIX4 fence.
+5. Confirm revoked and legacy JWTs remain rejected, current password still works, and the Referral
+   fence is `CONTINGENCY`.
 
-If secret rotation cannot be proven, rollback is blocked.
+Rotate `JWT_SECRET` only for a separately confirmed secret-compromise incident. Rotation revokes
+all access JWTs cryptographically and requires new login, but it never authorizes a legacy runtime.
+If the schema-68-aware contingency archive or its identity cannot be proven, rollback is blocked.
 
 ## Administrative recovery
 
@@ -92,4 +123,4 @@ not exist, use the create-only seed once; the recovery CLI never creates a new a
 - Suspicious login failures: inspect sanitized `auth_security_events`; never log or export tokens,
   cookies, password hashes or passwords.
 - Partial migration or unknown schema state: keep all runtimes stopped until `prisma migrate status`
-  and the auth tables/columns are confirmed.
+  and `inspect-auth-schema68.js` confirm one complete state.

@@ -41,7 +41,7 @@ PRISMA_CLI_BINARY_TARGETS=debian-openssl-1.1.x,debian-openssl-3.0.x \
   pnpm --dir "$repo_root" --filter @crm-novo/api exec prisma -v >/dev/null
 pnpm --dir "$repo_root" --filter @crm-novo/api prisma:generate
 pnpm --dir "$repo_root" --filter @crm-novo/api build
-pnpm --dir "$repo_root" --filter @crm-novo/api deploy --legacy --offline "$stage_root/base"
+pnpm --dir "$repo_root" --filter @crm-novo/api deploy --legacy "$stage_root/base"
 
 (
   cd "$stage_root/base"

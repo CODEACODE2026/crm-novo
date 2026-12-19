@@ -1,4 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFileSync, readdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ReportsIntelligenceService } from './reports-intelligence.service';
@@ -19,11 +21,16 @@ describe.skipIf(!runDatabaseTests)('Reports intelligence overview on PostgreSQL 
     const version = await prisma.$queryRaw<Array<{ version: number }>>`
       SELECT current_setting('server_version_num')::integer AS version
     `;
-    const migrations = await prisma.$queryRaw<Array<{ total: bigint }>>`
-      SELECT COUNT(*) AS total FROM "_prisma_migrations" WHERE "finished_at" IS NOT NULL
+    const appliedMigrations = await prisma.$queryRaw<
+      Array<{ migrationName: string; checksum: string }>
+    >`
+      SELECT "migration_name" AS "migrationName", "checksum"
+      FROM "_prisma_migrations"
+      WHERE "finished_at" IS NOT NULL AND "rolled_back_at" IS NULL
+      ORDER BY "migration_name" ASC
     `;
     expect(version[0]?.version).toBe(120022);
-    expect(Number(migrations[0]?.total)).toBe(64);
+    expect(appliedMigrations).toEqual(expectedMigrations());
     await createFixture();
   });
 
@@ -603,3 +610,17 @@ describe.skipIf(!runDatabaseTests)('Reports intelligence overview on PostgreSQL 
     }
   }
 });
+
+function expectedMigrations() {
+  const migrationsDirectory = resolve(process.cwd(), 'prisma/migrations');
+
+  return readdirSync(migrationsDirectory, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => ({
+      migrationName: entry.name,
+      checksum: createHash('sha256')
+        .update(readFileSync(resolve(migrationsDirectory, entry.name, 'migration.sql')))
+        .digest('hex'),
+    }))
+    .sort((left, right) => left.migrationName.localeCompare(right.migrationName));
+}

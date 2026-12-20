@@ -185,6 +185,11 @@ type MercadoPagoWebhookDeliveryIdentity = {
   signatureTimestamp: bigint;
 };
 
+type AuthenticatedWebhookAccess = {
+  secret: string;
+  access: PixProviderCredentialAccess;
+};
+
 type PixReconciliationBlocker = {
   code: string;
   message: string;
@@ -2397,6 +2402,7 @@ export class FinanceService {
     await this.ensureReceivableExists(receivableId);
     const intents = await this.prisma.paymentIntent.findMany({
       where: { receivableId },
+      include: { automaticRecoveryJob: true },
       orderBy: { createdAt: 'desc' },
     });
 
@@ -2932,6 +2938,498 @@ export class FinanceService {
     };
   }
 
+  async runPixUncertainRecoveryBatch(workerId: string, limit = 10) {
+    const safeLimit = Math.max(1, Math.min(limit, 100));
+    await this.seedMissingPixRecoveryJobs(safeLimit);
+    let processed = 0;
+
+    while (processed < safeLimit) {
+      const orphan = await this.claimPixOrphanWebhook(workerId);
+      if (!orphan) break;
+      await this.processClaimedPixOrphanWebhook(orphan.id, workerId);
+      processed += 1;
+    }
+
+    while (processed < safeLimit) {
+      const job = await this.claimPixAutomaticRecoveryJob(workerId);
+      if (!job) break;
+      await this.processClaimedPixRecoveryJob(job.id, workerId);
+      processed += 1;
+    }
+
+    return { processed };
+  }
+
+  private async seedMissingPixRecoveryJobs(limit: number) {
+    const intents = await this.prisma.paymentIntent.findMany({
+      where: {
+        remoteState: 'UNCERTAIN',
+        status: 'CREATED',
+        automaticRecoveryJob: null,
+      },
+      select: { id: true, provider: true },
+      orderBy: { remoteUncertainAt: 'asc' },
+      take: limit,
+    });
+    if (!intents.length) return;
+    await this.prisma.pixAutomaticRecoveryJob.createMany({
+      data: intents.map((intent) => ({
+        paymentIntentId: intent.id,
+        provider: intent.provider,
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  private pixRecoveryLeaseMs() {
+    return this.configuredMilliseconds('PIX_UNCERTAIN_RECOVERY_LEASE_MS', 120_000);
+  }
+
+  private async claimPixOrphanWebhook(workerId: string) {
+    const now = new Date();
+    const candidate = await this.prisma.paymentOrphanWebhookEvent.findFirst({
+      where: {
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['RECEIVED', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!candidate) return null;
+    const claimed = await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: {
+        id: candidate.id,
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['RECEIVED', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        attemptCount: { increment: 1 },
+        leaseOwner: workerId,
+        leaseExpiresAt: new Date(now.getTime() + this.pixRecoveryLeaseMs()),
+        lastErrorCode: null,
+        lastErrorAt: null,
+      },
+    });
+    return claimed.count === 1
+      ? this.prisma.paymentOrphanWebhookEvent.findUnique({ where: { id: candidate.id } })
+      : null;
+  }
+
+  private async claimPixAutomaticRecoveryJob(workerId: string) {
+    const now = new Date();
+    const candidate = await this.prisma.pixAutomaticRecoveryJob.findFirst({
+      where: {
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['PENDING', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!candidate) return null;
+    const claimed = await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: {
+        id: candidate.id,
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['PENDING', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        attemptCount: { increment: 1 },
+        leaseOwner: workerId,
+        leaseExpiresAt: new Date(now.getTime() + this.pixRecoveryLeaseMs()),
+        lastErrorCode: null,
+        lastErrorAt: null,
+      },
+    });
+    return claimed.count === 1
+      ? this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id: candidate.id } })
+      : null;
+  }
+
+  private async processClaimedPixOrphanWebhook(orphanId: string, workerId: string) {
+    try {
+      const orphan = await this.prisma.paymentOrphanWebhookEvent.findUniqueOrThrow({
+        where: { id: orphanId },
+      });
+      if (orphan.status !== 'PROCESSING' || orphan.leaseOwner !== workerId) return;
+      if (orphan.provider !== 'MERCADO_PAGO' || !orphan.credentialId) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'PROVIDER_REQUIRES_PHASE2');
+        return;
+      }
+
+      const access = await this.paymentCredentials.resolvePixRecoveryAccess(
+        orphan.provider,
+        orphan.credentialId,
+      );
+      if (
+        access.environment !== orphan.environment ||
+        access.credentialFingerprint !== orphan.credentialFingerprint ||
+        access.accountIdHash !== orphan.accountIdHash
+      ) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'WEBHOOK_IDENTITY_CHANGED');
+        return;
+      }
+      if (access.environment !== 'TEST') {
+        await this.finishPixOrphanAsReview(
+          orphan.id,
+          workerId,
+          'MERCADO_PAGO_PRODUCTION_AUTOMATIC_RECOVERY_BLOCKED',
+        );
+        return;
+      }
+
+      const transaction = await this.fetchProviderTransactionWithAccess(
+        orphan.provider,
+        orphan.providerTransactionId,
+        access,
+      );
+      const externalReference = transaction.externalReference?.trim();
+      if (!externalReference) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'EXTERNAL_REFERENCE_MISSING');
+        return;
+      }
+
+      const candidates = await this.prisma.paymentIntent.findMany({
+        where: {
+          provider: orphan.provider,
+          providerExternalReference: externalReference,
+          providerCredentialId: orphan.credentialId,
+          providerEnvironment: orphan.environment,
+          providerCredentialFingerprint: orphan.credentialFingerprint,
+          providerAccountIdHash: orphan.accountIdHash,
+          providerTransactionId: null,
+          status: 'CREATED',
+          remoteState: 'UNCERTAIN',
+        },
+        take: 2,
+      });
+      if (candidates.length !== 1) {
+        await this.finishPixOrphanAsReview(
+          orphan.id,
+          workerId,
+          candidates.length ? 'AMBIGUOUS_CORRELATION' : 'STRONG_CORRELATION_NOT_FOUND',
+        );
+        return;
+      }
+
+      await this.adoptAutomaticallyRecoveredPix(candidates[0]!.id, transaction, access);
+      await this.prisma.$transaction(async (tx) => {
+        await tx.paymentOrphanWebhookEvent.updateMany({
+          where: { id: orphan.id, status: 'PROCESSING', leaseOwner: workerId },
+          data: {
+            status: 'COMPLETED',
+            paymentIntentId: candidates[0]!.id,
+            externalReference,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            completedAt: new Date(),
+          },
+        });
+        await tx.pixAutomaticRecoveryJob.updateMany({
+          where: { paymentIntentId: candidates[0]!.id },
+          data: {
+            status: 'COMPLETED',
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            completedAt: new Date(),
+          },
+        });
+      });
+    } catch (error) {
+      await this.retryPixOrphanWebhook(orphanId, workerId, error);
+    }
+  }
+
+  private async processClaimedPixRecoveryJob(jobId: string, workerId: string) {
+    const job = await this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id: jobId } });
+    if (!job || job.status !== 'PROCESSING' || job.leaseOwner !== workerId) return;
+    const intent = await this.prisma.paymentIntent.findUnique({
+      where: { id: job.paymentIntentId },
+    });
+    if (!intent || intent.remoteState === 'CONFIRMED' || intent.status !== 'CREATED') {
+      await this.completePixRecoveryJob(job.id, workerId);
+      return;
+    }
+    if (intent.provider !== 'MERCADO_PAGO') {
+      await this.finishPixRecoveryJobAsReview(job.id, workerId, 'PROVIDER_REQUIRES_PHASE2');
+      return;
+    }
+
+    const pendingOrphan = await this.prisma.paymentOrphanWebhookEvent.count({
+      where: {
+        provider: intent.provider,
+        credentialId: intent.providerCredentialId,
+        ...(intent.providerAccountIdHash ? { accountIdHash: intent.providerAccountIdHash } : {}),
+        status: { in: ['RECEIVED', 'PROCESSING', 'FAILED'] },
+      },
+    });
+    if (pendingOrphan > 0) {
+      await this.retryPixRecoveryJob(job.id, workerId, 'WAITING_AUTHENTICATED_WEBHOOK');
+      return;
+    }
+    if (job.attemptCount >= job.maxAttempts) {
+      await this.finishPixRecoveryJobAsReview(job.id, workerId, 'AUTOMATIC_EVIDENCE_NOT_FOUND');
+      return;
+    }
+    await this.retryPixRecoveryJob(job.id, workerId, 'AUTOMATIC_EVIDENCE_NOT_FOUND');
+  }
+
+  private async adoptAutomaticallyRecoveredPix(
+    paymentIntentId: string,
+    transaction: PaymentProviderTransaction,
+    access: PixProviderCredentialAccess,
+  ) {
+    const adopted = await this.prisma.$transaction(async (tx) => {
+      const before = await tx.paymentIntent.findUnique({
+        where: { id: paymentIntentId },
+        include: {
+          receivable: { include: { client: true, paymentTransaction: true } },
+          paymentGroup: {
+            include: {
+              items: { include: { receivable: { include: { client: true } } } },
+            },
+          },
+        },
+      });
+      if (!before) throw new NotFoundException('Reserva PIX automatica nao encontrada.');
+      const receivableIds = before.receivableId
+        ? [before.receivableId]
+        : (before.paymentGroup?.items.map((item) => item.receivableId) ?? []);
+      if (!receivableIds.length) throw new ConflictException('Reserva PIX sem escopo financeiro.');
+      await this.acquirePixCreationLocks(tx, receivableIds);
+      await this.acquirePixRecoveryTransactionLock(
+        tx,
+        transaction.provider,
+        transaction.providerTransactionId,
+      );
+
+      const current = await tx.paymentIntent.findUniqueOrThrow({
+        where: { id: paymentIntentId },
+        include: {
+          receivable: { include: { client: true, paymentTransaction: true } },
+          paymentGroup: {
+            include: {
+              items: { include: { receivable: { include: { client: true } } } },
+            },
+          },
+        },
+      });
+      const linked = await tx.paymentIntent.findFirst({
+        where: {
+          provider: transaction.provider,
+          providerTransactionId: transaction.providerTransactionId,
+          NOT: { id: current.id },
+        },
+      });
+      if (linked) throw new ConflictException('Transacao externa ja vinculada a outra cobranca.');
+      if (
+        current.provider !== 'MERCADO_PAGO' ||
+        transaction.provider !== current.provider ||
+        current.providerCredentialId !== access.credentialId ||
+        current.providerEnvironment !== access.environment ||
+        current.providerCredentialFingerprint !== access.credentialFingerprint ||
+        current.providerAccountIdHash !== access.accountIdHash ||
+        (transaction.providerCredentialId != null &&
+          transaction.providerCredentialId !== access.credentialId) ||
+        (transaction.environment != null && transaction.environment !== access.environment) ||
+        (transaction.providerCredentialFingerprint != null &&
+          transaction.providerCredentialFingerprint !== access.credentialFingerprint) ||
+        (transaction.providerAccountIdHash != null &&
+          transaction.providerAccountIdHash !== access.accountIdHash) ||
+        !current.providerExternalReference ||
+        transaction.externalReference !== current.providerExternalReference ||
+        !transaction.amount.equals(current.amount)
+      ) {
+        throw new ConflictException('Identidade externa automatica nao foi comprovada.');
+      }
+
+      const groupReceivables = current.paymentGroup?.items.map((item) => item.receivable) ?? [];
+      const historical = current.receivable
+        ? current.receivable.status === 'PAGO'
+        : groupReceivables.length > 0 && groupReceivables.every((item) => item.status === 'PAGO');
+      if (
+        !current.receivable &&
+        !historical &&
+        groupReceivables.some((item) => item.status !== 'PENDENTE')
+      ) {
+        throw new ConflictException('Agrupamento mudou e exige revisao administrativa.');
+      }
+      if (current.receivable) {
+        const blockers = await this.validateUncertainRecoveryTransaction(
+          current,
+          current.receivable,
+          current.provider,
+          transaction.providerTransactionId,
+          transaction,
+          access,
+          tx,
+        );
+        this.throwUncertainPixRecoveryBlockers(blockers);
+      }
+
+      const terminal = ['EXPIRED', 'CANCELED', 'FAILED', 'REFUNDED'].includes(transaction.status);
+      const storedStatus =
+        transaction.status === 'PAID' && !historical ? 'WAITING_PAYMENT' : transaction.status;
+      const updated = await tx.paymentIntent.updateMany({
+        where: {
+          id: current.id,
+          status: 'CREATED',
+          providerTransactionId: null,
+          remoteState: 'UNCERTAIN',
+        },
+        data: {
+          providerTransactionId: transaction.providerTransactionId,
+          providerExternalReference: transaction.externalReference,
+          providerApplicationId: transaction.providerApplicationId ?? null,
+          externalStatus: transaction.externalStatus,
+          externalDepixId: transaction.externalDepixId,
+          blockchainTxId: transaction.blockchainTxId,
+          status: storedStatus,
+          amount: transaction.amount,
+          pixCopyPaste: terminal || historical ? null : transaction.pixCopyPaste,
+          qrCodeData: terminal || historical ? null : transaction.qrCodeData,
+          expiresAt: transaction.expiresAt,
+          paidAt: historical && transaction.status === 'PAID' ? transaction.paidAt : null,
+          lastSyncAt: new Date(),
+          failureCode: transaction.failureCode,
+          failureMessage: transaction.failureMessage,
+          remoteState: 'CONFIRMED',
+          remoteConfirmedAt: new Date(),
+          remoteUncertainAt: null,
+          remoteLastErrorCode: null,
+          remoteLastErrorMessage: null,
+        },
+      });
+      if (updated.count !== 1) {
+        const converged = await tx.paymentIntent.findUniqueOrThrow({ where: { id: current.id } });
+        if (
+          converged.providerTransactionId === transaction.providerTransactionId &&
+          converged.remoteState === 'CONFIRMED'
+        ) {
+          return { intent: converged, applyPaid: false };
+        }
+        throw new ConflictException('Reserva PIX mudou durante recuperacao automatica.');
+      }
+      await this.createPixRemoteEvent(tx, {
+        data: {
+          paymentIntentId: current.id,
+          type: historical
+            ? 'AUTO_RECOVERY_HISTORICAL'
+            : terminal
+              ? 'AUTO_RECOVERY_TERMINAL'
+              : 'AUTO_RECOVERY_CONFIRMED',
+          provider: current.provider,
+          metadata: {
+            providerTransactionId: transaction.providerTransactionId,
+            externalReference: transaction.externalReference,
+            historicalOnly: historical,
+          },
+        },
+      });
+      if (current.paymentGroupId) {
+        await tx.paymentGroup.update({
+          where: { id: current.paymentGroupId },
+          data: { status: this.paymentGroupStatusFromIntent(storedStatus) },
+        });
+      }
+      return {
+        intent: await tx.paymentIntent.findUniqueOrThrow({ where: { id: current.id } }),
+        applyPaid: transaction.status === 'PAID' && !historical,
+      };
+    });
+
+    if (adopted.applyPaid) {
+      await this.applyProviderStatus(adopted.intent.id, transaction, null);
+    }
+  }
+
+  private async finishPixOrphanAsReview(id: string, workerId: string, code: string) {
+    await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'NEEDS_REVIEW',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async retryPixOrphanWebhook(id: string, workerId: string, error: unknown) {
+    const current = await this.prisma.paymentOrphanWebhookEvent.findUnique({ where: { id } });
+    if (!current || current.status !== 'PROCESSING' || current.leaseOwner !== workerId) return;
+    const exhausted = current.attemptCount >= 5;
+    await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: exhausted ? 'NEEDS_REVIEW' : 'FAILED',
+        nextAttemptAt: new Date(Date.now() + this.pixRecoveryBackoffMs(current.attemptCount)),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: error instanceof Error ? error.constructor.name : 'UNKNOWN_ERROR',
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async completePixRecoveryJob(id: string, workerId: string) {
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'COMPLETED',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        completedAt: new Date(),
+      },
+    });
+  }
+
+  private async finishPixRecoveryJobAsReview(id: string, workerId: string, code: string) {
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'NEEDS_REVIEW',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async retryPixRecoveryJob(id: string, workerId: string, code: string) {
+    const current = await this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id } });
+    if (!current || current.status !== 'PROCESSING' || current.leaseOwner !== workerId) return;
+    const exhausted = current.attemptCount >= current.maxAttempts;
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: exhausted ? 'NEEDS_REVIEW' : 'FAILED',
+        nextAttemptAt: new Date(Date.now() + this.pixRecoveryBackoffMs(current.attemptCount)),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private pixRecoveryBackoffMs(attempt: number) {
+    return Math.min(3_600_000, 30_000 * 2 ** Math.max(0, attempt - 1));
+  }
+
   async paymentIntentsSummary(query: PaymentIntentsSummaryDto) {
     const total = await this.prisma.paymentIntent.count({
       where: {
@@ -3048,8 +3546,8 @@ export class FinanceService {
       throw new BadRequestException('Raw body obrigatorio para validar webhook.');
     }
 
-    const secret = await this.getConfiguredWebhookSecret(provider);
-    this.verifyWebhookSignature(signature, rawBody, secret);
+    const webhookAccess = await this.getConfiguredWebhookAccess(provider);
+    this.verifyWebhookSignature(signature, rawBody, webhookAccess.secret);
 
     const normalized = this.normalizeWebhookPayload(provider, payload);
     if ('ignored' in normalized) {
@@ -3064,7 +3562,21 @@ export class FinanceService {
     });
 
     if (!intent) {
-      throw new NotFoundException('Intencao de pagamento nao encontrada para webhook.');
+      await this.persistOrphanWebhook({
+        provider,
+        access: webhookAccess.access,
+        requestId: this.webhookRequestIdentity(signature, normalized.eventKey),
+        providerTransactionId: normalized.providerTransactionId,
+        externalStatus: normalized.externalStatus ?? normalized.status,
+        eventKey: normalized.eventKey,
+        signatureDigest: this.webhookSignatureDigest(signature),
+        snapshot: {
+          status: normalized.status,
+          externalStatus: normalized.externalStatus,
+          paidAt: normalized.paidAt?.toISOString() ?? null,
+        },
+      });
+      return { accepted: true, orphaned: true };
     }
 
     const eventKey = normalized.eventKey;
@@ -5969,12 +6481,12 @@ export class FinanceService {
       throw new BadRequestException('Webhook Mercado Pago sem identificadores obrigatorios.');
     }
 
-    const secret = await this.getConfiguredWebhookSecret('MERCADO_PAGO');
+    const webhookAccess = await this.getConfiguredWebhookAccess('MERCADO_PAGO');
     const verifiedSignature = this.verifyMercadoPagoWebhookSignature(
       signature,
       requestId,
       orderId,
-      secret,
+      webhookAccess.secret,
     );
 
     const body = this.asRecord(payload);
@@ -6003,7 +6515,26 @@ export class FinanceService {
     });
 
     if (!intent) {
-      throw new NotFoundException('Intencao de pagamento nao encontrada para webhook.');
+      if (webhookAccess.access.environment !== expectedEnvironment) {
+        throw new ConflictException(
+          'Credencial do webhook Mercado Pago pertence a outro ambiente.',
+        );
+      }
+      await this.persistOrphanWebhook({
+        provider: 'MERCADO_PAGO',
+        access: webhookAccess.access,
+        requestId,
+        providerTransactionId: orderId,
+        externalStatus: action,
+        eventKey: `mercado-pago:${action}`,
+        signatureDigest: verifiedSignature.signatureDigest,
+        snapshot: {
+          action,
+          liveMode: typeof liveMode === 'boolean' ? liveMode : null,
+          topic: payloadType,
+        },
+      });
+      return { accepted: true, orphaned: true };
     }
 
     if (intent.paymentGroupId) {
@@ -6020,7 +6551,7 @@ export class FinanceService {
       );
     }
 
-    const credentialAccess = await this.paymentCredentials.getActiveMercadoPagoAccess();
+    const credentialAccess = webhookAccess.access;
 
     if (
       credentialAccess.environment !== 'TEST' ||
@@ -6032,7 +6563,7 @@ export class FinanceService {
     }
 
     const deliveryIdentity: MercadoPagoWebhookDeliveryIdentity = {
-      accountIdHash: credentialAccess.accountIdHash,
+      accountIdHash: credentialAccess.accountIdHash!,
       environment: 'TEST',
       paymentIntentId: intent.id,
       requestId,
@@ -6439,9 +6970,11 @@ export class FinanceService {
     };
   }
 
-  private async getConfiguredWebhookSecret(provider: PaymentProviderCode) {
+  private async getConfiguredWebhookAccess(
+    provider: PaymentProviderCode,
+  ): Promise<AuthenticatedWebhookAccess> {
     try {
-      return await this.paymentCredentials.getWebhookSecret(provider);
+      return await this.paymentCredentials.resolveWebhookAccess(provider);
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw new UnauthorizedException('Webhook de pagamento nao autorizado.');
@@ -6449,6 +6982,76 @@ export class FinanceService {
 
       throw error;
     }
+  }
+
+  private webhookSignatureDigest(signature: string | undefined) {
+    return createHash('sha256')
+      .update(signature ?? '')
+      .digest('hex');
+  }
+
+  private webhookRequestIdentity(signature: string | undefined, eventKey: string) {
+    return createHash('sha256')
+      .update(`${signature ?? ''}:${eventKey}`)
+      .digest('hex');
+  }
+
+  private async persistOrphanWebhook(input: {
+    provider: PaymentProviderCode;
+    access: PixProviderCredentialAccess;
+    requestId: string;
+    providerTransactionId: string;
+    externalStatus: string;
+    eventKey: string;
+    signatureDigest: string;
+    snapshot: Prisma.InputJsonValue;
+  }) {
+    if (
+      !input.access.credentialId ||
+      !input.access.environment ||
+      !input.access.credentialFingerprint ||
+      !input.access.accountIdHash
+    ) {
+      throw new ConflictException('Webhook autenticado sem identidade completa de provider.');
+    }
+
+    const correlationFingerprint = createHash('sha256')
+      .update(
+        [
+          input.provider,
+          input.access.environment,
+          input.access.accountIdHash,
+          input.providerTransactionId,
+        ].join(':'),
+      )
+      .digest('hex');
+
+    return this.prisma.paymentOrphanWebhookEvent.upsert({
+      where: {
+        provider_environment_accountIdHash_providerTransactionId_eventKey: {
+          provider: input.provider,
+          environment: input.access.environment,
+          accountIdHash: input.access.accountIdHash,
+          providerTransactionId: input.providerTransactionId,
+          eventKey: input.eventKey,
+        },
+      },
+      create: {
+        provider: input.provider,
+        environment: input.access.environment,
+        credentialId: input.access.credentialId,
+        credentialFingerprint: input.access.credentialFingerprint,
+        accountIdHash: input.access.accountIdHash,
+        requestId: input.requestId,
+        providerTransactionId: input.providerTransactionId,
+        externalStatus: input.externalStatus,
+        eventKey: input.eventKey,
+        signatureDigest: input.signatureDigest,
+        correlationFingerprint,
+        sanitizedSnapshot: input.snapshot,
+      },
+      update: {},
+    });
   }
 
   private mapExternalPaymentStatus(status: string): PaymentIntentStatus {
@@ -7185,7 +7788,31 @@ export class FinanceService {
             metadata: { errorCode },
           },
         });
+        await this.createPixAutomaticRecoveryJob(tx, id, provider);
       }
+    });
+  }
+
+  private async createPixAutomaticRecoveryJob(
+    tx: Prisma.TransactionClient,
+    paymentIntentId: string,
+    provider: PaymentProviderCode,
+  ) {
+    const delegate = (
+      tx as Prisma.TransactionClient & {
+        pixAutomaticRecoveryJob?: {
+          upsert: (input: unknown) => Promise<unknown>;
+        };
+      }
+    ).pixAutomaticRecoveryJob;
+    if (!delegate) {
+      if (process.env.NODE_ENV === 'test') return;
+      throw new Error('PIX_AUTOMATIC_RECOVERY_AUDIT_UNAVAILABLE');
+    }
+    await delegate.upsert({
+      where: { paymentIntentId },
+      create: { paymentIntentId, provider },
+      update: {},
     });
   }
 
@@ -7199,7 +7826,21 @@ export class FinanceService {
     };
   }
 
-  private presentPaymentIntent(intent: Prisma.PaymentIntentGetPayload<object>) {
+  private presentPaymentIntent(
+    intent: Prisma.PaymentIntentGetPayload<object> & {
+      automaticRecoveryJob?: Prisma.PixAutomaticRecoveryJobGetPayload<object> | null;
+    },
+  ) {
+    const automaticRecovery = intent.automaticRecoveryJob
+      ? {
+          status: intent.automaticRecoveryJob.status,
+          attemptCount: intent.automaticRecoveryJob.attemptCount,
+          maxAttempts: intent.automaticRecoveryJob.maxAttempts,
+          lastErrorCode: intent.automaticRecoveryJob.lastErrorCode,
+          nextAttemptAt: intent.automaticRecoveryJob.nextAttemptAt.toISOString(),
+        }
+      : null;
+
     return {
       id: intent.id,
       receivableId: intent.receivableId,
@@ -7218,6 +7859,7 @@ export class FinanceService {
       lastSyncAt: intent.lastSyncAt?.toISOString() ?? null,
       failureCode: intent.failureCode,
       failureMessage: intent.failureMessage,
+      automaticRecovery,
       createdAt: intent.createdAt.toISOString(),
       updatedAt: intent.updatedAt.toISOString(),
     };

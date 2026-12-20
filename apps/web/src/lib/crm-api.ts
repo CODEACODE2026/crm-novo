@@ -355,6 +355,13 @@ export interface PaymentIntent {
   remoteState?: 'RESERVED' | 'DISPATCHING' | 'UNCERTAIN' | 'CONFIRMED' | null;
   confirmationPending?: boolean;
   resultUncertain?: boolean;
+  automaticRecovery?: {
+    status: 'PENDING' | 'PROCESSING' | 'COMPLETED' | 'NEEDS_REVIEW' | 'FAILED';
+    attemptCount: number;
+    maxAttempts: number;
+    lastErrorCode: string | null;
+    nextAttemptAt: string;
+  } | null;
   amount: string;
   pixCopyPaste: string | null;
   qrCodeData: string | null;

@@ -7,6 +7,7 @@ import { TokenEncryptionService } from '../whatsapp/security/token-encryption.se
 import { FinanceController } from './finance.controller';
 import { FinanceService } from './finance.service';
 import { PaymentWebhookController } from './payment-webhook.controller';
+import { PixUncertainRecoveryScheduler } from './pix-uncertain-recovery.scheduler';
 import { FastDepixApiClient } from './payments/fastdepix-api.client';
 import {
   FastFlowPaymentProvider,
@@ -35,6 +36,7 @@ import { PAYMENT_PROVIDER } from './payments/payment-provider';
     PaymentProviderCredentialsService,
     PaymentProviderRegistryService,
     TokenEncryptionService,
+    PixUncertainRecoveryScheduler,
     { provide: PAYMENT_PROVIDER, useExisting: PaymentProviderRegistryService },
   ],
   exports: [FinanceService],

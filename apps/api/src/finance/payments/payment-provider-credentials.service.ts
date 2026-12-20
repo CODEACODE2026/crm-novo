@@ -472,6 +472,20 @@ export class PaymentProviderCredentialsService {
     return this.encryption.decrypt(credential.webhookSecretEncrypted);
   }
 
+  async resolveWebhookAccess(provider: PaymentProviderCode) {
+    this.ensureConfigurableProvider(provider);
+    const credential = await this.getActiveCredential(provider);
+
+    if (!credential.webhookSecretEncrypted) {
+      throw new NotFoundException('Webhook secret de pagamentos nao configurado.');
+    }
+
+    return {
+      secret: this.encryption.decrypt(credential.webhookSecretEncrypted),
+      access: await this.resolvePixRecoveryAccess(provider, credential.id),
+    };
+  }
+
   private async getActiveCredential(provider: PaymentProviderCode) {
     const credential = await this.prisma.paymentProviderCredential.findFirst({
       where: {

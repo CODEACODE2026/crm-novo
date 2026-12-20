@@ -2,7 +2,10 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import type { Request, Response, NextFunction } from 'express';
 import { timingSafeEqual } from 'crypto';
 
-export type SchedulerEnvKey = 'BILLING_SCHEDULER_ENABLED' | 'RECOVERY_SCHEDULER_ENABLED';
+export type SchedulerEnvKey =
+  | 'BILLING_SCHEDULER_ENABLED'
+  | 'RECOVERY_SCHEDULER_ENABLED'
+  | 'PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED';
 
 const mutatingMethods = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const csrfExcludedPaths = [

@@ -262,6 +262,18 @@ describe.skipIf(!runDatabaseTests)('PIX uncertain recovery on PostgreSQL', () =>
       getPixTransactionWithAccess: vi.fn().mockResolvedValue(transaction),
     };
     const credentials = {
+      resolveWebhookAccess: vi.fn().mockResolvedValue({
+        secret: 'test-webhook-secret',
+        access: {
+          provider: 'FASTFLOW',
+          token: 'synthetic-token-never-sent',
+          credentialId,
+          environment: 'PRODUCTION',
+          credentialFingerprint: `sha256:${credentialId}`,
+          accountIdHash: `sha256:account:${credentialId}`,
+          proofExpiresAt: null,
+        },
+      }),
       resolvePixRecoveryAccess: vi.fn().mockResolvedValue({
         provider: 'FASTFLOW',
         token: 'synthetic-token-never-sent',
@@ -271,7 +283,6 @@ describe.skipIf(!runDatabaseTests)('PIX uncertain recovery on PostgreSQL', () =>
         accountIdHash: `sha256:account:${credentialId}`,
         proofExpiresAt: null,
       }),
-      getWebhookSecret: vi.fn().mockResolvedValue('test-webhook-secret'),
     };
     return {
       provider,

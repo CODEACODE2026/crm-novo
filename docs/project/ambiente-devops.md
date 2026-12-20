@@ -76,6 +76,16 @@ Backend:
 - `RECOVERY_SCHEDULER_ENABLED`: em producao e obrigatorio configurar
   explicitamente `true` ou `false`. Para primeiro deploy publico, usar
   `false`.
+- `PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED`: em producao e obrigatorio
+  configurar explicitamente `true` ou `false`. Permanecer `false` ate uma
+  autorizacao especifica posterior a migration 71; ausencia, vazio ou valor
+  diferente de `true` mantem o worker desligado.
+- `PIX_UNCERTAIN_RECOVERY_INTERVAL_MS`: intervalo do worker opt-in, entre
+  30000 e 3600000 ms (padrao 60000).
+- `PIX_UNCERTAIN_RECOVERY_LEASE_MS`: lease duravel por item, entre 30000 e
+  600000 ms (padrao 120000).
+- `PIX_UNCERTAIN_RECOVERY_BATCH_SIZE`: limite por ciclo, entre 1 e 100
+  (padrao 10).
 - `KIRAGO_WEBHOOK_TOKEN`: token forte validado no webhook publico Kirago.
 - `CRM_API_PUBLIC_URL`: URL publica HTTPS da API para webhooks externos
   (WhatsApp e registro de webhook de pagamentos).

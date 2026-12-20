@@ -117,7 +117,10 @@ describe('PIX reconciliation UI contract', () => {
     expect(pixModalSource).toContain(
       'const canReconcilePix = canReplacePix || isUnknownPixReservation;',
     );
-    expect(pixModalSource).toContain("? 'Recuperar resultado PIX incerto'");
+    expect(pixModalSource).toContain("? 'Recuperar cobrança existente'");
+    expect(dashboardSource).toContain("return 'Geração em andamento'");
+    expect(dashboardSource).toContain("return 'Recuperação disponível'");
+    expect(dashboardSource).toContain("return 'Revisão necessária'");
     expect(pixModalSource).toContain(
       'disabled={isUnknownPixReservation && !isLegacyMockReservation}',
     );

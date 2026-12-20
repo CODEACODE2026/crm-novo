@@ -16104,11 +16104,16 @@ function pixProviderSelectionLabel(
 function paymentIntentStatusLabel(
   status: PaymentIntentStatus,
   remoteState?: PaymentIntent['remoteState'],
+  automaticRecovery?: PaymentIntent['automaticRecovery'],
 ) {
-  if (remoteState === 'UNCERTAIN') return 'Resultado externo incerto';
-  if (remoteState === 'RESERVED' || remoteState === 'DISPATCHING') {
-    return 'Confirmação pendente';
+  if (automaticRecovery?.status === 'NEEDS_REVIEW') return 'Revisão necessária';
+  if (automaticRecovery?.status === 'PENDING' || automaticRecovery?.status === 'FAILED') {
+    return 'Recuperação disponível';
   }
+  if (automaticRecovery?.status === 'PROCESSING') return 'Recuperação em andamento';
+  if (remoteState === 'UNCERTAIN') return 'Resultado externo incerto';
+  if (remoteState === 'RESERVED') return 'Geração em andamento';
+  if (remoteState === 'DISPATCHING') return 'Confirmação pendente';
   const labels: Record<PaymentIntentStatus, string> = {
     CREATED: 'Criado',
     WAITING_PAYMENT: 'Aguardando pagamento',
@@ -16150,7 +16155,17 @@ function paymentIntentStatusTone(status: PaymentIntentStatus) {
 function paymentIntentStatusSummary(
   status: PaymentIntentStatus,
   remoteState?: PaymentIntent['remoteState'],
+  automaticRecovery?: PaymentIntent['automaticRecovery'],
 ) {
+  if (automaticRecovery?.status === 'NEEDS_REVIEW') {
+    return 'A identidade externa não pôde ser comprovada automaticamente. Consulte e confirme a cobrança existente pela recuperação administrativa.';
+  }
+  if (automaticRecovery?.status === 'PENDING' || automaticRecovery?.status === 'FAILED') {
+    return 'A cobrança está aguardando recuperação segura. Nenhuma nova cobrança será criada automaticamente.';
+  }
+  if (automaticRecovery?.status === 'PROCESSING') {
+    return 'A cobrança existente está sendo consultada sem repetir sua criação.';
+  }
   if (remoteState === 'UNCERTAIN') {
     return 'O provider pode ter criado a cobrança. Não gere outra; faça a recuperação segura.';
   }
@@ -20435,7 +20450,7 @@ function PixReceivableModal({
                 disabled: busy,
                 icon: Settings,
                 label: isUnknownPixReservation
-                  ? 'Recuperar resultado PIX incerto'
+                  ? 'Recuperar cobrança existente'
                   : 'Reconciliar PIX externo',
                 section: 'Ferramentas técnicas',
                 onSelect: () => {
@@ -20522,14 +20537,28 @@ function PixReceivableModal({
                 className={`pix-status-badge tone-${paymentIntentStatusTone(activeIntent.status)}`}
               >
                 <ActiveStatusIcon aria-hidden="true" size={15} />
-                {paymentIntentStatusLabel(activeIntent.status, activeIntent.remoteState)}
+                {paymentIntentStatusLabel(
+                  activeIntent.status,
+                  activeIntent.remoteState,
+                  activeIntent.automaticRecovery,
+                )}
               </span>
               <strong>
                 {isPaidPix
                   ? 'Pagamento confirmado'
-                  : paymentIntentStatusLabel(activeIntent.status, activeIntent.remoteState)}
+                  : paymentIntentStatusLabel(
+                      activeIntent.status,
+                      activeIntent.remoteState,
+                      activeIntent.automaticRecovery,
+                    )}
               </strong>
-              <p>{paymentIntentStatusSummary(activeIntent.status, activeIntent.remoteState)}</p>
+              <p>
+                {paymentIntentStatusSummary(
+                  activeIntent.status,
+                  activeIntent.remoteState,
+                  activeIntent.automaticRecovery,
+                )}
+              </p>
               <div className="pix-amount-row">
                 <span>Valor</span>
                 <strong>{formatCurrency(activeIntent.amount ?? receivable.amount)}</strong>

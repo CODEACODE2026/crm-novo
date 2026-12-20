@@ -48,6 +48,10 @@ export function validateEnv(config: EnvConfig) {
   );
   validateOptionalBooleanFlag(config, 'MERCADO_PAGO_ENABLED');
   validateOptionalBooleanFlag(config, 'MERCADO_PAGO_SANDBOX_APRO_ENABLED');
+  validateOptionalBooleanFlag(config, 'PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED');
+  validateOptionalIntegerRange(config, 'PIX_UNCERTAIN_RECOVERY_INTERVAL_MS', 30_000, 3_600_000);
+  validateOptionalIntegerRange(config, 'PIX_UNCERTAIN_RECOVERY_LEASE_MS', 30_000, 600_000);
+  validateOptionalIntegerRange(config, 'PIX_UNCERTAIN_RECOVERY_BATCH_SIZE', 1, 100);
   validateOptionalEnum(config, 'REFERRAL_RUNTIME_MODE', [
     'NORMAL',
     'SCHEMA67_CONTINGENCY_READ_ONLY',
@@ -82,6 +86,10 @@ export function validateEnv(config: EnvConfig) {
     requireStrongSecret(config.KIRAGO_WEBHOOK_TOKEN, 'KIRAGO_WEBHOOK_TOKEN');
     assertProductionSchedulerFlag('BILLING_SCHEDULER_ENABLED', config.BILLING_SCHEDULER_ENABLED);
     assertProductionSchedulerFlag('RECOVERY_SCHEDULER_ENABLED', config.RECOVERY_SCHEDULER_ENABLED);
+    assertProductionSchedulerFlag(
+      'PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED',
+      config.PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED,
+    );
     validatePublicUrl(config.CRM_API_PUBLIC_URL, 'CRM_API_PUBLIC_URL');
     validateOptionalPublicUrl(config.CRM_PUBLIC_URL, 'CRM_PUBLIC_URL');
     validateOptionalPublicUrl(config.FASTDEPIX_NOTIFICATION_URL, 'FASTDEPIX_NOTIFICATION_URL');

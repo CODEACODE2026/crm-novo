@@ -984,6 +984,20 @@ function createFinancePrisma() {
         accountIdHash: 'sha256:account',
         proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
       }),
+      resolveWebhookAccess: vi.fn().mockImplementation((providerCode: PaymentProviderCode) =>
+        Promise.resolve({
+          secret: 'webhook-secret',
+          access: {
+            provider: providerCode,
+            token: 'not-a-real-token',
+            credentialId: '11111111-1111-4111-8111-111111111111',
+            environment: providerCode === 'MERCADO_PAGO' ? 'TEST' : 'PRODUCTION',
+            credentialFingerprint: 'sha256:credential',
+            accountIdHash: 'sha256:account',
+            proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          },
+        }),
+      ),
       resolvePixRecoveryAccess: vi
         .fn()
         .mockImplementation((providerCode: PaymentProviderCode, credentialId: string) =>
@@ -10732,8 +10746,19 @@ describe('FinanceService', () => {
 
   it('accepts FastPIX HMAC with FastPIX secret and rejects the FastFlow secret', async () => {
     const fake = createFinancePrisma();
-    fake.credentials.getWebhookSecret.mockImplementation((provider: string) =>
-      Promise.resolve(provider === 'FASTPIX' ? 'fastpix-secret' : 'fastflow-secret'),
+    fake.credentials.resolveWebhookAccess.mockImplementation((provider: string) =>
+      Promise.resolve({
+        secret: provider === 'FASTPIX' ? 'fastpix-secret' : 'fastflow-secret',
+        access: {
+          provider,
+          token: 'not-a-real-token',
+          credentialId: '11111111-1111-4111-8111-111111111111',
+          environment: 'PRODUCTION',
+          credentialFingerprint: 'sha256:credential',
+          accountIdHash: 'sha256:account',
+          proofExpiresAt: null,
+        },
+      }),
     );
     const service = createFinanceService(fake);
     const intent = await service.createReceivablePix(fake.receivable.id, actorUserId);
@@ -10939,7 +10964,7 @@ describe('FinanceService', () => {
 
   it('rejects payment webhooks when the configured secret is absent', async () => {
     const fake = createFinancePrisma();
-    fake.credentials.getWebhookSecret.mockRejectedValueOnce(new NotFoundException('missing'));
+    fake.credentials.resolveWebhookAccess.mockRejectedValueOnce(new NotFoundException('missing'));
     const service = new FinanceService(
       fake.prisma as never,
       fake.provider,

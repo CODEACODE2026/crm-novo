@@ -225,6 +225,23 @@ enum PaymentWebhookDeliveryStatus {
   FAILED
 }
 
+enum PixAutomaticRecoveryStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  NEEDS_REVIEW
+  FAILED
+}
+
+enum PaymentOrphanWebhookStatus {
+  RECEIVED
+  PROCESSING
+  CORRELATED
+  COMPLETED
+  NEEDS_REVIEW
+  FAILED
+}
+
 enum PaymentGroupStatus {
   CREATED
   WAITING_PAYMENT
@@ -1470,6 +1487,8 @@ model PaymentIntent {
   providerCredential            PaymentProviderCredential?    @relation(fields: [providerCredentialId], references: [id], onDelete: Restrict)
   remoteEvents                  PaymentIntentRemoteEvent[]
   recoveryReviews               PaymentIntentRecoveryReview[]
+  automaticRecoveryJob          PixAutomaticRecoveryJob?
+  orphanWebhookEvents           PaymentOrphanWebhookEvent[]
 
   @@unique([provider, providerTransactionId])
   @@index([receivableId])
@@ -1479,6 +1498,64 @@ model PaymentIntent {
   @@index([status])
   @@index([expiresAt])
   @@map("payment_intents")
+}
+
+model PixAutomaticRecoveryJob {
+  id              String                     @id @default(uuid()) @db.Uuid
+  paymentIntentId String                     @unique @db.Uuid
+  provider        PaymentProviderCode
+  status          PixAutomaticRecoveryStatus @default(PENDING)
+  attemptCount    Int                        @default(0)
+  maxAttempts     Int                        @default(5)
+  nextAttemptAt   DateTime                   @default(now())
+  leaseOwner      String?
+  leaseExpiresAt  DateTime?
+  lastErrorCode   String?
+  lastErrorAt     DateTime?
+  completedAt     DateTime?
+  createdAt       DateTime                   @default(now())
+  updatedAt       DateTime                   @updatedAt
+  paymentIntent   PaymentIntent              @relation(fields: [paymentIntentId], references: [id], onDelete: Restrict)
+
+  @@index([status, nextAttemptAt, leaseExpiresAt])
+  @@index([provider, status])
+  @@map("pix_automatic_recovery_jobs")
+}
+
+model PaymentOrphanWebhookEvent {
+  id                     String                     @id @default(uuid()) @db.Uuid
+  provider               PaymentProviderCode
+  environment            PaymentProviderEnvironment
+  credentialId           String?                    @db.Uuid
+  credentialFingerprint  String?
+  accountIdHash          String
+  requestId              String
+  providerTransactionId  String
+  externalStatus         String
+  eventKey               String
+  signatureDigest        String                     @db.Char(64)
+  correlationFingerprint String                     @db.Char(64)
+  externalReference      String?
+  sanitizedSnapshot      Json
+  status                 PaymentOrphanWebhookStatus @default(RECEIVED)
+  attemptCount           Int                        @default(0)
+  nextAttemptAt          DateTime                   @default(now())
+  leaseOwner             String?
+  leaseExpiresAt         DateTime?
+  paymentIntentId        String?                    @db.Uuid
+  lastErrorCode          String?
+  lastErrorAt            DateTime?
+  completedAt            DateTime?
+  createdAt              DateTime                   @default(now())
+  updatedAt              DateTime                   @updatedAt
+  paymentIntent          PaymentIntent?             @relation(fields: [paymentIntentId], references: [id], onDelete: Restrict)
+
+  @@unique([provider, environment, accountIdHash, providerTransactionId, eventKey])
+  @@index([status, nextAttemptAt, leaseExpiresAt])
+  @@index([provider, providerTransactionId])
+  @@index([correlationFingerprint])
+  @@index([paymentIntentId])
+  @@map("payment_orphan_webhook_events")
 }
 
 model PaymentIntentRecoveryReview {

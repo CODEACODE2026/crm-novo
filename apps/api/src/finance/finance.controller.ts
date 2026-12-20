@@ -43,6 +43,10 @@ import {
   ReconcileReceivablePixPreviewDto,
 } from './dto/reconcile-receivable-pix.dto';
 import {
+  ConfirmUncertainPixRecoveryDto,
+  PreviewUncertainPixRecoveryDto,
+} from './dto/recover-uncertain-pix.dto';
+import {
   RecoverReceivablePixReplacementDto,
   RecoverReceivablePixReplacementPreviewDto,
   ReplaceReceivablePixDto,
@@ -242,6 +246,24 @@ export class FinanceController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.financeService.reconcileReceivablePix(id, dto, request.user.id);
+  }
+
+  @Post('payment-intents/:id/pix-recovery/preview')
+  previewUncertainPixRecovery(
+    @Param('id') id: string,
+    @Body() dto: PreviewUncertainPixRecoveryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.previewUncertainPixRecovery(id, dto, request.user.id);
+  }
+
+  @Post('payment-intents/:id/pix-recovery/confirm')
+  confirmUncertainPixRecovery(
+    @Param('id') id: string,
+    @Body() dto: ConfirmUncertainPixRecoveryDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.financeService.confirmUncertainPixRecovery(id, dto, request.user.id);
   }
 
   @Post('receivables/pix')

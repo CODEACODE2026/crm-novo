@@ -10,6 +10,7 @@ const runDatabaseTests = process.env.RUN_DATABASE_TESTS === '1';
 
 describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
   const prisma = new PrismaClient();
+  let syntheticCredentialId = '';
   const created = {
     categories: new Set<string>(),
     users: new Set<string>(),
@@ -21,6 +22,18 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
 
   beforeAll(async () => {
     await prisma.$connect();
+    const credential = await prisma.paymentProviderCredential.create({
+      data: {
+        provider: 'FASTFLOW',
+        environment: 'PRODUCTION',
+        name: `PIX UNCERTAIN TEST ${randomUUID()}`,
+        tokenEncrypted: 'synthetic-not-a-real-token',
+        tokenLastFour: 'test',
+        active: true,
+        defaultForPix: false,
+      },
+    });
+    syntheticCredentialId = credential.id;
   });
 
   afterEach(async () => {
@@ -51,6 +64,46 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     await prisma.receivableAuditEvent.deleteMany({
       where: { receivable: { clientId: { in: clientIds } } },
     });
+    await prisma.paymentIntentRemoteEvent.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
+    await prisma.paymentOrphanWebhookEvent.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
+    await prisma.pixAutomaticRecoveryJob.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
+    await prisma.paymentIntentRecoveryReview.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
     await prisma.paymentIntent.deleteMany({
       where: {
         OR: [
@@ -76,6 +129,7 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
   });
 
   afterAll(async () => {
+    await prisma.paymentProviderCredential.delete({ where: { id: syntheticCredentialId } });
     await prisma.$disconnect();
   });
 
@@ -243,6 +297,10 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
       }),
     ).resolves.toMatchObject({
       status: 'CREATED',
+      remoteState: 'UNCERTAIN',
+      provider: 'FASTFLOW',
+      providerCredentialId: syntheticCredentialId,
+      providerEnvironment: 'PRODUCTION',
       providerTransactionId: null,
       pixCopyPaste: null,
     });
@@ -1120,6 +1178,9 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
       }),
     ).resolves.toMatchObject({
       status: 'CREATED',
+      remoteState: 'UNCERTAIN',
+      provider: 'FASTFLOW',
+      providerCredentialId: syntheticCredentialId,
       providerTransactionId: null,
       pixCopyPaste: null,
     });
@@ -1152,7 +1213,21 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
     return new FinanceService(
       prisma as never,
       provider,
-      { ensureEligiblePixCreationProvider: vi.fn().mockResolvedValue(undefined) } as never,
+      {
+        ensureEligiblePixCreationProvider: vi.fn().mockResolvedValue(undefined),
+        resolvePixCreationAccess: vi.fn(
+          (requestedProvider?: 'FASTFLOW' | 'FASTPAY' | 'FASTPIX' | 'MERCADO_PAGO') =>
+            Promise.resolve({
+              provider: requestedProvider ?? 'FASTFLOW',
+              token: 'synthetic-token-never-sent-to-network',
+              credentialId: syntheticCredentialId,
+              environment: 'PRODUCTION',
+              credentialFingerprint: 'sha256:synthetic-credential',
+              accountIdHash: null,
+              proofExpiresAt: null,
+            }),
+        ),
+      } as never,
       { get: vi.fn().mockReturnValue(undefined) } as never,
     );
   }

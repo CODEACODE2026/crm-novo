@@ -18,6 +18,7 @@ import {
   type FastDepixWebhookRegistrationResponse,
 } from './fastdepix-api.client';
 import { MercadoPagoApiClient } from './mercado-pago-api.client';
+import type { PixProviderCredentialAccess } from './payment-provider';
 
 const configurableProviders = [
   'FASTFLOW',
@@ -145,6 +146,11 @@ export class PaymentProviderCredentialsService {
           validation.mercadoPagoProof?.status === 'VERIFIED_TEST'
             ? 'VALIDO_AMBIENTE_TEST'
             : (validation.mercadoPagoProof?.status ?? 'VALIDO'),
+        providerAccountIdHash: validation.mercadoPagoProof?.accountIdHash
+          ? validation.mercadoPagoProof.accountIdHash
+          : validation.parceiro?.id
+            ? this.hashProofValue(`account:${validation.parceiro.id}`)
+            : null,
         ...(validation.mercadoPagoProof
           ? {
               environmentProofStatus: validation.mercadoPagoProof.status,
@@ -306,6 +312,99 @@ export class PaymentProviderCredentialsService {
     return this.encryption.decrypt(credential.tokenEncrypted);
   }
 
+  async resolvePixCreationAccess(
+    requestedProvider?: PaymentProviderCode,
+  ): Promise<PixProviderCredentialAccess> {
+    if (requestedProvider === 'MOCK') {
+      return this.mockPixCreationAccess();
+    }
+
+    let provider = requestedProvider;
+    if (!provider) {
+      const defaultProvider = await this.getDefaultProvider();
+      provider =
+        defaultProvider === 'FASTFLOW' || defaultProvider === 'FASTPAY'
+          ? defaultProvider
+          : undefined;
+      if (!provider && (await this.getActiveToken('FASTFLOW'))) provider = 'FASTFLOW';
+      if (!provider && (await this.getActiveToken('FASTPAY'))) provider = 'FASTPAY';
+      if (!provider) return this.mockPixCreationAccess();
+    }
+
+    if (provider === 'MERCADO_PAGO') {
+      await this.ensureEligiblePixCreationProvider(provider);
+      const access = await this.getActiveMercadoPagoAccess();
+      return {
+        provider,
+        token: access.token,
+        credentialId: access.credentialId,
+        environment: access.environment,
+        credentialFingerprint: access.credentialFingerprint,
+        accountIdHash: access.accountIdHash,
+        proofExpiresAt: access.proofExpiresAt,
+      };
+    }
+
+    this.ensureConfigurableProvider(provider);
+    const credential = await this.getActiveCredential(provider);
+    const token = this.encryption.decrypt(credential.tokenEncrypted);
+    return {
+      provider,
+      token,
+      credentialId: credential.id,
+      environment: credential.environment,
+      credentialFingerprint: this.hashProofValue(`credential:${token}`),
+      accountIdHash:
+        credential.providerAccountIdHash ?? credential.environmentProofAccountIdHash ?? null,
+      proofExpiresAt: credential.environmentProofExpiresAt ?? null,
+    };
+  }
+
+  async resolvePixRecoveryAccess(
+    provider: PaymentProviderCode,
+    credentialId: string,
+  ): Promise<PixProviderCredentialAccess> {
+    if (provider === 'MOCK') {
+      throw new BadRequestException('Recuperacao administrativa nao consulta provider MOCK.');
+    }
+    this.ensureConfigurableProvider(provider);
+    const credential = await this.prisma.paymentProviderCredential.findUnique({
+      where: { id: credentialId },
+    });
+    if (!credential || credential.provider !== provider || credential.companyId !== null) {
+      throw new NotFoundException('Credencial informada nao pertence ao provider selecionado.');
+    }
+
+    const token = this.encryption.decrypt(credential.tokenEncrypted);
+    const credentialFingerprint = this.hashProofValue(`credential:${token}`);
+    if (provider === 'MERCADO_PAGO') {
+      const now = new Date();
+      if (
+        credential.environment !== 'TEST' ||
+        this.currentMercadoPagoEnvironment() !== 'TEST' ||
+        credential.environmentProofStatus !== 'VERIFIED_TEST' ||
+        credential.environmentProofEnvironment !== 'TEST' ||
+        !credential.environmentProofAccountIdHash ||
+        credential.environmentProofCredentialFingerprint !== credentialFingerprint ||
+        !credential.environmentProofExpiresAt ||
+        credential.environmentProofExpiresAt <= now
+      ) {
+        throw new BadRequestException('Credencial Mercado Pago sem prova TEST valida e vigente.');
+      }
+    }
+
+    return {
+      provider,
+      token,
+      credentialId: credential.id,
+      environment: credential.environment,
+      credentialFingerprint,
+      accountIdHash:
+        credential.providerAccountIdHash ?? credential.environmentProofAccountIdHash ?? null,
+      proofExpiresAt: credential.environmentProofExpiresAt ?? null,
+    };
+  }
+
   async getActiveMercadoPagoAccess(): Promise<MercadoPagoCredentialAccess> {
     const credential = await this.getActiveCredential('MERCADO_PAGO');
     const token = this.encryption.decrypt(credential.tokenEncrypted);
@@ -373,6 +472,20 @@ export class PaymentProviderCredentialsService {
     return this.encryption.decrypt(credential.webhookSecretEncrypted);
   }
 
+  async resolveWebhookAccess(provider: PaymentProviderCode) {
+    this.ensureConfigurableProvider(provider);
+    const credential = await this.getActiveCredential(provider);
+
+    if (!credential.webhookSecretEncrypted) {
+      throw new NotFoundException('Webhook secret de pagamentos nao configurado.');
+    }
+
+    return {
+      secret: this.encryption.decrypt(credential.webhookSecretEncrypted),
+      access: await this.resolvePixRecoveryAccess(provider, credential.id),
+    };
+  }
+
   private async getActiveCredential(provider: PaymentProviderCode) {
     const credential = await this.prisma.paymentProviderCredential.findFirst({
       where: {
@@ -404,6 +517,18 @@ export class PaymentProviderCredentialsService {
     });
 
     return count > 0;
+  }
+
+  private mockPixCreationAccess(): PixProviderCredentialAccess {
+    return {
+      provider: 'MOCK',
+      token: null,
+      credentialId: null,
+      environment: null,
+      credentialFingerprint: null,
+      accountIdHash: null,
+      proofExpiresAt: null,
+    };
   }
 
   private async validateTokenForProvider(

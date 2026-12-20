@@ -14,6 +14,7 @@ import type {
   PaymentProviderPix,
   PaymentProviderStatus,
   PaymentProviderTransaction,
+  PixProviderCredentialAccess,
 } from './payment-provider';
 
 @Injectable()
@@ -30,6 +31,13 @@ export class PaymentProviderRegistryService implements PaymentProvider {
   ) {}
 
   async createPix(input: CreatePixInput): Promise<PaymentProviderPix> {
+    if (input.credentialAccess) {
+      if (input.provider !== input.credentialAccess.provider) {
+        throw new Error('Provider PIX diverge da identidade reservada.');
+      }
+      return this.byCode(input.credentialAccess.provider).createPix(input);
+    }
+
     if (input.provider) {
       await this.credentials.ensureEligiblePixCreationProvider(input.provider);
       return this.byCode(input.provider).createPix(input);
@@ -60,6 +68,17 @@ export class PaymentProviderRegistryService implements PaymentProvider {
           qrCodeData: null,
           expiresAt: null,
         }));
+  }
+
+  getPixTransactionWithAccess(
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
+  ): Promise<PaymentProviderTransaction> {
+    const selected = this.byCode(access.provider);
+    if (!selected.getPixTransactionWithAccess) {
+      throw new Error('Provider nao suporta consulta com identidade de credencial selada.');
+    }
+    return selected.getPixTransactionWithAccess(providerTransactionId, access);
   }
 
   expirePix(providerTransactionId: string): Promise<PaymentProviderStatus> {

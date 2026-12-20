@@ -20,7 +20,8 @@
     "referrals:replay-contingency": "node dist/src/operations/replay-referral-contingency-events.js",
     "referrals:inspect-schema67": "node dist/src/operations/inspect-referral-schema67.js",
     "auth:recover-admin": "node dist/src/operations/recover-admin-access.js",
-    "auth:inspect-schema68": "node dist/src/operations/inspect-auth-schema68.js"
+    "auth:inspect-schema68": "node dist/src/operations/inspect-auth-schema68.js",
+    "pix:inspect-schema71": "node dist/src/operations/inspect-pix-schema71.js"
   },
   "dependencies": {
     "@crm-novo/shared": "workspace:*",

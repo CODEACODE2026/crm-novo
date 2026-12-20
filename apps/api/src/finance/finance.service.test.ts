@@ -187,6 +187,8 @@ function createFinancePrisma() {
   const events: Array<Record<string, unknown>> = [];
   const auditEvents: Array<Record<string, unknown>> = [];
   const paymentIntents: Array<Record<string, unknown>> = [];
+  const paymentIntentRecoveryReviews: Array<Record<string, unknown>> = [];
+  const paymentIntentRemoteEvents: Array<Record<string, unknown>> = [];
   const webhookEvents: Array<Record<string, unknown>> = [];
   const webhookDeliveries: Array<Record<string, unknown>> = [];
   const reactivation = {
@@ -239,6 +241,7 @@ function createFinancePrisma() {
     }),
     getPixStatus: vi.fn(),
     getPixTransaction: vi.fn(),
+    getPixTransactionWithAccess: vi.fn(),
     cancelPix: vi.fn(),
     markPixPaid: vi.fn(),
   };
@@ -484,6 +487,19 @@ function createFinancePrisma() {
           lastSyncAt: null,
           failureCode: null,
           failureMessage: null,
+          providerTransactionId: null,
+          providerExternalReference: null,
+          providerApplicationId: null,
+          externalDepixId: null,
+          blockchainTxId: null,
+          pixCopyPaste: null,
+          qrCodeData: null,
+          remoteState: null,
+          remoteAttemptedAt: null,
+          remoteConfirmedAt: null,
+          remoteUncertainAt: null,
+          remoteLastErrorCode: null,
+          remoteLastErrorMessage: null,
           ...data,
         };
         paymentIntents.push(intent);
@@ -520,8 +536,29 @@ function createFinancePrisma() {
         Promise.resolve(
           paymentIntents.filter((intent) => intent.receivableId === where.receivableId),
         ),
-      findUnique: ({ where }: { where: { id: string } }) =>
-        Promise.resolve(paymentIntents.find((intent) => intent.id === where.id) ?? null),
+      findUnique: ({
+        where,
+        include,
+      }: {
+        where: { id: string };
+        include?: { receivable?: unknown };
+      }) => {
+        const intent = paymentIntents.find((item) => item.id === where.id);
+        if (!intent) return Promise.resolve(null);
+        return Promise.resolve(
+          include?.receivable
+            ? {
+                ...intent,
+                receivable: {
+                  ...receivable,
+                  client: { ...client, plan },
+                  paymentTransaction:
+                    transactions.find((item) => item.receivableId === receivable.id) ?? null,
+                },
+              }
+            : intent,
+        );
+      },
       findUniqueOrThrow: ({ where }: { where: { id: string } }) => {
         const intent = paymentIntents.find((item) => item.id === where.id);
         if (!intent) throw new Error('Intent not found');
@@ -541,9 +578,16 @@ function createFinancePrisma() {
           id?: string | { not: string };
           receivableId?: string;
           status?: { in?: string[]; not?: string };
+          updatedAt?: Date;
+          providerTransactionId?: string | null;
+          provider?: PaymentProviderCode;
+          remoteState?: string | { in?: string[] };
         };
         data: Record<string, unknown>;
       }) => {
+        const statusWhere = where.status as unknown as
+          string | { in?: string[]; not?: string } | undefined;
+        const remoteStateWhere = where.remoteState;
         const matches = paymentIntents.filter((intent) => {
           const idMatches =
             where.id === undefined
@@ -555,8 +599,22 @@ function createFinancePrisma() {
           return (
             idMatches &&
             (where.receivableId === undefined || intent.receivableId === where.receivableId) &&
-            (where.status?.not === undefined || intent.status !== where.status.not) &&
-            (where.status?.in === undefined || where.status.in.includes(String(intent.status)))
+            (where.updatedAt === undefined ||
+              (intent.updatedAt as Date).getTime() === where.updatedAt.getTime()) &&
+            (where.providerTransactionId === undefined ||
+              intent.providerTransactionId === where.providerTransactionId) &&
+            (where.provider === undefined || intent.provider === where.provider) &&
+            (typeof remoteStateWhere !== 'string' || intent.remoteState === remoteStateWhere) &&
+            (typeof remoteStateWhere === 'string' ||
+              remoteStateWhere?.in === undefined ||
+              remoteStateWhere.in.includes(String(intent.remoteState))) &&
+            (typeof statusWhere !== 'string' || intent.status === statusWhere) &&
+            (typeof statusWhere === 'string' ||
+              statusWhere?.not === undefined ||
+              intent.status !== statusWhere.not) &&
+            (typeof statusWhere === 'string' ||
+              statusWhere?.in === undefined ||
+              statusWhere.in.includes(String(intent.status)))
           );
         });
 
@@ -564,6 +622,46 @@ function createFinancePrisma() {
           Object.assign(intent, data, { updatedAt: new Date('2026-10-10T00:01:00.000Z') });
         });
         return Promise.resolve({ count: matches.length });
+      },
+    },
+    paymentIntentRecoveryReview: {
+      create: ({ data }: { data: Record<string, unknown> }) => {
+        const review = {
+          id: `recovery-review-${paymentIntentRecoveryReviews.length + 1}`,
+          createdAt: new Date(),
+          confirmedAt: null,
+          confirmedByUserId: null,
+          justification: null,
+          ...data,
+        };
+        paymentIntentRecoveryReviews.push(review);
+        return Promise.resolve(review);
+      },
+      findUnique: ({ where }: { where: { id: string } }) =>
+        Promise.resolve(
+          paymentIntentRecoveryReviews.find((review) => review.id === where.id) ?? null,
+        ),
+      findUniqueOrThrow: ({ where }: { where: { id: string } }) => {
+        const review = paymentIntentRecoveryReviews.find((item) => item.id === where.id);
+        if (!review) throw new Error('Recovery review not found');
+        return Promise.resolve(review);
+      },
+      update: ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => {
+        const review = paymentIntentRecoveryReviews.find((item) => item.id === where.id);
+        if (!review) throw new Error('Recovery review not found');
+        Object.assign(review, data);
+        return Promise.resolve(review);
+      },
+    },
+    paymentIntentRemoteEvent: {
+      create: ({ data }: { data: Record<string, unknown> }) => {
+        const event = {
+          id: `remote-event-${paymentIntentRemoteEvents.length + 1}`,
+          createdAt: new Date(),
+          ...data,
+        };
+        paymentIntentRemoteEvents.push(event);
+        return Promise.resolve(event);
       },
     },
     paymentProviderCredential: {
@@ -795,6 +893,7 @@ function createFinancePrisma() {
     plan,
     receivable,
     paymentIntents,
+    paymentIntentRecoveryReviews,
     transactions,
     events,
     auditEvents,
@@ -816,6 +915,8 @@ function createFinancePrisma() {
       messageDispatch: tx.messageDispatch,
       receivable: tx.receivable,
       paymentIntent: tx.paymentIntent,
+      paymentIntentRecoveryReview: tx.paymentIntentRecoveryReview,
+      paymentIntentRemoteEvent: tx.paymentIntentRemoteEvent,
       paymentProviderCredential: tx.paymentProviderCredential,
       paymentWebhookEvent: tx.paymentWebhookEvent,
       paymentWebhookDelivery: tx.paymentWebhookDelivery,
@@ -832,6 +933,10 @@ function createFinancePrisma() {
           events: events.map((event) => ({ ...event })),
           auditEvents: auditEvents.map((event) => ({ ...event })),
           paymentIntents: paymentIntents.map((intent) => ({ ...intent })),
+          paymentIntentRecoveryReviews: paymentIntentRecoveryReviews.map((review) => ({
+            ...review,
+          })),
+          paymentIntentRemoteEvents: paymentIntentRemoteEvents.map((event) => ({ ...event })),
           webhookEvents: webhookEvents.map((event) => ({ ...event })),
           webhookDeliveries: webhookDeliveries.map((delivery) => ({ ...delivery })),
         };
@@ -848,6 +953,16 @@ function createFinancePrisma() {
             events.splice(0, events.length, ...snapshots.events);
             auditEvents.splice(0, auditEvents.length, ...snapshots.auditEvents);
             paymentIntents.splice(0, paymentIntents.length, ...snapshots.paymentIntents);
+            paymentIntentRecoveryReviews.splice(
+              0,
+              paymentIntentRecoveryReviews.length,
+              ...snapshots.paymentIntentRecoveryReviews,
+            );
+            paymentIntentRemoteEvents.splice(
+              0,
+              paymentIntentRemoteEvents.length,
+              ...snapshots.paymentIntentRemoteEvents,
+            );
             webhookEvents.splice(0, webhookEvents.length, ...snapshots.webhookEvents);
             webhookDeliveries.splice(0, webhookDeliveries.length, ...snapshots.webhookDeliveries);
             throw error;
@@ -869,6 +984,33 @@ function createFinancePrisma() {
         accountIdHash: 'sha256:account',
         proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
       }),
+      resolveWebhookAccess: vi.fn().mockImplementation((providerCode: PaymentProviderCode) =>
+        Promise.resolve({
+          secret: 'webhook-secret',
+          access: {
+            provider: providerCode,
+            token: 'not-a-real-token',
+            credentialId: '11111111-1111-4111-8111-111111111111',
+            environment: providerCode === 'MERCADO_PAGO' ? 'TEST' : 'PRODUCTION',
+            credentialFingerprint: 'sha256:credential',
+            accountIdHash: 'sha256:account',
+            proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          },
+        }),
+      ),
+      resolvePixRecoveryAccess: vi
+        .fn()
+        .mockImplementation((providerCode: PaymentProviderCode, credentialId: string) =>
+          Promise.resolve({
+            provider: providerCode,
+            token: 'not-a-real-token',
+            credentialId,
+            environment: providerCode === 'MERCADO_PAGO' ? 'TEST' : 'PRODUCTION',
+            credentialFingerprint: `sha256:${credentialId}`,
+            accountIdHash: `sha256:account:${credentialId}`,
+            proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+          }),
+        ),
     },
     config: {
       get: vi.fn((key: string): string | undefined => new Map<string, string>().get(key)),
@@ -1044,6 +1186,81 @@ function reconciliationTransaction(
     failureCode: null,
     failureMessage: null,
   };
+}
+
+function uncertainRecoveryTransaction(
+  overrides: Partial<PaymentProviderTransaction> = {},
+): PaymentProviderTransaction {
+  const credentialId = overrides.providerCredentialId ?? 'credential-fastflow';
+  return {
+    provider: 'FASTFLOW',
+    providerTransactionId: '193023',
+    externalStatus: 'pending',
+    externalDepixId: null,
+    blockchainTxId: null,
+    status: 'WAITING_PAYMENT',
+    amount: new Prisma.Decimal('30.00'),
+    pixCopyPaste: 'pix-existing-193023',
+    qrCodeData: 'qr-existing-193023',
+    expiresAt: new Date('2026-12-18T23:03:40.000Z'),
+    paidAt: null,
+    failureCode: null,
+    failureMessage: null,
+    externalReference: null,
+    environment: 'PRODUCTION',
+    providerCredentialId: credentialId,
+    providerCredentialFingerprint: `sha256:${credentialId}`,
+    providerAccountIdHash: `sha256:account:${credentialId}`,
+    createdAt: new Date('2026-12-18T22:33:40.000Z'),
+    payerPhone: null,
+    ...overrides,
+  };
+}
+
+function seedLegacyUncertainIntent(
+  fake: ReturnType<typeof createFinancePrisma>,
+  name = 'MAIQUISON',
+) {
+  Object.assign(fake.client, { name });
+  Object.assign(fake.receivable, {
+    amount: new Prisma.Decimal('30.00'),
+    status: 'PAGO',
+    paidAt: new Date('2026-12-19T00:00:00.000Z'),
+  });
+  const intent = {
+    id: `legacy-${name.toLowerCase()}`,
+    receivableId: fake.receivable.id,
+    paymentGroupId: null,
+    provider: 'MOCK',
+    providerEnvironment: null,
+    providerTransactionId: null,
+    providerExternalReference: null,
+    providerCredentialId: null,
+    providerCredentialFingerprint: null,
+    providerAccountIdHash: null,
+    providerApplicationId: null,
+    externalStatus: null,
+    externalDepixId: null,
+    blockchainTxId: null,
+    status: 'CREATED',
+    amount: new Prisma.Decimal('30.00'),
+    pixCopyPaste: null,
+    qrCodeData: null,
+    expiresAt: new Date('2026-12-18T23:03:40.000Z'),
+    paidAt: null,
+    lastSyncAt: null,
+    failureCode: null,
+    failureMessage: null,
+    remoteState: null,
+    remoteConfirmedAt: null,
+    remoteUncertainAt: null,
+    remoteLastErrorCode: null,
+    remoteLastErrorMessage: null,
+    createdAt: new Date('2026-12-18T22:33:40.000Z'),
+    updatedAt: new Date('2026-12-18T22:33:40.000Z'),
+  };
+  fake.paymentIntents.push(intent);
+  return intent;
 }
 
 function mercadoPagoReconciliationTransaction(
@@ -4086,7 +4303,7 @@ describe('FinanceService', () => {
     expect(intent.provider).toBe('FASTFLOW');
   });
 
-  it('keeps default provider selection when grouped PIX is created without an explicit provider', async () => {
+  it('persists the resolved fallback provider before grouped PIX creation', async () => {
     const fake = createGroupedFinancePrisma();
     const service = new FinanceService(
       fake.prisma as never,
@@ -4101,7 +4318,7 @@ describe('FinanceService', () => {
     );
 
     const input = fake.provider.createPix.mock.calls[0]?.[0] as Record<string, unknown>;
-    expect(input).not.toHaveProperty('provider');
+    expect(input).toHaveProperty('provider', 'MOCK');
   });
 
   it('persists a grouped PIX when the provider result has a normalized numeric transaction ID', async () => {
@@ -6002,13 +6219,26 @@ describe('FinanceService', () => {
       qrCodeData: 'qr-code-data',
       expiresAt: new Date('2026-10-10T00:30:00.000Z'),
     } as never);
-    fake.tx.paymentIntent.update = vi.fn(() => {
-      throw new Prisma.PrismaClientValidationError(
-        'Argument providerTransactionId: Expected String or Null, provided Int.',
-        { clientVersion: 'test' },
-      );
-    });
-    fake.prisma.paymentIntent.update = fake.tx.paymentIntent.update;
+    const originalUpdateMany = fake.tx.paymentIntent.updateMany;
+    fake.tx.paymentIntent.updateMany = vi.fn(
+      (args: {
+        where: {
+          id?: string | { not: string };
+          receivableId?: string;
+          status?: { in?: string[]; not?: string };
+        };
+        data: Record<string, unknown>;
+      }) => {
+        if ('providerTransactionId' in args.data) {
+          throw new Prisma.PrismaClientValidationError(
+            'Argument providerTransactionId: Expected String or Null, provided Int.',
+            { clientVersion: 'test' },
+          );
+        }
+        return originalUpdateMany(args);
+      },
+    );
+    fake.prisma.paymentIntent.updateMany = fake.tx.paymentIntent.updateMany;
     const service = new FinanceService(
       fake.prisma as never,
       fake.provider,
@@ -6827,8 +7057,8 @@ describe('FinanceService', () => {
       provider: previous.provider,
       status: 'CREATED',
     });
-    expect(fake.paymentIntents[1]!.providerTransactionId).toBeUndefined();
-    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeUndefined();
+    expect(fake.paymentIntents[1]!.providerTransactionId).toBeNull();
+    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeNull();
     expect(fake.receivable.status).toBe('PENDENTE');
     expect(fake.transactions).toHaveLength(0);
   });
@@ -6906,13 +7136,20 @@ describe('FinanceService', () => {
     );
 
     const previous = await service.createReceivablePix(fake.receivable.id, actorUserId);
-    const originalUpdate = fake.prisma.paymentIntent.update;
-    let updateCalls = 0;
-    fake.prisma.paymentIntent.update = vi.fn(
-      (args: { where: { id: string }; data: Record<string, unknown> }) => {
-        updateCalls += 1;
-        if (updateCalls === 2) throw new Error('forced local persistence failure');
-        return originalUpdate(args);
+    const originalUpdateMany = fake.prisma.paymentIntent.updateMany;
+    fake.prisma.paymentIntent.updateMany = vi.fn(
+      (args: {
+        where: {
+          id?: string | { not: string };
+          receivableId?: string;
+          status?: { in?: string[]; not?: string };
+        };
+        data: Record<string, unknown>;
+      }) => {
+        if ('providerTransactionId' in args.data) {
+          throw new Error('forced local persistence failure');
+        }
+        return originalUpdateMany(args);
       },
     );
 
@@ -6935,8 +7172,8 @@ describe('FinanceService', () => {
       provider: previous.provider,
       status: 'CREATED',
     });
-    expect(fake.paymentIntents[1]!.providerTransactionId).toBeUndefined();
-    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeUndefined();
+    expect(fake.paymentIntents[1]!.providerTransactionId).toBeNull();
+    expect(fake.paymentIntents[1]!.pixCopyPaste).toBeNull();
     expect(fake.receivable.status).toBe('PENDENTE');
     expect(fake.transactions).toHaveLength(0);
   });
@@ -10509,8 +10746,19 @@ describe('FinanceService', () => {
 
   it('accepts FastPIX HMAC with FastPIX secret and rejects the FastFlow secret', async () => {
     const fake = createFinancePrisma();
-    fake.credentials.getWebhookSecret.mockImplementation((provider: string) =>
-      Promise.resolve(provider === 'FASTPIX' ? 'fastpix-secret' : 'fastflow-secret'),
+    fake.credentials.resolveWebhookAccess.mockImplementation((provider: string) =>
+      Promise.resolve({
+        secret: provider === 'FASTPIX' ? 'fastpix-secret' : 'fastflow-secret',
+        access: {
+          provider,
+          token: 'not-a-real-token',
+          credentialId: '11111111-1111-4111-8111-111111111111',
+          environment: 'PRODUCTION',
+          credentialFingerprint: 'sha256:credential',
+          accountIdHash: 'sha256:account',
+          proofExpiresAt: null,
+        },
+      }),
     );
     const service = createFinanceService(fake);
     const intent = await service.createReceivablePix(fake.receivable.id, actorUserId);
@@ -10716,7 +10964,7 @@ describe('FinanceService', () => {
 
   it('rejects payment webhooks when the configured secret is absent', async () => {
     const fake = createFinancePrisma();
-    fake.credentials.getWebhookSecret.mockRejectedValueOnce(new NotFoundException('missing'));
+    fake.credentials.resolveWebhookAccess.mockRejectedValueOnce(new NotFoundException('missing'));
     const service = new FinanceService(
       fake.prisma as never,
       fake.provider,
@@ -11500,5 +11748,147 @@ describe('FinanceService', () => {
     expect(fake.auditEvents).toContainEqual(expect.objectContaining({ eventType: 'CANCELED' }));
     expect(fake.events).toHaveLength(0);
     expect(fake.tx.messageDispatch.updateMany).not.toHaveBeenCalled();
+  });
+
+  it.each(['Paulo', 'Malael', 'Thayssa', 'MAIQUISON'])(
+    'adopts legacy MOCK reservation for %s as history only without financial effects',
+    async (clientName) => {
+      const fake = createFinancePrisma();
+      const intent = seedLegacyUncertainIntent(fake, clientName);
+      const service = createFinanceService(fake);
+      fake.provider.getPixTransactionWithAccess.mockResolvedValue(
+        uncertainRecoveryTransaction({
+          providerTransactionId: clientName === 'MAIQUISON' ? '193023' : `legacy-${clientName}`,
+        }),
+      );
+
+      const preview = await service.previewUncertainPixRecovery(
+        intent.id,
+        {
+          provider: 'FASTFLOW',
+          providerTransactionId: clientName === 'MAIQUISON' ? '193023' : `legacy-${clientName}`,
+          credentialId: 'credential-fastflow',
+        },
+        actorUserId,
+      );
+      expect(preview).toMatchObject({ adoptable: true, historicalOnly: true });
+
+      const adopted = await service.confirmUncertainPixRecovery(
+        intent.id,
+        {
+          reviewId: preview.reviewId,
+          justification: 'Vinculo historico comprovado pelo operador.',
+        },
+        actorUserId,
+      );
+
+      expect(adopted).toMatchObject({
+        provider: 'FASTFLOW',
+        providerTransactionId: clientName === 'MAIQUISON' ? '193023' : `legacy-${clientName}`,
+        pixCopyPaste: null,
+        qrCodeData: null,
+        recoveryMode: 'HISTORICAL_ONLY',
+      });
+      expect(fake.receivable).toMatchObject({ status: 'PAGO' });
+      expect(fake.transactions).toHaveLength(0);
+      expect(fake.auditEvents).toHaveLength(0);
+    },
+  );
+
+  it('keeps simultaneous recovery confirmation idempotent', async () => {
+    const fake = createFinancePrisma();
+    const intent = seedLegacyUncertainIntent(fake);
+    const service = createFinanceService(fake);
+    fake.provider.getPixTransactionWithAccess.mockResolvedValue(uncertainRecoveryTransaction());
+    const preview = await service.previewUncertainPixRecovery(
+      intent.id,
+      {
+        provider: 'FASTFLOW',
+        providerTransactionId: '193023',
+        credentialId: 'credential-fastflow',
+      },
+      actorUserId,
+    );
+
+    const [first, second] = await Promise.all([
+      service.confirmUncertainPixRecovery(
+        intent.id,
+        { reviewId: preview.reviewId, justification: 'Primeira confirmacao administrativa.' },
+        actorUserId,
+      ),
+      service.confirmUncertainPixRecovery(
+        intent.id,
+        { reviewId: preview.reviewId, justification: 'Confirmacao concorrente idempotente.' },
+        actorUserId,
+      ),
+    ]);
+
+    expect(first.providerTransactionId).toBe('193023');
+    expect(second.providerTransactionId).toBe('193023');
+    expect(fake.paymentIntentRecoveryReviews).toHaveLength(1);
+    expect(fake.transactions).toHaveLength(0);
+  });
+
+  it('blocks recovery when the provider transaction is linked to another receivable', async () => {
+    const fake = createFinancePrisma();
+    const intent = seedLegacyUncertainIntent(fake);
+    fake.paymentIntents.push({
+      ...intent,
+      id: 'other-intent',
+      receivableId: 'other-receivable',
+      provider: 'FASTFLOW',
+      providerTransactionId: '193023',
+    });
+    const service = createFinanceService(fake);
+    fake.provider.getPixTransactionWithAccess.mockResolvedValue(uncertainRecoveryTransaction());
+
+    const preview = await service.previewUncertainPixRecovery(
+      intent.id,
+      {
+        provider: 'FASTFLOW',
+        providerTransactionId: '193023',
+        credentialId: 'credential-fastflow',
+      },
+      actorUserId,
+    );
+
+    expect(preview.adoptable).toBe(false);
+    expect(preview.blockers).toContainEqual(
+      expect.objectContaining({ code: 'TRANSACTION_ALREADY_LINKED' }),
+    );
+  });
+
+  it('revalidates the exact credential at confirmation time', async () => {
+    const fake = createFinancePrisma();
+    const intent = seedLegacyUncertainIntent(fake);
+    const service = createFinanceService(fake);
+    fake.provider.getPixTransactionWithAccess.mockResolvedValue(uncertainRecoveryTransaction());
+    const preview = await service.previewUncertainPixRecovery(
+      intent.id,
+      {
+        provider: 'FASTFLOW',
+        providerTransactionId: '193023',
+        credentialId: 'credential-fastflow',
+      },
+      actorUserId,
+    );
+    fake.credentials.resolvePixRecoveryAccess.mockResolvedValueOnce({
+      provider: 'FASTFLOW',
+      token: 'rotated-token',
+      credentialId: 'credential-fastflow',
+      environment: 'PRODUCTION',
+      credentialFingerprint: 'sha256:rotated',
+      accountIdHash: 'sha256:account:rotated',
+      proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+    });
+
+    await expect(
+      service.confirmUncertainPixRecovery(
+        intent.id,
+        { reviewId: preview.reviewId, justification: 'Tentativa apos troca de credencial.' },
+        actorUserId,
+      ),
+    ).rejects.toThrow('credencial e conta selecionadas');
+    expect(fake.paymentIntents[0]).toMatchObject({ provider: 'MOCK', providerTransactionId: null });
   });
 });

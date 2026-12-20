@@ -60,6 +60,10 @@ import {
   ReconcileReceivablePixPreviewDto,
 } from './dto/reconcile-receivable-pix.dto';
 import {
+  ConfirmUncertainPixRecoveryDto,
+  PreviewUncertainPixRecoveryDto,
+} from './dto/recover-uncertain-pix.dto';
+import {
   RecoverReceivablePixReplacementDto,
   RecoverReceivablePixReplacementPreviewDto,
   ReplaceReceivablePixDto,
@@ -70,6 +74,8 @@ import { UpdateManualTransactionDto } from './dto/update-manual-transaction.dto'
 import {
   PAYMENT_PROVIDER,
   type PaymentProvider,
+  type PaymentProviderPix,
+  type PixProviderCredentialAccess,
   type PaymentProviderStatus,
   type PaymentProviderTransaction,
 } from './payments/payment-provider';
@@ -84,6 +90,16 @@ const receivedTransactionOrigins: FinancialTransactionOrigin[] = [
 ];
 const pixExpirationMinutes = 30;
 const identicalManualChargeAuthorizationMinutes = 10;
+const pixRecoveryReviewMinutes = 10;
+
+class PixLateResultError extends ConflictException {
+  constructor(
+    message: string,
+    readonly providerTransactionId: string | number,
+  ) {
+    super(message);
+  }
+}
 const supportedTransactionWebhookEvents = new Set([
   'transaction.created',
   'transaction.approved',
@@ -169,6 +185,11 @@ type MercadoPagoWebhookDeliveryIdentity = {
   signatureTimestamp: bigint;
 };
 
+type AuthenticatedWebhookAccess = {
+  secret: string;
+  access: PixProviderCredentialAccess;
+};
+
 type PixReconciliationBlocker = {
   code: string;
   message: string;
@@ -186,6 +207,8 @@ type PixRecoveryCredentialIdentity = {
   accountIdHash: string | null;
   proofExpiresAt: Date | null;
 };
+
+type UncertainPixRecoveryBlocker = PixReconciliationBlocker;
 
 type GroupReceivable = Prisma.ReceivableGetPayload<{
   include: {
@@ -1071,17 +1094,32 @@ export class FinanceService {
           authorization.allowInternationalManual === true ||
             authorization.automatedBilling === true,
         );
-        const provider = await this.resolvePixProvider({
+        const requestedProvider = await this.resolvePixProvider({
           explicitProvider: dto.provider,
           client: receivable.client,
         });
+        const credentialAccess = await this.resolvePixCreationAccess(requestedProvider);
+        const provider = credentialAccess.provider;
         const created = await tx.paymentIntent.create({
           data: {
             receivableId: receivable.id,
-            provider: provider ?? 'MOCK',
+            provider,
+            providerEnvironment: credentialAccess.environment,
+            providerCredentialId: credentialAccess.credentialId,
+            providerCredentialFingerprint: credentialAccess.credentialFingerprint,
+            providerAccountIdHash: credentialAccess.accountIdHash,
             status: 'CREATED',
+            remoteState: 'RESERVED',
             amount: receivable.amount,
             expiresAt,
+          },
+        });
+        await this.createPixRemoteEvent(tx, {
+          data: {
+            paymentIntentId: created.id,
+            type: 'RESERVED',
+            provider,
+            metadata: this.pixRemoteIdentityMetadata(credentialAccess),
           },
         });
 
@@ -1089,6 +1127,7 @@ export class FinanceService {
           created: true as const,
           intent: created,
           provider,
+          credentialAccess,
           receivable,
           pixPayer,
           expiresAt,
@@ -1109,94 +1148,138 @@ export class FinanceService {
       }
 
       const payerEmail = dto.payerEmail ?? reservation.receivable.client?.email ?? undefined;
-      const providerPix = await this.paymentProvider.createPix({
-        ...(reservation.provider ? { provider: reservation.provider } : {}),
-        receivableId: reservation.receivable.id,
-        amount: reservation.receivable.amount,
-        description: reservation.receivable.description,
-        expiresAt: reservation.expiresAt,
-        clientName: reservation.pixPayer.name,
-        ...(payerEmail ? { payerEmail } : {}),
-        ...(reservation.pixPayer.providerPhone
-          ? { payerPhone: reservation.pixPayer.providerPhone }
-          : {}),
-        idempotencyKey: reservation.intent.id,
-        externalReference: reservation.intent.id,
-        notificationUrl: this.getPaymentNotificationUrl(),
-      });
-
-      const intent = await this.prisma.$transaction(async (tx) => {
-        const created = await tx.paymentIntent.update({
-          where: { id: reservation.intent.id },
-          data: {
-            provider: providerPix.provider,
-            providerEnvironment: providerPix.providerEnvironment ?? null,
-            providerCredentialId: providerPix.providerCredentialId ?? null,
-            providerCredentialFingerprint: providerPix.providerCredentialFingerprint ?? null,
-            providerAccountIdHash: providerPix.providerAccountIdHash ?? null,
-            providerApplicationId: providerPix.providerApplicationId ?? null,
-            providerTransactionId: this.normalizeCreatedProviderTransactionId(
-              providerPix.providerTransactionId,
-            ),
-            providerExternalReference:
-              providerPix.provider === 'MERCADO_PAGO'
-                ? (providerPix.externalReference ?? reservation.intent.id)
-                : null,
-            externalStatus: providerPix.externalStatus,
-            externalDepixId: providerPix.externalDepixId,
-            blockchainTxId: providerPix.blockchainTxId,
-            status: providerPix.status,
-            amount: providerPix.amount,
-            pixCopyPaste: providerPix.pixCopyPaste,
-            qrCodeData: providerPix.qrCodeData,
-            expiresAt: providerPix.expiresAt,
-            lastSyncAt: new Date(),
-          },
-        });
-
-        await this.createReceivableAuditEvent(tx, {
+      await this.markPixRemoteDispatching(reservation.intent.id, reservation.provider);
+      let providerPix: PaymentProviderPix;
+      try {
+        providerPix = await this.paymentProvider.createPix({
+          provider: reservation.provider,
+          credentialAccess: reservation.credentialAccess,
           receivableId: reservation.receivable.id,
-          paymentIntentId: created.id,
-          eventType: 'PIX_CREATED',
-          actorUserId,
-          provider: created.provider,
-          providerTransactionId: created.providerTransactionId,
-          payerNameSnapshot:
-            reservation.receivable.payerName ?? reservation.receivable.client?.name ?? null,
-          payerPhoneMasked: this.maskPhone(
-            reservation.receivable.payerPhoneNormalized ?? reservation.pixPayer.phoneNormalized,
-          ),
-          metadata: {
-            paymentIntentId: created.id,
-            amount: reservation.receivable.amount.toString(),
-            purpose: reservation.receivable.purpose,
-          },
+          amount: reservation.receivable.amount,
+          description: reservation.receivable.description,
+          expiresAt: reservation.expiresAt,
+          clientName: reservation.pixPayer.name,
+          ...(payerEmail ? { payerEmail } : {}),
+          ...(reservation.pixPayer.providerPhone
+            ? { payerPhone: reservation.pixPayer.providerPhone }
+            : {}),
+          idempotencyKey: reservation.intent.id,
+          externalReference: reservation.intent.id,
+          notificationUrl: this.getPaymentNotificationUrl(),
         });
+      } catch (error) {
+        await this.markPixRemoteUncertain(reservation.intent.id, reservation.provider, error);
+        throw error;
+      }
 
-        if (reservation.receivable.clientId) {
-          await tx.clientEvent.create({
+      const intent = await this.prisma
+        .$transaction(async (tx) => {
+          const confirmed = await tx.paymentIntent.updateMany({
+            where: {
+              id: reservation.intent.id,
+              status: 'CREATED',
+              providerTransactionId: null,
+              remoteState: { in: ['DISPATCHING', 'UNCERTAIN'] },
+            },
             data: {
-              clientId: reservation.receivable.clientId,
-              type: 'PIX_PAYMENT_INTENT_CREATED',
-              title:
-                reservation.receivable.purpose === 'MANUAL_CHARGE'
-                  ? 'PIX de cobranca avulsa gerado.'
-                  : 'PIX gerado.',
-              description: `${this.formatCurrency(reservation.receivable.amount)} referente a ${reservation.receivable.description}.`,
-              metadata: {
-                receivableId: reservation.receivable.id,
-                paymentIntentId: created.id,
-                provider: created.provider,
-                providerTransactionId: created.providerTransactionId,
-                purpose: reservation.receivable.purpose,
-              },
-              createdByUserId: actorUserId,
+              provider: providerPix.provider,
+              providerEnvironment: providerPix.providerEnvironment ?? null,
+              providerCredentialId: providerPix.providerCredentialId ?? null,
+              providerCredentialFingerprint: providerPix.providerCredentialFingerprint ?? null,
+              providerAccountIdHash: providerPix.providerAccountIdHash ?? null,
+              providerApplicationId: providerPix.providerApplicationId ?? null,
+              providerTransactionId: this.normalizeCreatedProviderTransactionId(
+                providerPix.providerTransactionId,
+              ),
+              providerExternalReference:
+                providerPix.provider === 'MERCADO_PAGO'
+                  ? (providerPix.externalReference ?? reservation.intent.id)
+                  : null,
+              externalStatus: providerPix.externalStatus,
+              externalDepixId: providerPix.externalDepixId,
+              blockchainTxId: providerPix.blockchainTxId,
+              status: providerPix.status,
+              amount: providerPix.amount,
+              pixCopyPaste: providerPix.pixCopyPaste,
+              qrCodeData: providerPix.qrCodeData,
+              expiresAt: providerPix.expiresAt,
+              lastSyncAt: new Date(),
+              remoteState: 'CONFIRMED',
+              remoteConfirmedAt: new Date(),
+              remoteUncertainAt: null,
+              remoteLastErrorCode: null,
+              remoteLastErrorMessage: null,
             },
           });
-        }
+          if (confirmed.count !== 1) {
+            throw new PixLateResultError(
+              'Resultado PIX recebido apos mudanca de estado; reconciliacao obrigatoria.',
+              providerPix.providerTransactionId,
+            );
+          }
+          const created = await tx.paymentIntent.findUniqueOrThrow({
+            where: { id: reservation.intent.id },
+          });
+          await this.createPixRemoteEvent(tx, {
+            data: {
+              paymentIntentId: created.id,
+              type: 'CONFIRMED',
+              provider: created.provider,
+              metadata: { providerTransactionId: created.providerTransactionId },
+            },
+          });
 
-        return created;
-      });
+          await this.createReceivableAuditEvent(tx, {
+            receivableId: reservation.receivable.id,
+            paymentIntentId: created.id,
+            eventType: 'PIX_CREATED',
+            actorUserId,
+            provider: created.provider,
+            providerTransactionId: created.providerTransactionId,
+            payerNameSnapshot:
+              reservation.receivable.payerName ?? reservation.receivable.client?.name ?? null,
+            payerPhoneMasked: this.maskPhone(
+              reservation.receivable.payerPhoneNormalized ?? reservation.pixPayer.phoneNormalized,
+            ),
+            metadata: {
+              paymentIntentId: created.id,
+              amount: reservation.receivable.amount.toString(),
+              purpose: reservation.receivable.purpose,
+            },
+          });
+
+          if (reservation.receivable.clientId) {
+            await tx.clientEvent.create({
+              data: {
+                clientId: reservation.receivable.clientId,
+                type: 'PIX_PAYMENT_INTENT_CREATED',
+                title:
+                  reservation.receivable.purpose === 'MANUAL_CHARGE'
+                    ? 'PIX de cobranca avulsa gerado.'
+                    : 'PIX gerado.',
+                description: `${this.formatCurrency(reservation.receivable.amount)} referente a ${reservation.receivable.description}.`,
+                metadata: {
+                  receivableId: reservation.receivable.id,
+                  paymentIntentId: created.id,
+                  provider: created.provider,
+                  providerTransactionId: created.providerTransactionId,
+                  purpose: reservation.receivable.purpose,
+                },
+                createdByUserId: actorUserId,
+              },
+            });
+          }
+
+          return created;
+        })
+        .catch(async (error) => {
+          if (error instanceof PixLateResultError) {
+            await this.recordPixLateResult(reservation.intent.id, reservation.provider, error);
+          } else {
+            await this.markPixRemoteUncertain(reservation.intent.id, reservation.provider, error);
+          }
+          throw error;
+        });
 
       return this.presentPaymentIntent(intent);
     } catch (error) {
@@ -1293,10 +1376,7 @@ export class FinanceService {
 
         this.throwPixReplacementBlockers(inspection.blockers);
 
-        const credentialIdentity = await this.resolvePixRecoveryCredentialIdentity(
-          dto.provider,
-          tx,
-        );
+        const credentialAccess = await this.resolvePixCreationAccess(dto.provider);
 
         const expiresAt = new Date(Date.now() + pixExpirationMinutes * 60 * 1000);
         const pixPayer = this.resolveReceivablePixPayer(
@@ -1314,14 +1394,23 @@ export class FinanceService {
           data: {
             receivableId: receivable.id,
             provider: dto.provider,
-            providerEnvironment: credentialIdentity?.environment ?? null,
-            providerCredentialId: credentialIdentity?.credentialId ?? null,
-            providerCredentialFingerprint: credentialIdentity?.credentialFingerprint ?? null,
-            providerAccountIdHash: credentialIdentity?.accountIdHash ?? null,
+            providerEnvironment: credentialAccess.environment,
+            providerCredentialId: credentialAccess.credentialId,
+            providerCredentialFingerprint: credentialAccess.credentialFingerprint,
+            providerAccountIdHash: credentialAccess.accountIdHash,
             providerExternalReference: replacementReference,
             status: 'CREATED',
+            remoteState: 'RESERVED',
             amount: receivable.amount,
             expiresAt,
+          },
+        });
+        await this.createPixRemoteEvent(tx, {
+          data: {
+            paymentIntentId: reserved.id,
+            type: 'RESERVED',
+            provider: credentialAccess.provider,
+            metadata: this.pixRemoteIdentityMetadata(credentialAccess),
           },
         });
 
@@ -1333,6 +1422,7 @@ export class FinanceService {
           pixPayer,
           payerEmail,
           expiresAt,
+          credentialAccess,
         };
       });
 
@@ -1347,104 +1437,148 @@ export class FinanceService {
         return this.presentPaymentIntent(reservation.intent);
       }
 
-      const providerPix = await this.paymentProvider.createPix({
-        provider: dto.provider,
-        receivableId: reservation.receivable.id,
-        amount: reservation.receivable.amount,
-        description: reservation.receivable.description,
-        expiresAt: reservation.expiresAt,
-        clientName: reservation.pixPayer.name,
-        ...(reservation.payerEmail ? { payerEmail: reservation.payerEmail } : {}),
-        ...(reservation.pixPayer.providerPhone
-          ? { payerPhone: reservation.pixPayer.providerPhone }
-          : {}),
-        idempotencyKey: reservation.intent.id,
-        externalReference: replacementReference,
-        notificationUrl: this.getPaymentNotificationUrl(),
-      });
-
-      const intent = await this.prisma.$transaction(async (tx) => {
-        const created = await tx.paymentIntent.update({
-          where: { id: reservation.intent.id },
-          data: {
-            provider: providerPix.provider,
-            providerEnvironment:
-              providerPix.providerEnvironment ?? reservation.intent.providerEnvironment,
-            providerCredentialId:
-              providerPix.providerCredentialId ?? reservation.intent.providerCredentialId,
-            providerCredentialFingerprint:
-              providerPix.providerCredentialFingerprint ??
-              reservation.intent.providerCredentialFingerprint,
-            providerAccountIdHash:
-              providerPix.providerAccountIdHash ?? reservation.intent.providerAccountIdHash,
-            providerApplicationId: providerPix.providerApplicationId ?? null,
-            providerTransactionId: this.normalizeCreatedProviderTransactionId(
-              providerPix.providerTransactionId,
-            ),
-            providerExternalReference:
-              providerPix.externalReference ?? reservation.intent.providerExternalReference,
-            externalStatus: providerPix.externalStatus,
-            externalDepixId: providerPix.externalDepixId,
-            blockchainTxId: providerPix.blockchainTxId,
-            status: providerPix.status,
-            amount: providerPix.amount,
-            pixCopyPaste: providerPix.pixCopyPaste,
-            qrCodeData: providerPix.qrCodeData,
-            expiresAt: providerPix.expiresAt,
-            lastSyncAt: new Date(),
-          },
-        });
-
-        await this.createReceivableAuditEvent(tx, {
+      await this.markPixRemoteDispatching(reservation.intent.id, dto.provider);
+      let providerPix: PaymentProviderPix;
+      try {
+        providerPix = await this.paymentProvider.createPix({
+          provider: dto.provider,
+          credentialAccess: reservation.credentialAccess,
           receivableId: reservation.receivable.id,
-          paymentIntentId: created.id,
-          eventType: 'PIX_REPLACED',
-          actorUserId,
-          provider: created.provider,
-          providerTransactionId: created.providerTransactionId,
-          payerNameSnapshot:
-            reservation.receivable.payerName ?? reservation.receivable.client?.name ?? null,
-          payerPhoneMasked: this.maskPhone(
-            reservation.receivable.payerPhoneNormalized ?? reservation.pixPayer.phoneNormalized,
-          ),
-          metadata: {
-            paymentIntentId: created.id,
-            previousPaymentIntentId: reservation.previousIntent.id,
-            previousProvider: reservation.previousIntent.provider,
-            previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
-            replacement: true,
-            idempotencyKey: dto.idempotencyKey ?? null,
-          },
+          amount: reservation.receivable.amount,
+          description: reservation.receivable.description,
+          expiresAt: reservation.expiresAt,
+          clientName: reservation.pixPayer.name,
+          ...(reservation.payerEmail ? { payerEmail: reservation.payerEmail } : {}),
+          ...(reservation.pixPayer.providerPhone
+            ? { payerPhone: reservation.pixPayer.providerPhone }
+            : {}),
+          idempotencyKey: reservation.intent.id,
+          externalReference: replacementReference,
+          notificationUrl: this.getPaymentNotificationUrl(),
         });
+      } catch (error) {
+        await this.markPixRemoteUncertain(reservation.intent.id, dto.provider, error);
+        throw error;
+      }
 
-        if (reservation.receivable.clientId) {
-          await tx.clientEvent.create({
+      const intent = await this.prisma
+        .$transaction(async (tx) => {
+          const confirmed = await tx.paymentIntent.updateMany({
+            where: {
+              id: reservation.intent.id,
+              status: 'CREATED',
+              providerTransactionId: null,
+              remoteState: { in: ['DISPATCHING', 'UNCERTAIN'] },
+            },
             data: {
-              clientId: reservation.receivable.clientId,
-              type: 'PIX_PAYMENT_INTENT_CREATED',
-              title: 'Novo PIX gerado para substituir tentativa anterior.',
-              description:
-                dto.reason?.trim() ||
-                'Operador gerou nova tentativa de PIX sem cancelar a transacao anterior no provider.',
-              metadata: {
-                receivableId: reservation.receivable.id,
-                previousPaymentIntentId: reservation.previousIntent.id,
-                previousProvider: reservation.previousIntent.provider,
-                previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
-                paymentIntentId: created.id,
-                provider: created.provider,
-                providerTransactionId: created.providerTransactionId,
-                replacement: true,
-                idempotencyKey: dto.idempotencyKey ?? null,
-                purpose: reservation.receivable.purpose,
-              },
-              createdByUserId: actorUserId,
+              provider: providerPix.provider,
+              providerEnvironment:
+                providerPix.providerEnvironment ?? reservation.intent.providerEnvironment,
+              providerCredentialId:
+                providerPix.providerCredentialId ?? reservation.intent.providerCredentialId,
+              providerCredentialFingerprint:
+                providerPix.providerCredentialFingerprint ??
+                reservation.intent.providerCredentialFingerprint,
+              providerAccountIdHash:
+                providerPix.providerAccountIdHash ?? reservation.intent.providerAccountIdHash,
+              providerApplicationId: providerPix.providerApplicationId ?? null,
+              providerTransactionId: this.normalizeCreatedProviderTransactionId(
+                providerPix.providerTransactionId,
+              ),
+              providerExternalReference:
+                providerPix.externalReference ?? reservation.intent.providerExternalReference,
+              externalStatus: providerPix.externalStatus,
+              externalDepixId: providerPix.externalDepixId,
+              blockchainTxId: providerPix.blockchainTxId,
+              status: providerPix.status,
+              amount: providerPix.amount,
+              pixCopyPaste: providerPix.pixCopyPaste,
+              qrCodeData: providerPix.qrCodeData,
+              expiresAt: providerPix.expiresAt,
+              lastSyncAt: new Date(),
+              remoteState: 'CONFIRMED',
+              remoteConfirmedAt: new Date(),
+              remoteUncertainAt: null,
+              remoteLastErrorCode: null,
+              remoteLastErrorMessage: null,
             },
           });
-        }
+          if (confirmed.count !== 1) {
+            throw new PixLateResultError(
+              'Resultado da substituicao chegou apos mudanca de estado; reconciliacao obrigatoria.',
+              providerPix.providerTransactionId,
+            );
+          }
+          const created = await tx.paymentIntent.findUniqueOrThrow({
+            where: { id: reservation.intent.id },
+          });
+          await this.createPixRemoteEvent(tx, {
+            data: {
+              paymentIntentId: created.id,
+              type: 'CONFIRMED',
+              provider: created.provider,
+              metadata: { providerTransactionId: created.providerTransactionId },
+            },
+          });
 
-        return created;
-      });
+          await this.createReceivableAuditEvent(tx, {
+            receivableId: reservation.receivable.id,
+            paymentIntentId: created.id,
+            eventType: 'PIX_REPLACED',
+            actorUserId,
+            provider: created.provider,
+            providerTransactionId: created.providerTransactionId,
+            payerNameSnapshot:
+              reservation.receivable.payerName ?? reservation.receivable.client?.name ?? null,
+            payerPhoneMasked: this.maskPhone(
+              reservation.receivable.payerPhoneNormalized ?? reservation.pixPayer.phoneNormalized,
+            ),
+            metadata: {
+              paymentIntentId: created.id,
+              previousPaymentIntentId: reservation.previousIntent.id,
+              previousProvider: reservation.previousIntent.provider,
+              previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
+              replacement: true,
+              idempotencyKey: dto.idempotencyKey ?? null,
+            },
+          });
+
+          if (reservation.receivable.clientId) {
+            await tx.clientEvent.create({
+              data: {
+                clientId: reservation.receivable.clientId,
+                type: 'PIX_PAYMENT_INTENT_CREATED',
+                title: 'Novo PIX gerado para substituir tentativa anterior.',
+                description:
+                  dto.reason?.trim() ||
+                  'Operador gerou nova tentativa de PIX sem cancelar a transacao anterior no provider.',
+                metadata: {
+                  receivableId: reservation.receivable.id,
+                  previousPaymentIntentId: reservation.previousIntent.id,
+                  previousProvider: reservation.previousIntent.provider,
+                  previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
+                  paymentIntentId: created.id,
+                  provider: created.provider,
+                  providerTransactionId: created.providerTransactionId,
+                  replacement: true,
+                  idempotencyKey: dto.idempotencyKey ?? null,
+                  purpose: reservation.receivable.purpose,
+                },
+                createdByUserId: actorUserId,
+              },
+            });
+          }
+
+          return created;
+        })
+        .catch(async (error) => {
+          if (error instanceof PixLateResultError) {
+            await this.recordPixLateResult(reservation.intent.id, dto.provider, error);
+          } else {
+            await this.markPixRemoteUncertain(reservation.intent.id, dto.provider, error);
+          }
+          throw error;
+        });
 
       return this.presentPaymentIntent(intent);
     } catch (error) {
@@ -1657,10 +1791,12 @@ export class FinanceService {
         const totalAmount = this.sumReceivables(receivables);
         const description = this.buildPaymentGroupDescription(receivables);
         const expiresAt = new Date(Date.now() + pixExpirationMinutes * 60 * 1000);
-        const provider = await this.resolvePixProvider({
+        const requestedProvider = await this.resolvePixProvider({
           explicitProvider: dto.provider,
           client,
         });
+        const credentialAccess = await this.resolvePixCreationAccess(requestedProvider);
+        const provider = credentialAccess.provider;
         this.assertMercadoPagoGroupPhase(provider);
 
         const paymentGroup = await tx.paymentGroup.create({
@@ -1681,10 +1817,23 @@ export class FinanceService {
         const created = await tx.paymentIntent.create({
           data: {
             paymentGroupId: paymentGroup.id,
-            provider: provider ?? 'MOCK',
+            provider,
+            providerEnvironment: credentialAccess.environment,
+            providerCredentialId: credentialAccess.credentialId,
+            providerCredentialFingerprint: credentialAccess.credentialFingerprint,
+            providerAccountIdHash: credentialAccess.accountIdHash,
             status: 'CREATED',
+            remoteState: 'RESERVED',
             amount: totalAmount,
             expiresAt,
+          },
+        });
+        await this.createPixRemoteEvent(tx, {
+          data: {
+            paymentIntentId: created.id,
+            type: 'RESERVED',
+            provider,
+            metadata: this.pixRemoteIdentityMetadata(credentialAccess),
           },
         });
 
@@ -1692,6 +1841,7 @@ export class FinanceService {
           intent: created,
           paymentGroup,
           provider,
+          credentialAccess,
           totalAmount,
           description,
           expiresAt,
@@ -1701,62 +1851,118 @@ export class FinanceService {
         };
       });
 
-      const providerPix = await this.paymentProvider.createPix({
-        ...(reservation.provider ? { provider: reservation.provider } : {}),
-        receivableId: reservation.paymentGroup.id,
-        amount: reservation.totalAmount,
-        description: reservation.description,
-        expiresAt: reservation.expiresAt,
-        clientName: reservation.client.name,
-        ...(reservation.providerPayerPhone ? { payerPhone: reservation.providerPayerPhone } : {}),
-        notificationUrl: this.getPaymentNotificationUrl(),
-      });
-
-      const intent = await this.prisma.$transaction(async (tx) => {
-        const created = await tx.paymentIntent.update({
-          where: { id: reservation.intent.id },
-          data: {
-            provider: providerPix.provider,
-            providerTransactionId: this.normalizeCreatedProviderTransactionId(
-              providerPix.providerTransactionId,
-            ),
-            externalStatus: providerPix.externalStatus,
-            externalDepixId: providerPix.externalDepixId,
-            blockchainTxId: providerPix.blockchainTxId,
-            status: providerPix.status,
-            amount: providerPix.amount,
-            pixCopyPaste: providerPix.pixCopyPaste,
-            qrCodeData: providerPix.qrCodeData,
-            expiresAt: providerPix.expiresAt,
-            lastSyncAt: new Date(),
-          },
+      await this.markPixRemoteDispatching(reservation.intent.id, reservation.provider);
+      let providerPix: PaymentProviderPix;
+      try {
+        providerPix = await this.paymentProvider.createPix({
+          provider: reservation.provider,
+          credentialAccess: reservation.credentialAccess,
+          receivableId: reservation.paymentGroup.id,
+          amount: reservation.totalAmount,
+          description: reservation.description,
+          expiresAt: reservation.expiresAt,
+          clientName: reservation.client.name,
+          ...(reservation.providerPayerPhone ? { payerPhone: reservation.providerPayerPhone } : {}),
+          idempotencyKey: reservation.intent.id,
+          externalReference: reservation.intent.id,
+          notificationUrl: this.getPaymentNotificationUrl(),
         });
+      } catch (error) {
+        await this.markPixRemoteUncertain(reservation.intent.id, reservation.provider, error);
+        throw error;
+      }
 
-        await tx.paymentGroup.update({
-          where: { id: reservation.paymentGroup.id },
-          data: { status: this.paymentGroupStatusFromIntent(providerPix.status) },
-        });
-
-        await tx.clientEvent.create({
-          data: {
-            clientId: reservation.client.id,
-            type: 'PIX_PAYMENT_INTENT_CREATED',
-            title: 'PIX agrupado gerado.',
-            description: `${this.formatCurrency(reservation.totalAmount)} referente a ${receivableIds.length} contas a receber.`,
-            metadata: {
-              paymentGroupId: reservation.paymentGroup.id,
-              paymentIntentId: created.id,
-              receivableIds,
-              amount: reservation.totalAmount.toString(),
-              provider: created.provider,
-              providerTransactionId: created.providerTransactionId,
+      const intent = await this.prisma
+        .$transaction(async (tx) => {
+          const confirmed = await tx.paymentIntent.updateMany({
+            where: {
+              id: reservation.intent.id,
+              status: 'CREATED',
+              providerTransactionId: null,
+              remoteState: { in: ['DISPATCHING', 'UNCERTAIN'] },
             },
-            createdByUserId: actorUserId,
-          },
-        });
+            data: {
+              provider: providerPix.provider,
+              providerEnvironment:
+                providerPix.providerEnvironment ?? reservation.intent.providerEnvironment,
+              providerCredentialId:
+                providerPix.providerCredentialId ?? reservation.intent.providerCredentialId,
+              providerCredentialFingerprint:
+                providerPix.providerCredentialFingerprint ??
+                reservation.intent.providerCredentialFingerprint,
+              providerAccountIdHash:
+                providerPix.providerAccountIdHash ?? reservation.intent.providerAccountIdHash,
+              providerApplicationId: providerPix.providerApplicationId ?? null,
+              providerTransactionId: this.normalizeCreatedProviderTransactionId(
+                providerPix.providerTransactionId,
+              ),
+              externalStatus: providerPix.externalStatus,
+              externalDepixId: providerPix.externalDepixId,
+              blockchainTxId: providerPix.blockchainTxId,
+              status: providerPix.status,
+              amount: providerPix.amount,
+              pixCopyPaste: providerPix.pixCopyPaste,
+              qrCodeData: providerPix.qrCodeData,
+              expiresAt: providerPix.expiresAt,
+              lastSyncAt: new Date(),
+              remoteState: 'CONFIRMED',
+              remoteConfirmedAt: new Date(),
+              remoteUncertainAt: null,
+              remoteLastErrorCode: null,
+              remoteLastErrorMessage: null,
+            },
+          });
+          if (confirmed.count !== 1) {
+            throw new PixLateResultError(
+              'Resultado PIX agrupado recebido apos mudanca de estado; reconciliacao obrigatoria.',
+              providerPix.providerTransactionId,
+            );
+          }
+          const created = await tx.paymentIntent.findUniqueOrThrow({
+            where: { id: reservation.intent.id },
+          });
+          await this.createPixRemoteEvent(tx, {
+            data: {
+              paymentIntentId: created.id,
+              type: 'CONFIRMED',
+              provider: created.provider,
+              metadata: { providerTransactionId: created.providerTransactionId },
+            },
+          });
 
-        return created;
-      });
+          await tx.paymentGroup.update({
+            where: { id: reservation.paymentGroup.id },
+            data: { status: this.paymentGroupStatusFromIntent(providerPix.status) },
+          });
+
+          await tx.clientEvent.create({
+            data: {
+              clientId: reservation.client.id,
+              type: 'PIX_PAYMENT_INTENT_CREATED',
+              title: 'PIX agrupado gerado.',
+              description: `${this.formatCurrency(reservation.totalAmount)} referente a ${receivableIds.length} contas a receber.`,
+              metadata: {
+                paymentGroupId: reservation.paymentGroup.id,
+                paymentIntentId: created.id,
+                receivableIds,
+                amount: reservation.totalAmount.toString(),
+                provider: created.provider,
+                providerTransactionId: created.providerTransactionId,
+              },
+              createdByUserId: actorUserId,
+            },
+          });
+
+          return created;
+        })
+        .catch(async (error) => {
+          if (error instanceof PixLateResultError) {
+            await this.recordPixLateResult(reservation.intent.id, reservation.provider, error);
+          } else {
+            await this.markPixRemoteUncertain(reservation.intent.id, reservation.provider, error);
+          }
+          throw error;
+        });
 
       return this.presentPaymentIntent(intent);
     } catch (error) {
@@ -1815,7 +2021,7 @@ export class FinanceService {
     const receivableIds = this.uniqueReceivableIds(dto.receivableIds);
 
     try {
-      const intent = await this.prisma.$transaction(async (tx) => {
+      const reservation = await this.prisma.$transaction(async (tx) => {
         await this.acquirePixCreationLocks(tx, receivableIds);
 
         const receivables = await this.findGroupedPaymentReceivables(tx, receivableIds);
@@ -1832,7 +2038,12 @@ export class FinanceService {
             dto.idempotencyKey,
           );
           if (existingPaymentIntentId) {
-            return tx.paymentIntent.findUniqueOrThrow({ where: { id: existingPaymentIntentId } });
+            return {
+              created: false as const,
+              intent: await tx.paymentIntent.findUniqueOrThrow({
+                where: { id: existingPaymentIntentId },
+              }),
+            };
           }
         }
 
@@ -1888,16 +2099,7 @@ export class FinanceService {
           authorization.allowInternationalManual === true,
         );
         const providerPayerPhone = this.providerPayerPhone(client, operationalPayerPhone);
-        const providerPix = await this.paymentProvider.createPix({
-          provider: dto.provider,
-          receivableId: currentIntent.paymentGroupId,
-          amount: totalAmount,
-          description,
-          expiresAt,
-          clientName: client.name,
-          ...(providerPayerPhone ? { payerPhone: providerPayerPhone } : {}),
-          notificationUrl: this.getPaymentNotificationUrl(),
-        });
+        const credentialAccess = await this.resolvePixCreationAccess(dto.provider);
 
         await tx.paymentIntent.update({
           where: { id: currentIntent.id },
@@ -1907,50 +2109,176 @@ export class FinanceService {
         const created = await tx.paymentIntent.create({
           data: {
             paymentGroupId: currentIntent.paymentGroupId,
-            provider: providerPix.provider,
-            providerTransactionId: this.normalizeCreatedProviderTransactionId(
-              providerPix.providerTransactionId,
-            ),
-            externalStatus: providerPix.externalStatus,
-            externalDepixId: providerPix.externalDepixId,
-            blockchainTxId: providerPix.blockchainTxId,
-            status: providerPix.status,
-            amount: providerPix.amount,
-            pixCopyPaste: providerPix.pixCopyPaste,
-            qrCodeData: providerPix.qrCodeData,
-            expiresAt: providerPix.expiresAt,
-            lastSyncAt: new Date(),
+            provider: credentialAccess.provider,
+            providerEnvironment: credentialAccess.environment,
+            providerCredentialId: credentialAccess.credentialId,
+            providerCredentialFingerprint: credentialAccess.credentialFingerprint,
+            providerAccountIdHash: credentialAccess.accountIdHash,
+            status: 'CREATED',
+            remoteState: 'RESERVED',
+            amount: totalAmount,
+            expiresAt,
           },
         });
-
-        await tx.clientEvent.create({
+        await this.createPixRemoteEvent(tx, {
           data: {
-            clientId: client.id,
-            type: 'PIX_PAYMENT_INTENT_CREATED',
-            title: 'Novo PIX agrupado gerado para substituir tentativa anterior.',
-            description:
-              dto.reason?.trim() ||
-              'Operador gerou nova tentativa de PIX agrupado sem cancelar a transacao anterior no provider.',
-            metadata: {
-              paymentGroupId: currentIntent.paymentGroupId,
-              receivableIds,
-              previousPaymentIntentId: currentIntent.id,
-              previousProvider: currentIntent.provider,
-              previousProviderTransactionId: currentIntent.providerTransactionId,
-              paymentIntentId: created.id,
-              provider: created.provider,
-              providerTransactionId: created.providerTransactionId,
-              amount: totalAmount.toString(),
-              replacement: true,
-              groupedReplacement: true,
-              idempotencyKey: dto.idempotencyKey ?? null,
-            },
-            createdByUserId: actorUserId,
+            paymentIntentId: created.id,
+            type: 'RESERVED',
+            provider: credentialAccess.provider,
+            metadata: this.pixRemoteIdentityMetadata(credentialAccess),
           },
         });
 
-        return created;
+        return {
+          created: true as const,
+          intent: created,
+          previousIntent: currentIntent,
+          paymentGroupId: currentIntent.paymentGroupId,
+          client,
+          totalAmount,
+          description,
+          expiresAt,
+          providerPayerPhone,
+          credentialAccess,
+        };
       });
+
+      if (!reservation.created) return this.presentPaymentIntent(reservation.intent);
+
+      await this.markPixRemoteDispatching(
+        reservation.intent.id,
+        reservation.credentialAccess.provider,
+      );
+      let providerPix: PaymentProviderPix;
+      try {
+        providerPix = await this.paymentProvider.createPix({
+          provider: reservation.credentialAccess.provider,
+          credentialAccess: reservation.credentialAccess,
+          receivableId: reservation.paymentGroupId,
+          amount: reservation.totalAmount,
+          description: reservation.description,
+          expiresAt: reservation.expiresAt,
+          clientName: reservation.client.name,
+          ...(reservation.providerPayerPhone ? { payerPhone: reservation.providerPayerPhone } : {}),
+          idempotencyKey: reservation.intent.id,
+          externalReference: reservation.intent.id,
+          notificationUrl: this.getPaymentNotificationUrl(),
+        });
+      } catch (error) {
+        await this.markPixRemoteUncertain(
+          reservation.intent.id,
+          reservation.credentialAccess.provider,
+          error,
+        );
+        throw error;
+      }
+
+      const intent = await this.prisma
+        .$transaction(async (tx) => {
+          const confirmed = await tx.paymentIntent.updateMany({
+            where: {
+              id: reservation.intent.id,
+              status: 'CREATED',
+              providerTransactionId: null,
+              remoteState: { in: ['DISPATCHING', 'UNCERTAIN'] },
+            },
+            data: {
+              provider: providerPix.provider,
+              providerEnvironment:
+                providerPix.providerEnvironment ?? reservation.intent.providerEnvironment,
+              providerCredentialId:
+                providerPix.providerCredentialId ?? reservation.intent.providerCredentialId,
+              providerCredentialFingerprint:
+                providerPix.providerCredentialFingerprint ??
+                reservation.intent.providerCredentialFingerprint,
+              providerAccountIdHash:
+                providerPix.providerAccountIdHash ?? reservation.intent.providerAccountIdHash,
+              providerApplicationId: providerPix.providerApplicationId ?? null,
+              providerTransactionId: this.normalizeCreatedProviderTransactionId(
+                providerPix.providerTransactionId,
+              ),
+              providerExternalReference: providerPix.externalReference ?? reservation.intent.id,
+              externalStatus: providerPix.externalStatus,
+              externalDepixId: providerPix.externalDepixId,
+              blockchainTxId: providerPix.blockchainTxId,
+              status: providerPix.status,
+              amount: providerPix.amount,
+              pixCopyPaste: providerPix.pixCopyPaste,
+              qrCodeData: providerPix.qrCodeData,
+              expiresAt: providerPix.expiresAt,
+              lastSyncAt: new Date(),
+              remoteState: 'CONFIRMED',
+              remoteConfirmedAt: new Date(),
+              remoteUncertainAt: null,
+              remoteLastErrorCode: null,
+              remoteLastErrorMessage: null,
+            },
+          });
+          if (confirmed.count !== 1) {
+            throw new PixLateResultError(
+              'Resultado da substituicao agrupada chegou apos mudanca de estado; reconciliacao obrigatoria.',
+              providerPix.providerTransactionId,
+            );
+          }
+
+          const created = await tx.paymentIntent.findUniqueOrThrow({
+            where: { id: reservation.intent.id },
+          });
+          await this.createPixRemoteEvent(tx, {
+            data: {
+              paymentIntentId: created.id,
+              type: 'CONFIRMED',
+              provider: created.provider,
+              metadata: { providerTransactionId: created.providerTransactionId },
+            },
+          });
+          await tx.paymentGroup.update({
+            where: { id: reservation.paymentGroupId },
+            data: { status: this.paymentGroupStatusFromIntent(created.status) },
+          });
+          await tx.clientEvent.create({
+            data: {
+              clientId: reservation.client.id,
+              type: 'PIX_PAYMENT_INTENT_CREATED',
+              title: 'Novo PIX agrupado gerado para substituir tentativa anterior.',
+              description:
+                dto.reason?.trim() ||
+                'Operador gerou nova tentativa de PIX agrupado sem cancelar a transacao anterior no provider.',
+              metadata: {
+                paymentGroupId: reservation.paymentGroupId,
+                receivableIds,
+                previousPaymentIntentId: reservation.previousIntent.id,
+                previousProvider: reservation.previousIntent.provider,
+                previousProviderTransactionId: reservation.previousIntent.providerTransactionId,
+                paymentIntentId: created.id,
+                provider: created.provider,
+                providerTransactionId: created.providerTransactionId,
+                amount: reservation.totalAmount.toString(),
+                replacement: true,
+                groupedReplacement: true,
+                idempotencyKey: dto.idempotencyKey ?? null,
+              },
+              createdByUserId: actorUserId,
+            },
+          });
+          return created;
+        })
+        .catch(async (error) => {
+          if (error instanceof PixLateResultError) {
+            await this.recordPixLateResult(
+              reservation.intent.id,
+              reservation.credentialAccess.provider,
+              error,
+            );
+          } else {
+            await this.markPixRemoteUncertain(
+              reservation.intent.id,
+              reservation.credentialAccess.provider,
+              error,
+            );
+          }
+          throw error;
+        });
 
       return this.presentPaymentIntent(intent);
     } catch (error) {
@@ -2074,6 +2402,7 @@ export class FinanceService {
     await this.ensureReceivableExists(receivableId);
     const intents = await this.prisma.paymentIntent.findMany({
       where: { receivableId },
+      include: { automaticRecoveryJob: true },
       orderBy: { createdAt: 'desc' },
     });
 
@@ -2096,6 +2425,14 @@ export class FinanceService {
       available,
       pixCopyPaste: available ? intent.pixCopyPaste : null,
       status: intent.status,
+      ...(intent.remoteState && intent.remoteState !== 'CONFIRMED'
+        ? {
+            remoteState: intent.remoteState,
+            confirmationPending:
+              intent.remoteState === 'RESERVED' || intent.remoteState === 'DISPATCHING',
+            resultUncertain: intent.remoteState === 'UNCERTAIN',
+          }
+        : {}),
       expiresAt: intent.expiresAt?.toISOString() ?? null,
       isExpired,
     };
@@ -2261,6 +2598,838 @@ export class FinanceService {
     return this.presentPaymentIntent(intent);
   }
 
+  async previewUncertainPixRecovery(
+    paymentIntentId: string,
+    dto: PreviewUncertainPixRecoveryDto,
+    actorUserId: string,
+  ) {
+    const providerTransactionId = this.normalizeExternalTransactionId(dto.providerTransactionId);
+    const intent = await this.prisma.paymentIntent.findUnique({
+      where: { id: paymentIntentId },
+      include: { receivable: { include: { client: true } } },
+    });
+    if (!intent || !intent.receivable) {
+      throw new NotFoundException('Reserva PIX individual nao encontrada.');
+    }
+
+    const blockers = this.validateUncertainRecoveryReservation(
+      intent,
+      dto.provider,
+      dto.credentialId,
+    );
+    const credentialId =
+      intent.provider === 'MOCK' ? (dto.credentialId ?? null) : intent.providerCredentialId;
+    let access: PixProviderCredentialAccess | null = null;
+    let transaction: PaymentProviderTransaction | null = null;
+
+    if (blockers.length === 0 && credentialId) {
+      access = await this.paymentCredentials.resolvePixRecoveryAccess(dto.provider, credentialId);
+      try {
+        transaction = await this.fetchProviderTransactionWithAccess(
+          dto.provider,
+          providerTransactionId,
+          access,
+        );
+        blockers.push(
+          ...(await this.validateUncertainRecoveryTransaction(
+            intent,
+            intent.receivable,
+            dto.provider,
+            providerTransactionId,
+            transaction,
+            access,
+          )),
+        );
+      } catch (error) {
+        blockers.push({
+          code: 'PROVIDER_QUERY_FAILED',
+          message:
+            error instanceof NotFoundException
+              ? 'Transacao nao encontrada no provider usando a credencial selecionada.'
+              : 'Nao foi possivel comprovar a transacao no provider. Nenhuma alteracao foi feita.',
+        });
+      }
+    }
+
+    const externalSnapshot = this.pixRecoveryExternalSnapshot(transaction);
+    const proofHash = this.pixRecoveryProofHash({
+      paymentIntentId,
+      expectedIntentUpdatedAt: intent.updatedAt.toISOString(),
+      provider: dto.provider,
+      providerTransactionId,
+      credentialId,
+      environment: access?.environment ?? null,
+      credentialFingerprint: access?.credentialFingerprint ?? null,
+      providerAccountIdHash: access?.accountIdHash ?? null,
+      externalSnapshot,
+      blockers,
+    });
+    const expiresAt = new Date(Date.now() + pixRecoveryReviewMinutes * 60_000);
+    const review = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.paymentIntentRecoveryReview.create({
+        data: {
+          paymentIntentId,
+          provider: dto.provider,
+          providerTransactionId,
+          credentialId,
+          environment: access?.environment ?? null,
+          credentialFingerprint: access?.credentialFingerprint ?? null,
+          providerAccountIdHash: access?.accountIdHash ?? null,
+          expectedIntentUpdatedAt: intent.updatedAt,
+          externalSnapshot,
+          blockers,
+          proofHash,
+          status: blockers.length === 0 ? 'PREVIEWED' : 'BLOCKED',
+          createdByUserId: actorUserId,
+          expiresAt,
+        },
+      });
+      await this.createPixRemoteEvent(tx, {
+        data: {
+          paymentIntentId,
+          type: blockers.length === 0 ? 'RECOVERY_PREVIEWED' : 'RECOVERY_BLOCKED',
+          provider: dto.provider,
+          metadata: {
+            reviewId: created.id,
+            actorUserId,
+            providerTransactionId,
+            blockerCodes: blockers.map((blocker) => blocker.code),
+          },
+        },
+      });
+      return created;
+    });
+
+    return this.presentUncertainPixRecoveryReview(review, intent, transaction, blockers);
+  }
+
+  async confirmUncertainPixRecovery(
+    paymentIntentId: string,
+    dto: ConfirmUncertainPixRecoveryDto,
+    actorUserId: string,
+  ) {
+    const justification = dto.justification.trim();
+    const initialReview = await this.prisma.paymentIntentRecoveryReview.findUnique({
+      where: { id: dto.reviewId },
+    });
+    if (!initialReview || initialReview.paymentIntentId !== paymentIntentId) {
+      throw new NotFoundException('Preview de recuperacao PIX nao encontrado.');
+    }
+    if (!initialReview.credentialId) {
+      throw new ConflictException('Preview sem identidade de credencial comprovada.');
+    }
+
+    const access = await this.paymentCredentials.resolvePixRecoveryAccess(
+      initialReview.provider,
+      initialReview.credentialId,
+    );
+    const transaction = await this.fetchProviderTransactionWithAccess(
+      initialReview.provider,
+      initialReview.providerTransactionId,
+      access,
+    );
+
+    const adopted = await this.prisma.$transaction(async (tx) => {
+      const review = await tx.paymentIntentRecoveryReview.findUnique({
+        where: { id: dto.reviewId },
+      });
+      if (!review || review.paymentIntentId !== paymentIntentId) {
+        throw new NotFoundException('Preview de recuperacao PIX nao encontrado.');
+      }
+      const intentBeforeLock = await tx.paymentIntent.findUnique({
+        where: { id: paymentIntentId },
+      });
+      if (!intentBeforeLock?.receivableId) {
+        throw new ConflictException('Reserva PIX sem recebivel individual vinculado.');
+      }
+      await this.acquirePixCreationLocks(tx, [intentBeforeLock.receivableId]);
+      await this.acquirePixRecoveryTransactionLock(
+        tx,
+        review.provider,
+        review.providerTransactionId,
+      );
+
+      const currentReview = await tx.paymentIntentRecoveryReview.findUniqueOrThrow({
+        where: { id: review.id },
+      });
+      const intent = await tx.paymentIntent.findUnique({
+        where: { id: paymentIntentId },
+        include: { receivable: { include: { client: true, paymentTransaction: true } } },
+      });
+      if (!intent?.receivable) {
+        throw new ConflictException('Reserva PIX sem recebivel individual vinculado.');
+      }
+
+      if (currentReview.status === 'ADOPTED') {
+        const blockers = await this.validateUncertainRecoveryTransaction(
+          intent,
+          intent.receivable,
+          currentReview.provider,
+          currentReview.providerTransactionId,
+          transaction,
+          access,
+          tx,
+        );
+        this.throwUncertainPixRecoveryBlockers(blockers);
+        const historical = intent.receivable.status === 'PAGO';
+        return {
+          intent,
+          applyPaid: !historical && transaction.status === 'PAID' && intent.status !== 'PAID',
+          historical,
+        };
+      }
+      if (currentReview.status !== 'PREVIEWED' || currentReview.expiresAt <= new Date()) {
+        if (currentReview.status === 'PREVIEWED') {
+          await tx.paymentIntentRecoveryReview.update({
+            where: { id: currentReview.id },
+            data: { status: 'EXPIRED' },
+          });
+        }
+        throw new ConflictException('Preview expirado ou bloqueado; execute nova consulta.');
+      }
+      if (intent.updatedAt.getTime() !== currentReview.expectedIntentUpdatedAt.getTime()) {
+        throw new ConflictException('Reserva PIX mudou depois do preview; execute nova consulta.');
+      }
+
+      const linked = await tx.paymentIntent.findFirst({
+        where: {
+          provider: currentReview.provider,
+          providerTransactionId: currentReview.providerTransactionId,
+        },
+      });
+      if (linked && linked.id !== intent.id) {
+        throw new ConflictException('Transacao externa ja esta vinculada a outra cobranca.');
+      }
+
+      const blockers = await this.validateUncertainRecoveryTransaction(
+        intent,
+        intent.receivable,
+        currentReview.provider,
+        currentReview.providerTransactionId,
+        transaction,
+        access,
+        tx,
+      );
+      this.throwUncertainPixRecoveryBlockers(blockers);
+
+      const historical = intent.receivable.status === 'PAGO';
+      const terminal = ['EXPIRED', 'CANCELED', 'FAILED', 'REFUNDED'].includes(transaction.status);
+      const storedStatus =
+        transaction.status === 'PAID' && !historical ? 'WAITING_PAYMENT' : transaction.status;
+      const updated = await tx.paymentIntent.updateMany({
+        where: {
+          id: intent.id,
+          updatedAt: currentReview.expectedIntentUpdatedAt,
+          status: 'CREATED',
+          providerTransactionId: null,
+        },
+        data: {
+          provider: currentReview.provider,
+          providerEnvironment: access.environment,
+          providerCredentialId: access.credentialId,
+          providerCredentialFingerprint: access.credentialFingerprint,
+          providerAccountIdHash: access.accountIdHash,
+          providerTransactionId: currentReview.providerTransactionId,
+          providerExternalReference:
+            transaction.externalReference ?? intent.providerExternalReference,
+          providerApplicationId: transaction.providerApplicationId ?? null,
+          externalStatus: transaction.externalStatus,
+          externalDepixId: transaction.externalDepixId,
+          blockchainTxId: transaction.blockchainTxId,
+          status: storedStatus,
+          amount: transaction.amount,
+          pixCopyPaste: terminal || historical ? null : transaction.pixCopyPaste,
+          qrCodeData: terminal || historical ? null : transaction.qrCodeData,
+          expiresAt: transaction.expiresAt,
+          paidAt: historical && transaction.status === 'PAID' ? transaction.paidAt : null,
+          lastSyncAt: new Date(),
+          failureCode: transaction.failureCode,
+          failureMessage: transaction.failureMessage,
+          remoteState: 'CONFIRMED',
+          remoteConfirmedAt: new Date(),
+          remoteUncertainAt: null,
+          remoteLastErrorCode: null,
+          remoteLastErrorMessage: null,
+        },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException(
+          'Reserva PIX mudou durante a confirmacao; execute novo preview.',
+        );
+      }
+
+      const externalSnapshot = this.pixRecoveryExternalSnapshot(transaction);
+      const proofHash = this.pixRecoveryProofHash({
+        paymentIntentId,
+        expectedIntentUpdatedAt: currentReview.expectedIntentUpdatedAt.toISOString(),
+        provider: currentReview.provider,
+        providerTransactionId: currentReview.providerTransactionId,
+        credentialId: currentReview.credentialId,
+        environment: access.environment,
+        credentialFingerprint: access.credentialFingerprint,
+        providerAccountIdHash: access.accountIdHash,
+        externalSnapshot,
+        blockers,
+      });
+      await tx.paymentIntentRecoveryReview.update({
+        where: { id: currentReview.id },
+        data: {
+          status: 'ADOPTED',
+          externalSnapshot,
+          blockers,
+          proofHash,
+          justification,
+          confirmedByUserId: actorUserId,
+          confirmedAt: new Date(),
+        },
+      });
+      await this.createPixRemoteEvent(tx, {
+        data: {
+          paymentIntentId,
+          type: historical
+            ? 'RECOVERY_ADOPTED_HISTORICAL'
+            : terminal
+              ? 'RECOVERY_ADOPTED_TERMINAL'
+              : 'RECOVERY_ADOPTED_OPERATIONAL',
+          provider: currentReview.provider,
+          metadata: {
+            reviewId: currentReview.id,
+            actorUserId,
+            providerTransactionId: currentReview.providerTransactionId,
+            justification,
+            receivableStatus: intent.receivable.status,
+            financialEffectsAllowed: !historical,
+          },
+        },
+      });
+      await tx.clientEvent.create({
+        data: {
+          clientId: intent.receivable.clientId!,
+          type: 'PIX_PAYMENT_STATUS_UPDATED',
+          title: historical
+            ? 'PIX externo vinculado somente ao historico.'
+            : 'PIX externo recuperado com verificacao administrativa.',
+          description: justification,
+          metadata: {
+            receivableId: intent.receivable.id,
+            paymentIntentId,
+            reviewId: currentReview.id,
+            provider: currentReview.provider,
+            providerTransactionId: currentReview.providerTransactionId,
+            historicalOnly: historical,
+            noFinancialEffects: historical,
+          },
+          createdByUserId: actorUserId,
+        },
+      });
+      return {
+        intent: await tx.paymentIntent.findUniqueOrThrow({ where: { id: paymentIntentId } }),
+        applyPaid: transaction.status === 'PAID' && !historical,
+        historical,
+      };
+    });
+
+    if (adopted.applyPaid) {
+      return this.applyProviderStatus(adopted.intent.id, transaction, actorUserId);
+    }
+    return {
+      ...this.presentPaymentIntent(adopted.intent),
+      recoveryMode: adopted.historical ? 'HISTORICAL_ONLY' : 'OPERATIONAL',
+    };
+  }
+
+  async runPixUncertainRecoveryBatch(workerId: string, limit = 10) {
+    const safeLimit = Math.max(1, Math.min(limit, 100));
+    await this.seedMissingPixRecoveryJobs(safeLimit);
+    let processed = 0;
+
+    while (processed < safeLimit) {
+      const orphan = await this.claimPixOrphanWebhook(workerId);
+      if (!orphan) break;
+      await this.processClaimedPixOrphanWebhook(orphan.id, workerId);
+      processed += 1;
+    }
+
+    while (processed < safeLimit) {
+      const job = await this.claimPixAutomaticRecoveryJob(workerId);
+      if (!job) break;
+      await this.processClaimedPixRecoveryJob(job.id, workerId);
+      processed += 1;
+    }
+
+    return { processed };
+  }
+
+  private async seedMissingPixRecoveryJobs(limit: number) {
+    const intents = await this.prisma.paymentIntent.findMany({
+      where: {
+        remoteState: 'UNCERTAIN',
+        status: 'CREATED',
+        automaticRecoveryJob: null,
+      },
+      select: { id: true, provider: true },
+      orderBy: { remoteUncertainAt: 'asc' },
+      take: limit,
+    });
+    if (!intents.length) return;
+    await this.prisma.pixAutomaticRecoveryJob.createMany({
+      data: intents.map((intent) => ({
+        paymentIntentId: intent.id,
+        provider: intent.provider,
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  private pixRecoveryLeaseMs() {
+    return this.configuredMilliseconds('PIX_UNCERTAIN_RECOVERY_LEASE_MS', 120_000);
+  }
+
+  private async claimPixOrphanWebhook(workerId: string) {
+    const now = new Date();
+    const candidate = await this.prisma.paymentOrphanWebhookEvent.findFirst({
+      where: {
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['RECEIVED', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!candidate) return null;
+    const claimed = await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: {
+        id: candidate.id,
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['RECEIVED', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        attemptCount: { increment: 1 },
+        leaseOwner: workerId,
+        leaseExpiresAt: new Date(now.getTime() + this.pixRecoveryLeaseMs()),
+        lastErrorCode: null,
+        lastErrorAt: null,
+      },
+    });
+    return claimed.count === 1
+      ? this.prisma.paymentOrphanWebhookEvent.findUnique({ where: { id: candidate.id } })
+      : null;
+  }
+
+  private async claimPixAutomaticRecoveryJob(workerId: string) {
+    const now = new Date();
+    const candidate = await this.prisma.pixAutomaticRecoveryJob.findFirst({
+      where: {
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['PENDING', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      orderBy: { createdAt: 'asc' },
+    });
+    if (!candidate) return null;
+    const claimed = await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: {
+        id: candidate.id,
+        nextAttemptAt: { lte: now },
+        OR: [
+          { status: { in: ['PENDING', 'FAILED'] } },
+          { status: 'PROCESSING', leaseExpiresAt: { lte: now } },
+        ],
+      },
+      data: {
+        status: 'PROCESSING',
+        attemptCount: { increment: 1 },
+        leaseOwner: workerId,
+        leaseExpiresAt: new Date(now.getTime() + this.pixRecoveryLeaseMs()),
+        lastErrorCode: null,
+        lastErrorAt: null,
+      },
+    });
+    return claimed.count === 1
+      ? this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id: candidate.id } })
+      : null;
+  }
+
+  private async processClaimedPixOrphanWebhook(orphanId: string, workerId: string) {
+    try {
+      const orphan = await this.prisma.paymentOrphanWebhookEvent.findUniqueOrThrow({
+        where: { id: orphanId },
+      });
+      if (orphan.status !== 'PROCESSING' || orphan.leaseOwner !== workerId) return;
+      if (orphan.provider !== 'MERCADO_PAGO' || !orphan.credentialId) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'PROVIDER_REQUIRES_PHASE2');
+        return;
+      }
+
+      const access = await this.paymentCredentials.resolvePixRecoveryAccess(
+        orphan.provider,
+        orphan.credentialId,
+      );
+      if (
+        access.environment !== orphan.environment ||
+        access.credentialFingerprint !== orphan.credentialFingerprint ||
+        access.accountIdHash !== orphan.accountIdHash
+      ) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'WEBHOOK_IDENTITY_CHANGED');
+        return;
+      }
+      if (access.environment !== 'TEST') {
+        await this.finishPixOrphanAsReview(
+          orphan.id,
+          workerId,
+          'MERCADO_PAGO_PRODUCTION_AUTOMATIC_RECOVERY_BLOCKED',
+        );
+        return;
+      }
+
+      const transaction = await this.fetchProviderTransactionWithAccess(
+        orphan.provider,
+        orphan.providerTransactionId,
+        access,
+      );
+      const externalReference = transaction.externalReference?.trim();
+      if (!externalReference) {
+        await this.finishPixOrphanAsReview(orphan.id, workerId, 'EXTERNAL_REFERENCE_MISSING');
+        return;
+      }
+
+      const candidates = await this.prisma.paymentIntent.findMany({
+        where: {
+          provider: orphan.provider,
+          providerExternalReference: externalReference,
+          providerCredentialId: orphan.credentialId,
+          providerEnvironment: orphan.environment,
+          providerCredentialFingerprint: orphan.credentialFingerprint,
+          providerAccountIdHash: orphan.accountIdHash,
+          providerTransactionId: null,
+          status: 'CREATED',
+          remoteState: 'UNCERTAIN',
+        },
+        take: 2,
+      });
+      if (candidates.length !== 1) {
+        await this.finishPixOrphanAsReview(
+          orphan.id,
+          workerId,
+          candidates.length ? 'AMBIGUOUS_CORRELATION' : 'STRONG_CORRELATION_NOT_FOUND',
+        );
+        return;
+      }
+
+      await this.adoptAutomaticallyRecoveredPix(candidates[0]!.id, transaction, access);
+      await this.prisma.$transaction(async (tx) => {
+        await tx.paymentOrphanWebhookEvent.updateMany({
+          where: { id: orphan.id, status: 'PROCESSING', leaseOwner: workerId },
+          data: {
+            status: 'COMPLETED',
+            paymentIntentId: candidates[0]!.id,
+            externalReference,
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            completedAt: new Date(),
+          },
+        });
+        await tx.pixAutomaticRecoveryJob.updateMany({
+          where: { paymentIntentId: candidates[0]!.id },
+          data: {
+            status: 'COMPLETED',
+            leaseOwner: null,
+            leaseExpiresAt: null,
+            completedAt: new Date(),
+          },
+        });
+      });
+    } catch (error) {
+      await this.retryPixOrphanWebhook(orphanId, workerId, error);
+    }
+  }
+
+  private async processClaimedPixRecoveryJob(jobId: string, workerId: string) {
+    const job = await this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id: jobId } });
+    if (!job || job.status !== 'PROCESSING' || job.leaseOwner !== workerId) return;
+    const intent = await this.prisma.paymentIntent.findUnique({
+      where: { id: job.paymentIntentId },
+    });
+    if (!intent || intent.remoteState === 'CONFIRMED' || intent.status !== 'CREATED') {
+      await this.completePixRecoveryJob(job.id, workerId);
+      return;
+    }
+    if (intent.provider !== 'MERCADO_PAGO') {
+      await this.finishPixRecoveryJobAsReview(job.id, workerId, 'PROVIDER_REQUIRES_PHASE2');
+      return;
+    }
+
+    const pendingOrphan = await this.prisma.paymentOrphanWebhookEvent.count({
+      where: {
+        provider: intent.provider,
+        credentialId: intent.providerCredentialId,
+        ...(intent.providerAccountIdHash ? { accountIdHash: intent.providerAccountIdHash } : {}),
+        status: { in: ['RECEIVED', 'PROCESSING', 'FAILED'] },
+      },
+    });
+    if (pendingOrphan > 0) {
+      await this.retryPixRecoveryJob(job.id, workerId, 'WAITING_AUTHENTICATED_WEBHOOK');
+      return;
+    }
+    if (job.attemptCount >= job.maxAttempts) {
+      await this.finishPixRecoveryJobAsReview(job.id, workerId, 'AUTOMATIC_EVIDENCE_NOT_FOUND');
+      return;
+    }
+    await this.retryPixRecoveryJob(job.id, workerId, 'AUTOMATIC_EVIDENCE_NOT_FOUND');
+  }
+
+  private async adoptAutomaticallyRecoveredPix(
+    paymentIntentId: string,
+    transaction: PaymentProviderTransaction,
+    access: PixProviderCredentialAccess,
+  ) {
+    const adopted = await this.prisma.$transaction(async (tx) => {
+      const before = await tx.paymentIntent.findUnique({
+        where: { id: paymentIntentId },
+        include: {
+          receivable: { include: { client: true, paymentTransaction: true } },
+          paymentGroup: {
+            include: {
+              items: { include: { receivable: { include: { client: true } } } },
+            },
+          },
+        },
+      });
+      if (!before) throw new NotFoundException('Reserva PIX automatica nao encontrada.');
+      const receivableIds = before.receivableId
+        ? [before.receivableId]
+        : (before.paymentGroup?.items.map((item) => item.receivableId) ?? []);
+      if (!receivableIds.length) throw new ConflictException('Reserva PIX sem escopo financeiro.');
+      await this.acquirePixCreationLocks(tx, receivableIds);
+      await this.acquirePixRecoveryTransactionLock(
+        tx,
+        transaction.provider,
+        transaction.providerTransactionId,
+      );
+
+      const current = await tx.paymentIntent.findUniqueOrThrow({
+        where: { id: paymentIntentId },
+        include: {
+          receivable: { include: { client: true, paymentTransaction: true } },
+          paymentGroup: {
+            include: {
+              items: { include: { receivable: { include: { client: true } } } },
+            },
+          },
+        },
+      });
+      const linked = await tx.paymentIntent.findFirst({
+        where: {
+          provider: transaction.provider,
+          providerTransactionId: transaction.providerTransactionId,
+          NOT: { id: current.id },
+        },
+      });
+      if (linked) throw new ConflictException('Transacao externa ja vinculada a outra cobranca.');
+      if (
+        current.provider !== 'MERCADO_PAGO' ||
+        transaction.provider !== current.provider ||
+        current.providerCredentialId !== access.credentialId ||
+        current.providerEnvironment !== access.environment ||
+        current.providerCredentialFingerprint !== access.credentialFingerprint ||
+        current.providerAccountIdHash !== access.accountIdHash ||
+        (transaction.providerCredentialId != null &&
+          transaction.providerCredentialId !== access.credentialId) ||
+        (transaction.environment != null && transaction.environment !== access.environment) ||
+        (transaction.providerCredentialFingerprint != null &&
+          transaction.providerCredentialFingerprint !== access.credentialFingerprint) ||
+        (transaction.providerAccountIdHash != null &&
+          transaction.providerAccountIdHash !== access.accountIdHash) ||
+        !current.providerExternalReference ||
+        transaction.externalReference !== current.providerExternalReference ||
+        !transaction.amount.equals(current.amount)
+      ) {
+        throw new ConflictException('Identidade externa automatica nao foi comprovada.');
+      }
+
+      const groupReceivables = current.paymentGroup?.items.map((item) => item.receivable) ?? [];
+      const historical = current.receivable
+        ? current.receivable.status === 'PAGO'
+        : groupReceivables.length > 0 && groupReceivables.every((item) => item.status === 'PAGO');
+      if (
+        !current.receivable &&
+        !historical &&
+        groupReceivables.some((item) => item.status !== 'PENDENTE')
+      ) {
+        throw new ConflictException('Agrupamento mudou e exige revisao administrativa.');
+      }
+      if (current.receivable) {
+        const blockers = await this.validateUncertainRecoveryTransaction(
+          current,
+          current.receivable,
+          current.provider,
+          transaction.providerTransactionId,
+          transaction,
+          access,
+          tx,
+        );
+        this.throwUncertainPixRecoveryBlockers(blockers);
+      }
+
+      const terminal = ['EXPIRED', 'CANCELED', 'FAILED', 'REFUNDED'].includes(transaction.status);
+      const storedStatus =
+        transaction.status === 'PAID' && !historical ? 'WAITING_PAYMENT' : transaction.status;
+      const updated = await tx.paymentIntent.updateMany({
+        where: {
+          id: current.id,
+          status: 'CREATED',
+          providerTransactionId: null,
+          remoteState: 'UNCERTAIN',
+        },
+        data: {
+          providerTransactionId: transaction.providerTransactionId,
+          providerExternalReference: transaction.externalReference,
+          providerApplicationId: transaction.providerApplicationId ?? null,
+          externalStatus: transaction.externalStatus,
+          externalDepixId: transaction.externalDepixId,
+          blockchainTxId: transaction.blockchainTxId,
+          status: storedStatus,
+          amount: transaction.amount,
+          pixCopyPaste: terminal || historical ? null : transaction.pixCopyPaste,
+          qrCodeData: terminal || historical ? null : transaction.qrCodeData,
+          expiresAt: transaction.expiresAt,
+          paidAt: historical && transaction.status === 'PAID' ? transaction.paidAt : null,
+          lastSyncAt: new Date(),
+          failureCode: transaction.failureCode,
+          failureMessage: transaction.failureMessage,
+          remoteState: 'CONFIRMED',
+          remoteConfirmedAt: new Date(),
+          remoteUncertainAt: null,
+          remoteLastErrorCode: null,
+          remoteLastErrorMessage: null,
+        },
+      });
+      if (updated.count !== 1) {
+        const converged = await tx.paymentIntent.findUniqueOrThrow({ where: { id: current.id } });
+        if (
+          converged.providerTransactionId === transaction.providerTransactionId &&
+          converged.remoteState === 'CONFIRMED'
+        ) {
+          return { intent: converged, applyPaid: false };
+        }
+        throw new ConflictException('Reserva PIX mudou durante recuperacao automatica.');
+      }
+      await this.createPixRemoteEvent(tx, {
+        data: {
+          paymentIntentId: current.id,
+          type: historical
+            ? 'AUTO_RECOVERY_HISTORICAL'
+            : terminal
+              ? 'AUTO_RECOVERY_TERMINAL'
+              : 'AUTO_RECOVERY_CONFIRMED',
+          provider: current.provider,
+          metadata: {
+            providerTransactionId: transaction.providerTransactionId,
+            externalReference: transaction.externalReference,
+            historicalOnly: historical,
+          },
+        },
+      });
+      if (current.paymentGroupId) {
+        await tx.paymentGroup.update({
+          where: { id: current.paymentGroupId },
+          data: { status: this.paymentGroupStatusFromIntent(storedStatus) },
+        });
+      }
+      return {
+        intent: await tx.paymentIntent.findUniqueOrThrow({ where: { id: current.id } }),
+        applyPaid: transaction.status === 'PAID' && !historical,
+      };
+    });
+
+    if (adopted.applyPaid) {
+      await this.applyProviderStatus(adopted.intent.id, transaction, null);
+    }
+  }
+
+  private async finishPixOrphanAsReview(id: string, workerId: string, code: string) {
+    await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'NEEDS_REVIEW',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async retryPixOrphanWebhook(id: string, workerId: string, error: unknown) {
+    const current = await this.prisma.paymentOrphanWebhookEvent.findUnique({ where: { id } });
+    if (!current || current.status !== 'PROCESSING' || current.leaseOwner !== workerId) return;
+    const exhausted = current.attemptCount >= 5;
+    await this.prisma.paymentOrphanWebhookEvent.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: exhausted ? 'NEEDS_REVIEW' : 'FAILED',
+        nextAttemptAt: new Date(Date.now() + this.pixRecoveryBackoffMs(current.attemptCount)),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: error instanceof Error ? error.constructor.name : 'UNKNOWN_ERROR',
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async completePixRecoveryJob(id: string, workerId: string) {
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'COMPLETED',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        completedAt: new Date(),
+      },
+    });
+  }
+
+  private async finishPixRecoveryJobAsReview(id: string, workerId: string, code: string) {
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: 'NEEDS_REVIEW',
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private async retryPixRecoveryJob(id: string, workerId: string, code: string) {
+    const current = await this.prisma.pixAutomaticRecoveryJob.findUnique({ where: { id } });
+    if (!current || current.status !== 'PROCESSING' || current.leaseOwner !== workerId) return;
+    const exhausted = current.attemptCount >= current.maxAttempts;
+    await this.prisma.pixAutomaticRecoveryJob.updateMany({
+      where: { id, status: 'PROCESSING', leaseOwner: workerId },
+      data: {
+        status: exhausted ? 'NEEDS_REVIEW' : 'FAILED',
+        nextAttemptAt: new Date(Date.now() + this.pixRecoveryBackoffMs(current.attemptCount)),
+        leaseOwner: null,
+        leaseExpiresAt: null,
+        lastErrorCode: code,
+        lastErrorAt: new Date(),
+      },
+    });
+  }
+
+  private pixRecoveryBackoffMs(attempt: number) {
+    return Math.min(3_600_000, 30_000 * 2 ** Math.max(0, attempt - 1));
+  }
+
   async paymentIntentsSummary(query: PaymentIntentsSummaryDto) {
     const total = await this.prisma.paymentIntent.count({
       where: {
@@ -2377,8 +3546,8 @@ export class FinanceService {
       throw new BadRequestException('Raw body obrigatorio para validar webhook.');
     }
 
-    const secret = await this.getConfiguredWebhookSecret(provider);
-    this.verifyWebhookSignature(signature, rawBody, secret);
+    const webhookAccess = await this.getConfiguredWebhookAccess(provider);
+    this.verifyWebhookSignature(signature, rawBody, webhookAccess.secret);
 
     const normalized = this.normalizeWebhookPayload(provider, payload);
     if ('ignored' in normalized) {
@@ -2393,7 +3562,21 @@ export class FinanceService {
     });
 
     if (!intent) {
-      throw new NotFoundException('Intencao de pagamento nao encontrada para webhook.');
+      await this.persistOrphanWebhook({
+        provider,
+        access: webhookAccess.access,
+        requestId: this.webhookRequestIdentity(signature, normalized.eventKey),
+        providerTransactionId: normalized.providerTransactionId,
+        externalStatus: normalized.externalStatus ?? normalized.status,
+        eventKey: normalized.eventKey,
+        signatureDigest: this.webhookSignatureDigest(signature),
+        snapshot: {
+          status: normalized.status,
+          externalStatus: normalized.externalStatus,
+          paidAt: normalized.paidAt?.toISOString() ?? null,
+        },
+      });
+      return { accepted: true, orphaned: true };
     }
 
     const eventKey = normalized.eventKey;
@@ -4316,6 +5499,302 @@ export class FinanceService {
     }
   }
 
+  private validateUncertainRecoveryReservation(
+    intent: Prisma.PaymentIntentGetPayload<object>,
+    provider: PaymentProviderCode,
+    requestedCredentialId?: string,
+  ): UncertainPixRecoveryBlocker[] {
+    const blockers: UncertainPixRecoveryBlocker[] = [];
+    if (!intent.receivableId || intent.paymentGroupId) {
+      blockers.push({
+        code: 'INDIVIDUAL_RESERVATION_REQUIRED',
+        message: 'Esta recuperacao administrativa aceita somente reserva PIX individual.',
+      });
+    }
+    if (intent.status !== 'CREATED' || intent.providerTransactionId) {
+      blockers.push({
+        code: 'RESERVATION_NOT_UNCERTAIN',
+        message: 'A intencao nao esta em estado de reserva sem resultado confirmado.',
+      });
+    }
+    const phase1Uncertain =
+      intent.remoteState === 'RESERVED' ||
+      intent.remoteState === 'DISPATCHING' ||
+      intent.remoteState === 'UNCERTAIN';
+    const legacyMock = intent.provider === 'MOCK' && intent.remoteState === null;
+    if (!phase1Uncertain && !legacyMock) {
+      blockers.push({
+        code: 'RECOVERY_STATE_NOT_SUPPORTED',
+        message: 'Estado local nao e elegivel para recuperacao de resultado incerto.',
+      });
+    }
+    if (provider === 'MOCK') {
+      blockers.push({
+        code: 'EXTERNAL_PROVIDER_REQUIRED',
+        message: 'Selecione o provider externo que possui a transacao.',
+      });
+    }
+    if (intent.provider !== 'MOCK' && intent.provider !== provider) {
+      blockers.push({
+        code: 'RESERVATION_PROVIDER_MISMATCH',
+        message: 'Provider informado diverge da identidade reservada.',
+      });
+    }
+    if (intent.provider === 'MOCK' && !requestedCredentialId) {
+      blockers.push({
+        code: 'LEGACY_CREDENTIAL_REQUIRED',
+        message: 'Reserva MOCK legada exige selecao explicita da credencial usada no provider.',
+      });
+    }
+    if (
+      intent.provider !== 'MOCK' &&
+      (!intent.providerCredentialId ||
+        (requestedCredentialId && requestedCredentialId !== intent.providerCredentialId))
+    ) {
+      blockers.push({
+        code: 'PROVIDER_IDENTITY_NOT_PROVEN',
+        message: 'A credencial informada nao corresponde a identidade selada na reserva.',
+      });
+    }
+    return blockers;
+  }
+
+  private async fetchProviderTransactionWithAccess(
+    provider: PaymentProviderCode,
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
+  ) {
+    if (
+      provider !== access.provider ||
+      !this.paymentProvider.getPixTransactionWithAccess ||
+      !access.credentialId ||
+      !access.environment ||
+      !access.credentialFingerprint
+    ) {
+      throw new ConflictException(
+        'Provider nao suporta consulta com identidade de credencial comprovada.',
+      );
+    }
+    return this.paymentProvider.getPixTransactionWithAccess(providerTransactionId, access);
+  }
+
+  private async validateUncertainRecoveryTransaction(
+    intent: Prisma.PaymentIntentGetPayload<object>,
+    receivable: {
+      amount: Prisma.Decimal;
+      payerPhoneNormalized: string | null;
+      status: string;
+    },
+    provider: PaymentProviderCode,
+    providerTransactionId: string,
+    transaction: PaymentProviderTransaction,
+    access: PixProviderCredentialAccess,
+    prisma: Pick<Prisma.TransactionClient, 'paymentIntent'> = this.prisma,
+  ): Promise<UncertainPixRecoveryBlocker[]> {
+    const legacyMock = intent.provider === 'MOCK' && intent.remoteState === null;
+    const blockers = this.validateProviderTransactionForReconciliation(
+      receivable,
+      provider,
+      providerTransactionId,
+      transaction,
+      legacyMock ? null : intent,
+      {
+        credentialId: access.credentialId!,
+        environment: access.environment!,
+        credentialFingerprint: access.credentialFingerprint,
+        accountIdHash: access.accountIdHash,
+        proofExpiresAt: access.proofExpiresAt,
+      },
+    );
+    if (legacyMock && provider === 'MERCADO_PAGO') {
+      const identityNotProven = blockers.findIndex(
+        (blocker) => blocker.code === 'PROVIDER_IDENTITY_NOT_PROVEN',
+      );
+      if (identityNotProven >= 0) blockers.splice(identityNotProven, 1);
+      try {
+        this.validateMercadoPagoTransaction(
+          {
+            id: intent.id,
+            provider,
+            providerEnvironment: access.environment,
+            providerTransactionId,
+            providerExternalReference: transaction.externalReference ?? null,
+            providerCredentialId: access.credentialId,
+            providerCredentialFingerprint: access.credentialFingerprint,
+            providerAccountIdHash: access.accountIdHash,
+            providerApplicationId: transaction.providerApplicationId ?? null,
+            externalDepixId: transaction.externalDepixId,
+            paymentGroupId: null,
+            amount: intent.amount,
+          },
+          transaction,
+        );
+      } catch (error) {
+        blockers.push({
+          code: 'MERCADO_PAGO_IDENTITY_MISMATCH',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Identidade da transacao Mercado Pago nao pode ser comprovada.',
+        });
+      }
+    }
+    if (
+      transaction.providerCredentialId !== access.credentialId ||
+      transaction.environment !== access.environment ||
+      transaction.providerCredentialFingerprint !== access.credentialFingerprint ||
+      (access.accountIdHash && transaction.providerAccountIdHash !== access.accountIdHash)
+    ) {
+      blockers.push({
+        code: 'PROVIDER_CREDENTIAL_MISMATCH',
+        message: 'A transacao nao foi comprovada pela credencial e conta selecionadas.',
+      });
+    }
+    if (
+      intent.providerExternalReference &&
+      transaction.externalReference !== intent.providerExternalReference
+    ) {
+      blockers.push({
+        code: 'EXTERNAL_REFERENCE_MISMATCH',
+        message: 'Referencia externa diverge da reserva local.',
+      });
+    }
+    if (transaction.createdAt) {
+      const lowerBound = intent.createdAt.getTime() - 15 * 60_000;
+      const upperBase = intent.expiresAt?.getTime() ?? intent.createdAt.getTime() + 30 * 60_000;
+      const upperBound = upperBase + 24 * 60 * 60_000;
+      if (
+        transaction.createdAt.getTime() < lowerBound ||
+        transaction.createdAt.getTime() > upperBound
+      ) {
+        blockers.push({
+          code: 'TRANSACTION_DATE_MISMATCH',
+          message: 'Data externa esta fora da janela segura da reserva local.',
+        });
+      }
+    }
+    const localPhone = receivable.payerPhoneNormalized?.replace(/\D/g, '') || null;
+    const externalPhone = transaction.payerPhone?.replace(/\D/g, '') || null;
+    if (localPhone && externalPhone && localPhone !== externalPhone) {
+      blockers.push({
+        code: 'PAYER_MISMATCH',
+        message: 'Pagador retornado pelo provider diverge da reserva local.',
+      });
+    }
+    const existing = await prisma.paymentIntent.findFirst({
+      where: { provider, providerTransactionId },
+    });
+    if (existing && existing.id !== intent.id) {
+      blockers.push({
+        code: 'TRANSACTION_ALREADY_LINKED',
+        message: 'Transacao externa ja pertence a outra intencao local.',
+      });
+    }
+    return this.uniquePixRecoveryBlockers(blockers);
+  }
+
+  private uniquePixRecoveryBlockers(blockers: UncertainPixRecoveryBlocker[]) {
+    return blockers.filter(
+      (blocker, index) =>
+        blockers.findIndex((candidate) => candidate.code === blocker.code) === index,
+    );
+  }
+
+  private throwUncertainPixRecoveryBlockers(blockers: UncertainPixRecoveryBlocker[]) {
+    if (blockers.length > 0) {
+      throw new ConflictException(blockers[0]!.message);
+    }
+  }
+
+  private pixRecoveryExternalSnapshot(transaction: PaymentProviderTransaction | null) {
+    if (!transaction) return { found: false };
+    return {
+      found: true,
+      provider: transaction.provider,
+      providerTransactionId: transaction.providerTransactionId,
+      status: transaction.status,
+      externalStatus: transaction.externalStatus,
+      amount: transaction.amount.toFixed(2),
+      externalReference: transaction.externalReference ?? null,
+      environment: transaction.environment ?? null,
+      providerCredentialId: transaction.providerCredentialId ?? null,
+      providerCredentialFingerprint: transaction.providerCredentialFingerprint ?? null,
+      providerAccountIdHash: transaction.providerAccountIdHash ?? null,
+      createdAt: transaction.createdAt?.toISOString() ?? null,
+      paidAt: transaction.paidAt?.toISOString() ?? null,
+      expiresAt: transaction.expiresAt?.toISOString() ?? null,
+      payerPhone: transaction.payerPhone ?? null,
+      hasPixCopyPaste: Boolean(transaction.pixCopyPaste),
+      hasQrCodeData: Boolean(transaction.qrCodeData),
+    };
+  }
+
+  private pixRecoveryProofHash(value: Record<string, unknown>) {
+    return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  }
+
+  private presentUncertainPixRecoveryReview(
+    review: {
+      id: string;
+      status: string;
+      expiresAt: Date;
+      proofHash: string;
+      credentialId: string | null;
+      environment: PaymentProviderEnvironment | null;
+    },
+    intent: Prisma.PaymentIntentGetPayload<object> & {
+      receivable: { id: string; status: string; amount: Prisma.Decimal } | null;
+    },
+    transaction: PaymentProviderTransaction | null,
+    blockers: UncertainPixRecoveryBlocker[],
+  ) {
+    const historicalOnly = intent.receivable?.status === 'PAGO';
+    return {
+      reviewId: review.id,
+      adoptable: review.status === 'PREVIEWED' && blockers.length === 0,
+      status: review.status,
+      expiresAt: review.expiresAt.toISOString(),
+      proofHash: review.proofHash,
+      paymentIntentId: intent.id,
+      provider: transaction?.provider ?? intent.provider,
+      providerTransactionId: transaction?.providerTransactionId ?? null,
+      credentialId: review.credentialId,
+      environment: review.environment,
+      historicalOnly,
+      receivable: intent.receivable
+        ? {
+            id: intent.receivable.id,
+            status: intent.receivable.status,
+            amount: intent.receivable.amount.toFixed(2),
+          }
+        : null,
+      external: transaction ? this.pixRecoveryExternalSnapshot(transaction) : null,
+      blockers,
+      impact: historicalOnly
+        ? [
+            'Vincular a transacao somente ao historico',
+            'Nao criar baixa, beneficio, renovacao, reativacao ou envio automatico',
+          ]
+        : transaction?.status === 'PAID'
+          ? ['Vincular a transacao', 'Executar exclusivamente a baixa idempotente existente']
+          : ['Vincular a transacao existente', 'Nao criar nova cobranca externa'],
+    };
+  }
+
+  private async acquirePixRecoveryTransactionLock(
+    tx: Prisma.TransactionClient,
+    provider: PaymentProviderCode,
+    providerTransactionId: string,
+  ) {
+    const executable = tx as Prisma.TransactionClient & {
+      $executeRawUnsafe?: (query: string, ...values: unknown[]) => Promise<unknown>;
+    };
+    await executable.$executeRawUnsafe?.(
+      'SELECT pg_advisory_xact_lock(hashtextextended($1, 0))',
+      `pix:recovery:${provider}:${providerTransactionId}`,
+    );
+  }
+
   private async inspectReceivableForPixReconciliation(
     tx: Pick<Prisma.TransactionClient, 'receivable' | 'paymentIntent'>,
     receivableId: string,
@@ -5002,12 +6481,12 @@ export class FinanceService {
       throw new BadRequestException('Webhook Mercado Pago sem identificadores obrigatorios.');
     }
 
-    const secret = await this.getConfiguredWebhookSecret('MERCADO_PAGO');
+    const webhookAccess = await this.getConfiguredWebhookAccess('MERCADO_PAGO');
     const verifiedSignature = this.verifyMercadoPagoWebhookSignature(
       signature,
       requestId,
       orderId,
-      secret,
+      webhookAccess.secret,
     );
 
     const body = this.asRecord(payload);
@@ -5036,7 +6515,26 @@ export class FinanceService {
     });
 
     if (!intent) {
-      throw new NotFoundException('Intencao de pagamento nao encontrada para webhook.');
+      if (webhookAccess.access.environment !== expectedEnvironment) {
+        throw new ConflictException(
+          'Credencial do webhook Mercado Pago pertence a outro ambiente.',
+        );
+      }
+      await this.persistOrphanWebhook({
+        provider: 'MERCADO_PAGO',
+        access: webhookAccess.access,
+        requestId,
+        providerTransactionId: orderId,
+        externalStatus: action,
+        eventKey: `mercado-pago:${action}`,
+        signatureDigest: verifiedSignature.signatureDigest,
+        snapshot: {
+          action,
+          liveMode: typeof liveMode === 'boolean' ? liveMode : null,
+          topic: payloadType,
+        },
+      });
+      return { accepted: true, orphaned: true };
     }
 
     if (intent.paymentGroupId) {
@@ -5053,7 +6551,7 @@ export class FinanceService {
       );
     }
 
-    const credentialAccess = await this.paymentCredentials.getActiveMercadoPagoAccess();
+    const credentialAccess = webhookAccess.access;
 
     if (
       credentialAccess.environment !== 'TEST' ||
@@ -5065,7 +6563,7 @@ export class FinanceService {
     }
 
     const deliveryIdentity: MercadoPagoWebhookDeliveryIdentity = {
-      accountIdHash: credentialAccess.accountIdHash,
+      accountIdHash: credentialAccess.accountIdHash!,
       environment: 'TEST',
       paymentIntentId: intent.id,
       requestId,
@@ -5472,9 +6970,11 @@ export class FinanceService {
     };
   }
 
-  private async getConfiguredWebhookSecret(provider: PaymentProviderCode) {
+  private async getConfiguredWebhookAccess(
+    provider: PaymentProviderCode,
+  ): Promise<AuthenticatedWebhookAccess> {
     try {
-      return await this.paymentCredentials.getWebhookSecret(provider);
+      return await this.paymentCredentials.resolveWebhookAccess(provider);
     } catch (error) {
       if (error instanceof NotFoundException) {
         throw new UnauthorizedException('Webhook de pagamento nao autorizado.');
@@ -5482,6 +6982,76 @@ export class FinanceService {
 
       throw error;
     }
+  }
+
+  private webhookSignatureDigest(signature: string | undefined) {
+    return createHash('sha256')
+      .update(signature ?? '')
+      .digest('hex');
+  }
+
+  private webhookRequestIdentity(signature: string | undefined, eventKey: string) {
+    return createHash('sha256')
+      .update(`${signature ?? ''}:${eventKey}`)
+      .digest('hex');
+  }
+
+  private async persistOrphanWebhook(input: {
+    provider: PaymentProviderCode;
+    access: PixProviderCredentialAccess;
+    requestId: string;
+    providerTransactionId: string;
+    externalStatus: string;
+    eventKey: string;
+    signatureDigest: string;
+    snapshot: Prisma.InputJsonValue;
+  }) {
+    if (
+      !input.access.credentialId ||
+      !input.access.environment ||
+      !input.access.credentialFingerprint ||
+      !input.access.accountIdHash
+    ) {
+      throw new ConflictException('Webhook autenticado sem identidade completa de provider.');
+    }
+
+    const correlationFingerprint = createHash('sha256')
+      .update(
+        [
+          input.provider,
+          input.access.environment,
+          input.access.accountIdHash,
+          input.providerTransactionId,
+        ].join(':'),
+      )
+      .digest('hex');
+
+    return this.prisma.paymentOrphanWebhookEvent.upsert({
+      where: {
+        provider_environment_accountIdHash_providerTransactionId_eventKey: {
+          provider: input.provider,
+          environment: input.access.environment,
+          accountIdHash: input.access.accountIdHash,
+          providerTransactionId: input.providerTransactionId,
+          eventKey: input.eventKey,
+        },
+      },
+      create: {
+        provider: input.provider,
+        environment: input.access.environment,
+        credentialId: input.access.credentialId,
+        credentialFingerprint: input.access.credentialFingerprint,
+        accountIdHash: input.access.accountIdHash,
+        requestId: input.requestId,
+        providerTransactionId: input.providerTransactionId,
+        externalStatus: input.externalStatus,
+        eventKey: input.eventKey,
+        signatureDigest: input.signatureDigest,
+        correlationFingerprint,
+        sanitizedSnapshot: input.snapshot,
+      },
+      update: {},
+    });
   }
 
   private mapExternalPaymentStatus(status: string): PaymentIntentStatus {
@@ -6124,7 +7694,153 @@ export class FinanceService {
     };
   }
 
-  private presentPaymentIntent(intent: Prisma.PaymentIntentGetPayload<object>) {
+  private async resolvePixCreationAccess(
+    provider?: PaymentProviderCode,
+  ): Promise<PixProviderCredentialAccess> {
+    const credentials = this.paymentCredentials as PaymentProviderCredentialsService & {
+      resolvePixCreationAccess?: (
+        requestedProvider?: PaymentProviderCode,
+      ) => Promise<PixProviderCredentialAccess>;
+    };
+    if (credentials.resolvePixCreationAccess) {
+      return credentials.resolvePixCreationAccess(provider);
+    }
+
+    return {
+      provider: provider ?? 'MOCK',
+      token: null,
+      credentialId: null,
+      environment: null,
+      credentialFingerprint: null,
+      accountIdHash: null,
+      proofExpiresAt: null,
+    };
+  }
+
+  private async createPixRemoteEvent(
+    tx: Prisma.TransactionClient,
+    args: { data: Prisma.PaymentIntentRemoteEventUncheckedCreateInput },
+  ) {
+    const delegate = (
+      tx as Prisma.TransactionClient & {
+        paymentIntentRemoteEvent?: {
+          create: (input: typeof args) => Promise<unknown>;
+        };
+      }
+    ).paymentIntentRemoteEvent;
+    if (!delegate) {
+      if (process.env.NODE_ENV === 'test') return;
+      throw new Error('PIX_REMOTE_AUDIT_UNAVAILABLE');
+    }
+    await delegate.create(args);
+  }
+
+  private async recordPixLateResult(
+    id: string,
+    provider: PaymentProviderCode,
+    error: PixLateResultError,
+  ) {
+    await this.prisma.paymentIntentRemoteEvent.create({
+      data: {
+        paymentIntentId: id,
+        type: 'LATE_RESULT_IGNORED',
+        provider,
+        metadata: { providerTransactionId: error.providerTransactionId },
+      },
+    });
+  }
+
+  private async markPixRemoteDispatching(id: string, provider: PaymentProviderCode) {
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.paymentIntent.updateMany({
+        where: { id, provider, status: 'CREATED', remoteState: 'RESERVED' },
+        data: { remoteState: 'DISPATCHING', remoteAttemptedAt: new Date() },
+      });
+      if (updated.count !== 1) {
+        throw new ConflictException('Reserva PIX mudou antes da chamada externa.');
+      }
+      await this.createPixRemoteEvent(tx, {
+        data: { paymentIntentId: id, type: 'DISPATCHING', provider },
+      });
+    });
+  }
+
+  private async markPixRemoteUncertain(id: string, provider: PaymentProviderCode, error: unknown) {
+    const errorCode = error instanceof Error ? error.name.slice(0, 100) : 'UNKNOWN_ERROR';
+    const errorMessage =
+      error instanceof Error ? error.message.slice(0, 500) : 'Falha externa sem detalhe seguro.';
+    await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.paymentIntent.updateMany({
+        where: { id, provider, status: 'CREATED', remoteState: 'DISPATCHING' },
+        data: {
+          remoteState: 'UNCERTAIN',
+          remoteUncertainAt: new Date(),
+          remoteLastErrorCode: errorCode,
+          remoteLastErrorMessage: errorMessage,
+        },
+      });
+      if (updated.count === 1) {
+        await this.createPixRemoteEvent(tx, {
+          data: {
+            paymentIntentId: id,
+            type: 'UNCERTAIN',
+            provider,
+            metadata: { errorCode },
+          },
+        });
+        await this.createPixAutomaticRecoveryJob(tx, id, provider);
+      }
+    });
+  }
+
+  private async createPixAutomaticRecoveryJob(
+    tx: Prisma.TransactionClient,
+    paymentIntentId: string,
+    provider: PaymentProviderCode,
+  ) {
+    const delegate = (
+      tx as Prisma.TransactionClient & {
+        pixAutomaticRecoveryJob?: {
+          upsert: (input: unknown) => Promise<unknown>;
+        };
+      }
+    ).pixAutomaticRecoveryJob;
+    if (!delegate) {
+      if (process.env.NODE_ENV === 'test') return;
+      throw new Error('PIX_AUTOMATIC_RECOVERY_AUDIT_UNAVAILABLE');
+    }
+    await delegate.upsert({
+      where: { paymentIntentId },
+      create: { paymentIntentId, provider },
+      update: {},
+    });
+  }
+
+  private pixRemoteIdentityMetadata(access: PixProviderCredentialAccess) {
+    return {
+      provider: access.provider,
+      environment: access.environment,
+      credentialId: access.credentialId,
+      credentialFingerprint: access.credentialFingerprint,
+      accountIdHash: access.accountIdHash,
+    };
+  }
+
+  private presentPaymentIntent(
+    intent: Prisma.PaymentIntentGetPayload<object> & {
+      automaticRecoveryJob?: Prisma.PixAutomaticRecoveryJobGetPayload<object> | null;
+    },
+  ) {
+    const automaticRecovery = intent.automaticRecoveryJob
+      ? {
+          status: intent.automaticRecoveryJob.status,
+          attemptCount: intent.automaticRecoveryJob.attemptCount,
+          maxAttempts: intent.automaticRecoveryJob.maxAttempts,
+          lastErrorCode: intent.automaticRecoveryJob.lastErrorCode,
+          nextAttemptAt: intent.automaticRecoveryJob.nextAttemptAt.toISOString(),
+        }
+      : null;
+
     return {
       id: intent.id,
       receivableId: intent.receivableId,
@@ -6143,6 +7859,7 @@ export class FinanceService {
       lastSyncAt: intent.lastSyncAt?.toISOString() ?? null,
       failureCode: intent.failureCode,
       failureMessage: intent.failureMessage,
+      automaticRecovery,
       createdAt: intent.createdAt.toISOString(),
       updatedAt: intent.updatedAt.toISOString(),
     };

@@ -7,6 +7,16 @@ import type {
 
 export const PAYMENT_PROVIDER = Symbol('PAYMENT_PROVIDER');
 
+export type PixProviderCredentialAccess = {
+  provider: PaymentProviderCode;
+  token: string | null;
+  credentialId: string | null;
+  environment: PaymentProviderEnvironment | null;
+  credentialFingerprint: string | null;
+  accountIdHash: string | null;
+  proofExpiresAt: Date | null;
+};
+
 export type PaymentProviderPix = {
   provider: PaymentProviderCode;
   providerEnvironment?: PaymentProviderEnvironment;
@@ -63,6 +73,8 @@ export type PaymentProviderTransaction = PaymentProviderStatus & {
   providerAccountIdHash?: string | null;
   providerApplicationId?: string | null;
   environmentProofExpiresAt?: Date | null;
+  createdAt?: Date | null;
+  payerPhone?: string | null;
 };
 
 export type CreatePixInput = {
@@ -77,6 +89,7 @@ export type CreatePixInput = {
   idempotencyKey?: string;
   externalReference?: string;
   notificationUrl: string | null;
+  credentialAccess?: PixProviderCredentialAccess;
 };
 
 export interface PaymentProvider {
@@ -88,6 +101,10 @@ export interface PaymentProvider {
   getPixTransaction?(
     providerTransactionId: string,
     provider?: PaymentProviderCode,
+  ): Promise<PaymentProviderTransaction>;
+  getPixTransactionWithAccess?(
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
   ): Promise<PaymentProviderTransaction>;
   cancelPix?(
     providerTransactionId: string,

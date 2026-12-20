@@ -117,13 +117,19 @@ describe('PIX reconciliation UI contract', () => {
     expect(pixModalSource).toContain(
       'const canReconcilePix = canReplacePix || isUnknownPixReservation;',
     );
-    expect(pixModalSource).toContain("? 'Recuperar resultado PIX incerto'");
-    expect(pixModalSource).toContain('disabled={isUnknownPixReservation}');
-    expect(pixModalSource).toContain('atualizar a reserva existente');
+    expect(pixModalSource).toContain("? 'Recuperar cobrança existente'");
+    expect(dashboardSource).toContain("return 'Geração em andamento'");
+    expect(dashboardSource).toContain("return 'Recuperação disponível'");
+    expect(dashboardSource).toContain("return 'Revisão necessária'");
     expect(pixModalSource).toContain(
-      'Nenhum novo PaymentIntent, PIX ou envio WhatsApp será criado.',
+      'disabled={isUnknownPixReservation && !isLegacyMockReservation}',
     );
-    expect(pixModalSource).toContain('reconcileReceivablePix(receivable.id');
+    expect(pixModalSource).toContain('Confirmação pendente: consulte a transação já criada');
+    expect(pixModalSource).toContain('Nenhuma cobrança externa será criada.');
+    expect(pixModalSource).toContain('previewUncertainPixRecovery(activeIntent.id');
+    expect(pixModalSource).toContain('confirmUncertainPixRecovery(activeIntent.id');
+    expect(pixModalSource).toContain('Selecione a credencial exata');
+    expect(pixModalSource).toContain('Transação vinculada somente ao histórico.');
     expect(pixModalSource).not.toContain(
       'isUnknownPixReservation ? recoverReceivablePixReplacement',
     );
@@ -156,6 +162,10 @@ describe('PIX reconciliation UI contract', () => {
     expect(pixModalSource).toContain('disabled={busy || !canConfirmReconciliation}');
     expect(pixModalSource).toContain('reconcilePreview.impact.map');
     expect(pixModalSource).toContain('reconcilePreview.blockers.map');
+    expect(pixModalSource).toContain('Boolean(uncertainRecoveryPreview?.adoptable)');
+    expect(pixModalSource).toContain('uncertainRecoveryPreview.reviewId');
+    expect(pixModalSource).toContain('reconcileReason.trim().length >= 10');
+    expect(pixModalSource).toContain('uncertainRecoveryPreview.blockers.map');
   });
 
   it('invalidates stale previews and guards duplicate preview and confirm actions', () => {

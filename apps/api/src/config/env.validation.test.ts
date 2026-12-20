@@ -13,6 +13,7 @@ function productionEnv(overrides: Record<string, string | undefined> = {}) {
     KIRAGO_WEBHOOK_TOKEN: `${strongSecret}-webhook`,
     BILLING_SCHEDULER_ENABLED: 'false',
     RECOVERY_SCHEDULER_ENABLED: 'false',
+    PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED: 'false',
     CRM_API_PUBLIC_URL: 'https://api.example.com',
     ...overrides,
   };
@@ -387,8 +388,13 @@ describe('validateEnv', () => {
     ['HTTP production CORS', { CORS_ORIGIN: 'http://crm.example.com' }],
     ['missing billing scheduler flag', { BILLING_SCHEDULER_ENABLED: undefined }],
     ['missing recovery scheduler flag', { RECOVERY_SCHEDULER_ENABLED: undefined }],
+    [
+      'missing PIX uncertain recovery worker flag',
+      { PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED: undefined },
+    ],
     ['empty billing scheduler flag', { BILLING_SCHEDULER_ENABLED: '' }],
     ['empty recovery scheduler flag', { RECOVERY_SCHEDULER_ENABLED: '' }],
+    ['empty PIX recovery worker flag', { PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED: '' }],
     ['uppercase billing scheduler true', { BILLING_SCHEDULER_ENABLED: 'TRUE' }],
     ['uppercase recovery scheduler true', { RECOVERY_SCHEDULER_ENABLED: 'TRUE' }],
     ['uppercase billing scheduler false', { BILLING_SCHEDULER_ENABLED: 'FALSE' }],
@@ -397,6 +403,7 @@ describe('validateEnv', () => {
     ['zero recovery scheduler flag', { RECOVERY_SCHEDULER_ENABLED: '0' }],
     ['invalid billing scheduler flag', { BILLING_SCHEDULER_ENABLED: 'yes' }],
     ['invalid recovery scheduler flag', { RECOVERY_SCHEDULER_ENABLED: 'enabled' }],
+    ['invalid PIX recovery worker flag', { PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED: 'enabled' }],
     ['missing Kirago webhook token', { KIRAGO_WEBHOOK_TOKEN: undefined }],
     ['invalid provider encryption key', { WHATSAPP_TOKEN_ENCRYPTION_KEY: 'short' }],
   ])('rejects production env with %s', (_label, overrides) => {

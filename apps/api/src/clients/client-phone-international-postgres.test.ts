@@ -4,6 +4,7 @@ import { ConflictException } from '@nestjs/common';
 import { Prisma, PrismaClient } from '@prisma/client';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BillingService } from '../billing/billing.service';
+import { BillingTemplateRenderer } from '../billing/billing-template-renderer';
 import { ReceivableCycleService } from '../receivable-cycle/receivable-cycle.service';
 import { ClientsService } from './clients.service';
 
@@ -257,7 +258,7 @@ describe.skipIf(!runDatabaseTests)('client international phone writes', () => {
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
+      new BillingTemplateRenderer(),
       { assertAutomatedOutboundAllowed: () => Promise.resolve(undefined) } as never,
       new ReceivableCycleService(prisma as never),
     );
@@ -511,7 +512,7 @@ describe.skipIf(!runDatabaseTests)('client international phone writes', () => {
       {} as never,
       {} as never,
       {} as never,
-      {} as never,
+      new BillingTemplateRenderer(),
       { assertAutomatedOutboundAllowed: () => Promise.resolve(undefined) } as never,
       new ReceivableCycleService(prisma as never),
     );

@@ -74,6 +74,36 @@ describe.skipIf(!runDatabaseTests)('global manual PIX parity', () => {
         },
       },
     });
+    await prisma.paymentOrphanWebhookEvent.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
+    await prisma.pixAutomaticRecoveryJob.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
+    await prisma.paymentIntentRecoveryReview.deleteMany({
+      where: {
+        paymentIntent: {
+          OR: [
+            { receivable: { clientId: { in: clientIds } } },
+            { paymentGroup: { clientId: { in: clientIds } } },
+          ],
+        },
+      },
+    });
     await prisma.paymentIntent.deleteMany({
       where: {
         OR: [

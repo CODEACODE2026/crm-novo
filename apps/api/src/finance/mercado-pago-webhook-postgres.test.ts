@@ -20,6 +20,12 @@ describe.skipIf(!runDatabaseTests)('Mercado Pago webhook PostgreSQL concurrency'
   });
 
   afterAll(async () => {
+    await prisma.paymentOrphanWebhookEvent.deleteMany({
+      where: { paymentIntentId: { in: [...createdIds.intents] } },
+    });
+    await prisma.pixAutomaticRecoveryJob.deleteMany({
+      where: { paymentIntentId: { in: [...createdIds.intents] } },
+    });
     await prisma.paymentWebhookDelivery.deleteMany({
       where: { paymentIntentId: { in: [...createdIds.intents] } },
     });
@@ -162,6 +168,19 @@ describe.skipIf(!runDatabaseTests)('Mercado Pago webhook PostgreSQL concurrency'
       provider,
       {
         getWebhookSecret: () => Promise.resolve('webhook-secret'),
+        resolveWebhookAccess: () =>
+          Promise.resolve({
+            secret: 'webhook-secret',
+            access: {
+              token: 'not-a-real-token',
+              credentialId: credential.id,
+              environment: 'TEST',
+              credentialFingerprint,
+              accountIdHash,
+              providerAccountIdHash: accountIdHash,
+              proofExpiresAt: new Date(Date.now() + 60 * 60 * 1000),
+            },
+          }),
         getActiveMercadoPagoAccess: () =>
           Promise.resolve({
             token: 'not-a-real-token',

@@ -73,6 +73,8 @@ export type PaymentProviderTransaction = PaymentProviderStatus & {
   providerAccountIdHash?: string | null;
   providerApplicationId?: string | null;
   environmentProofExpiresAt?: Date | null;
+  createdAt?: Date | null;
+  payerPhone?: string | null;
 };
 
 export type CreatePixInput = {
@@ -99,6 +101,10 @@ export interface PaymentProvider {
   getPixTransaction?(
     providerTransactionId: string,
     provider?: PaymentProviderCode,
+  ): Promise<PaymentProviderTransaction>;
+  getPixTransactionWithAccess?(
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
   ): Promise<PaymentProviderTransaction>;
   cancelPix?(
     providerTransactionId: string,

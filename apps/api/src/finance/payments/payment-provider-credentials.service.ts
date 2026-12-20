@@ -360,6 +360,51 @@ export class PaymentProviderCredentialsService {
     };
   }
 
+  async resolvePixRecoveryAccess(
+    provider: PaymentProviderCode,
+    credentialId: string,
+  ): Promise<PixProviderCredentialAccess> {
+    if (provider === 'MOCK') {
+      throw new BadRequestException('Recuperacao administrativa nao consulta provider MOCK.');
+    }
+    this.ensureConfigurableProvider(provider);
+    const credential = await this.prisma.paymentProviderCredential.findUnique({
+      where: { id: credentialId },
+    });
+    if (!credential || credential.provider !== provider || credential.companyId !== null) {
+      throw new NotFoundException('Credencial informada nao pertence ao provider selecionado.');
+    }
+
+    const token = this.encryption.decrypt(credential.tokenEncrypted);
+    const credentialFingerprint = this.hashProofValue(`credential:${token}`);
+    if (provider === 'MERCADO_PAGO') {
+      const now = new Date();
+      if (
+        credential.environment !== 'TEST' ||
+        this.currentMercadoPagoEnvironment() !== 'TEST' ||
+        credential.environmentProofStatus !== 'VERIFIED_TEST' ||
+        credential.environmentProofEnvironment !== 'TEST' ||
+        !credential.environmentProofAccountIdHash ||
+        credential.environmentProofCredentialFingerprint !== credentialFingerprint ||
+        !credential.environmentProofExpiresAt ||
+        credential.environmentProofExpiresAt <= now
+      ) {
+        throw new BadRequestException('Credencial Mercado Pago sem prova TEST valida e vigente.');
+      }
+    }
+
+    return {
+      provider,
+      token,
+      credentialId: credential.id,
+      environment: credential.environment,
+      credentialFingerprint,
+      accountIdHash:
+        credential.providerAccountIdHash ?? credential.environmentProofAccountIdHash ?? null,
+      proofExpiresAt: credential.environmentProofExpiresAt ?? null,
+    };
+  }
+
   async getActiveMercadoPagoAccess(): Promise<MercadoPagoCredentialAccess> {
     const credential = await this.getActiveCredential('MERCADO_PAGO');
     const token = this.encryption.decrypt(credential.tokenEncrypted);

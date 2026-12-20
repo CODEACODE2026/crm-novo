@@ -499,6 +499,39 @@ export interface PixReconciliationPreview {
   warning: string;
 }
 
+export interface UncertainPixRecoveryPreview {
+  reviewId: string;
+  adoptable: boolean;
+  status: 'PREVIEWED' | 'BLOCKED' | 'ADOPTED' | 'EXPIRED';
+  expiresAt: string;
+  proofHash: string;
+  paymentIntentId: string;
+  provider: PaymentProviderCode;
+  providerTransactionId: string | null;
+  credentialId: string | null;
+  environment: PaymentProviderEnvironment | null;
+  historicalOnly: boolean;
+  receivable: { id: string; status: ReceivableStatus; amount: string } | null;
+  external: {
+    found: boolean;
+    provider: PaymentProviderCode;
+    providerTransactionId: string;
+    status: PaymentIntentStatus;
+    externalStatus: string | null;
+    amount: string;
+    externalReference: string | null;
+    environment: PaymentProviderEnvironment | null;
+    createdAt: string | null;
+    paidAt: string | null;
+    expiresAt: string | null;
+    payerPhone: string | null;
+    hasPixCopyPaste: boolean;
+    hasQrCodeData: boolean;
+  } | null;
+  blockers: Array<{ code: string; message: string }>;
+  impact: string[];
+}
+
 export interface PixReplacementPreview {
   replaceable: boolean;
   provider: PaymentProviderCode;
@@ -3109,6 +3142,30 @@ export function reconcileReceivablePix(
   },
 ) {
   return apiFetch<PaymentIntent>(`/receivables/${id}/pix/reconcile`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function previewUncertainPixRecovery(
+  paymentIntentId: string,
+  payload: {
+    provider: PaymentProviderCode;
+    providerTransactionId: string;
+    credentialId?: string;
+  },
+) {
+  return apiFetch<UncertainPixRecoveryPreview>(
+    `/payment-intents/${paymentIntentId}/pix-recovery/preview`,
+    { method: 'POST', body: JSON.stringify(payload) },
+  );
+}
+
+export function confirmUncertainPixRecovery(
+  paymentIntentId: string,
+  payload: { reviewId: string; justification: string },
+) {
+  return apiFetch<PaymentIntent>(`/payment-intents/${paymentIntentId}/pix-recovery/confirm`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });

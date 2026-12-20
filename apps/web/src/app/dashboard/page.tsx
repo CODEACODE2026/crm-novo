@@ -155,6 +155,7 @@ import {
   cancelPaymentIntent,
   clearChatPixManualAttemptRefs,
   changeAccountPassword,
+  confirmUncertainPixRecovery,
   confirmMockPaymentIntent,
   confirmRenewalReversal,
   confirmReferenceRenewal,
@@ -226,6 +227,7 @@ import {
   previewDeleteClientReference,
   previewRenewalReversal,
   previewReceivablePixReconciliation,
+  previewUncertainPixRecovery,
   refreshWhatsAppStatus,
   reconcileReceivablePix,
   reopenWhatsAppPendingContact,
@@ -333,6 +335,7 @@ import {
   type PaymentProviderCode,
   type PaymentProviderEnvironment,
   type PixReconciliationPreview,
+  type UncertainPixRecoveryPreview,
   type PixWhatsAppSendResult,
   type PixReplacementRecoveryPreview,
   type PixReplacementPreview,
@@ -19858,6 +19861,9 @@ function PixReceivableModal({
   const [reconcileTransactionId, setReconcileTransactionId] = useState('');
   const [reconcileReason, setReconcileReason] = useState('');
   const [reconcilePreview, setReconcilePreview] = useState<PixReconciliationPreview | null>(null);
+  const [uncertainRecoveryPreview, setUncertainRecoveryPreview] =
+    useState<UncertainPixRecoveryPreview | null>(null);
+  const [reconcileCredentialId, setReconcileCredentialId] = useState('');
   const [recoveryProvider, setRecoveryProvider] = useState<ConfigurablePaymentProvider>('FASTFLOW');
   const [recoveryTransactionId, setRecoveryTransactionId] = useState('');
   const [recoveryReason, setRecoveryReason] = useState('');
@@ -19995,6 +20001,21 @@ function PixReceivableModal({
     ) {
       setReconcileProvider(activeIntent.provider);
       setReconcilePreview(null);
+      setUncertainRecoveryPreview(null);
+    }
+    if (
+      activeIntent?.status === 'CREATED' &&
+      !activeIntent.providerTransactionId &&
+      activeIntent.provider === 'MOCK' &&
+      defaultReplacementProvider
+    ) {
+      setReconcileProvider(defaultReplacementProvider);
+      const credential = paymentProviderCredentials.find(
+        (item) => item.provider === defaultReplacementProvider && item.id,
+      );
+      setReconcileCredentialId(credential?.id ?? '');
+      setReconcilePreview(null);
+      setUncertainRecoveryPreview(null);
     }
   }, [
     activeIntent?.id,
@@ -20002,6 +20023,7 @@ function PixReceivableModal({
     activeIntent?.providerTransactionId,
     activeIntent?.status,
     defaultReplacementProvider,
+    paymentProviderCredentials,
     preferredCreationProvider,
   ]);
 
@@ -20087,8 +20109,21 @@ function PixReceivableModal({
     setError('');
     setNotice('');
     setReconcilePreview(null);
+    setUncertainRecoveryPreview(null);
 
     try {
+      if (isUnknownPixReservation && activeIntent) {
+        if (activeIntent.provider === 'MOCK' && !reconcileCredentialId) {
+          throw new Error('Selecione a credencial exata usada para criar a cobrança externa.');
+        }
+        const preview = await previewUncertainPixRecovery(activeIntent.id, {
+          provider: reconcileProvider,
+          providerTransactionId: reconcileTransactionId.trim(),
+          ...(reconcileCredentialId ? { credentialId: reconcileCredentialId } : {}),
+        });
+        setUncertainRecoveryPreview(preview);
+        return;
+      }
       const preview = await previewReceivablePixReconciliation(receivable.id, {
         provider: reconcileProvider,
         providerTransactionId: reconcileTransactionId.trim(),
@@ -20104,6 +20139,31 @@ function PixReceivableModal({
 
   async function runReconciliationConfirm() {
     const providerTransactionId = reconcileTransactionId.trim();
+    if (isUnknownPixReservation && activeIntent) {
+      if (
+        !uncertainRecoveryPreview?.adoptable ||
+        uncertainRecoveryPreview.paymentIntentId !== activeIntent.id ||
+        uncertainRecoveryPreview.provider !== reconcileProvider ||
+        uncertainRecoveryPreview.providerTransactionId !== providerTransactionId ||
+        reconcileReason.trim().length < 10 ||
+        actionRef.current
+      ) {
+        return;
+      }
+      await runAction(
+        () =>
+          confirmUncertainPixRecovery(activeIntent.id, {
+            reviewId: uncertainRecoveryPreview.reviewId,
+            justification: reconcileReason.trim(),
+          }),
+        uncertainRecoveryPreview.historicalOnly
+          ? 'Transação vinculada somente ao histórico.'
+          : 'Cobrança PIX existente recuperada.',
+      );
+      setShowReconciliation(false);
+      setUncertainRecoveryPreview(null);
+      return;
+    }
     if (
       !reconcilePreview?.adoptable ||
       reconcilePreview.provider !== reconcileProvider ||
@@ -20285,16 +20345,26 @@ function PixReceivableModal({
     !activeIntent.paymentGroupId,
   );
   const canReconcilePix = canReplacePix || isUnknownPixReservation;
+  const isLegacyMockReservation = Boolean(
+    isUnknownPixReservation && activeIntent?.provider === 'MOCK',
+  );
+  const reconcileCredentials = paymentProviderCredentials.filter(
+    (credential) => credential.provider === reconcileProvider && credential.id,
+  );
   const canCancel =
     receivable.status !== 'PAGO' &&
     activeIntent &&
     !['PAID', 'SUPERSEDED', 'CANCELED', 'EXPIRED', 'REFUNDED'].includes(activeIntent.status);
   const canRenderQrImage =
     activeIntent?.qrCodeData?.startsWith('data:') || activeIntent?.qrCodeData?.startsWith('http');
-  const canConfirmReconciliation =
-    Boolean(reconcilePreview?.adoptable) &&
-    reconcilePreview?.provider === reconcileProvider &&
-    reconcilePreview.providerTransactionId === reconcileTransactionId.trim();
+  const canConfirmReconciliation = isUnknownPixReservation
+    ? Boolean(uncertainRecoveryPreview?.adoptable) &&
+      uncertainRecoveryPreview?.provider === reconcileProvider &&
+      uncertainRecoveryPreview.providerTransactionId === reconcileTransactionId.trim() &&
+      reconcileReason.trim().length >= 10
+    : Boolean(reconcilePreview?.adoptable) &&
+      reconcilePreview?.provider === reconcileProvider &&
+      reconcilePreview.providerTransactionId === reconcileTransactionId.trim();
   const canConfirmReplacement =
     Boolean(replacementPreview?.replaceable) &&
     replacementPreview?.currentIntent?.id === activeIntent?.id &&
@@ -21004,24 +21074,33 @@ function PixReceivableModal({
             </div>
             <ol className="pix-step-list" aria-label="Etapas para reconciliar PIX externo">
               <li>Provider + Transaction ID</li>
-              <li className={reconcilePreview ? 'complete' : ''}>Buscar</li>
-              <li className={reconcilePreview ? 'complete' : ''}>Preview</li>
+              <li className={reconcilePreview || uncertainRecoveryPreview ? 'complete' : ''}>
+                Buscar
+              </li>
+              <li className={reconcilePreview || uncertainRecoveryPreview ? 'complete' : ''}>
+                Preview
+              </li>
               <li>Confirmar adoção</li>
             </ol>
             <div className="notice warning">
               {isUnknownPixReservation
-                ? 'O resultado remoto desta tentativa é incerto. Informe a transação já criada no mesmo provider para atualizar a reserva existente. Nenhum novo PaymentIntent, PIX ou envio WhatsApp será criado.'
+                ? 'Confirmação pendente: consulte a transação já criada, revise as provas e confirme com justificativa. Nenhuma cobrança externa será criada.'
                 : 'Esta ação vinculará ao CRM um PIX que já existe no provedor. Nenhum novo PIX será criado.'}
             </div>
             <div className="form-grid">
               <label className="field">
                 <span>Provider</span>
                 <select
-                  disabled={isUnknownPixReservation}
+                  disabled={isUnknownPixReservation && !isLegacyMockReservation}
                   value={reconcileProvider}
                   onChange={(event) => {
                     setReconcileProvider(event.target.value as typeof reconcileProvider);
                     setReconcilePreview(null);
+                    setUncertainRecoveryPreview(null);
+                    const credential = paymentProviderCredentials.find(
+                      (item) => item.provider === event.target.value && item.id,
+                    );
+                    setReconcileCredentialId(credential?.id ?? '');
                     setError('');
                   }}
                 >
@@ -21038,19 +21117,46 @@ function PixReceivableModal({
                   onChange={(event) => {
                     setReconcileTransactionId(event.target.value);
                     setReconcilePreview(null);
+                    setUncertainRecoveryPreview(null);
                     setError('');
                   }}
                   placeholder="Ex.: 12345"
                 />
               </label>
+              {isLegacyMockReservation ? (
+                <label className="field">
+                  <span>Credencial usada no provider</span>
+                  <select
+                    value={reconcileCredentialId}
+                    onChange={(event) => {
+                      setReconcileCredentialId(event.target.value);
+                      setUncertainRecoveryPreview(null);
+                    }}
+                  >
+                    <option value="">Selecione a credencial exata</option>
+                    {reconcileCredentials.map((credential) => (
+                      <option key={credential.id} value={credential.id}>
+                        {credential.name ?? credential.providerLabel ?? credential.provider} —{' '}
+                        {credential.environment ?? 'ambiente não informado'}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
             </div>
             <label className="field">
-              <span>Motivo</span>
+              <span>{isUnknownPixReservation ? 'Justificativa administrativa' : 'Motivo'}</span>
               <textarea
                 rows={3}
                 value={reconcileReason}
-                onChange={(event) => setReconcileReason(event.target.value)}
+                onChange={(event) => {
+                  setReconcileReason(event.target.value);
+                  if (isUnknownPixReservation) setUncertainRecoveryPreview(null);
+                }}
               />
+              {isUnknownPixReservation ? (
+                <small>Obrigatória na confirmação; mínimo de 10 caracteres.</small>
+              ) : null}
             </label>
             <div className="button-row">
               <button
@@ -21131,6 +21237,67 @@ function PixReceivableModal({
                     </article>
                   ))}
                   {reconcilePreview.blockers.map((blocker) => (
+                    <article key={blocker.code}>
+                      <strong>{blocker.code}</strong>
+                      <p>{blocker.message}</p>
+                    </article>
+                  ))}
+                </div>
+              </>
+            ) : null}
+            {uncertainRecoveryPreview ? (
+              <>
+                <div
+                  className={`notice ${uncertainRecoveryPreview.adoptable ? 'success' : 'danger'}`}
+                >
+                  {uncertainRecoveryPreview.adoptable
+                    ? uncertainRecoveryPreview.historicalOnly
+                      ? 'Identidade comprovada. A confirmação criará somente vínculo histórico, sem efeitos financeiros.'
+                      : 'Identidade comprovada. Revise o impacto antes de confirmar.'
+                    : 'Recuperação bloqueada: a identidade ou o estado externo não foi comprovado.'}
+                </div>
+                <dl className="detail-list">
+                  <div>
+                    <dt>Receivable</dt>
+                    <dd>{uncertainRecoveryPreview.receivable?.id ?? '-'}</dd>
+                  </div>
+                  <div>
+                    <dt>Status local</dt>
+                    <dd>{uncertainRecoveryPreview.receivable?.status ?? '-'}</dd>
+                  </div>
+                  <div>
+                    <dt>Provider</dt>
+                    <dd>{uncertainRecoveryPreview.provider}</dd>
+                  </div>
+                  <div>
+                    <dt>Transaction ID</dt>
+                    <dd>{uncertainRecoveryPreview.providerTransactionId ?? '-'}</dd>
+                  </div>
+                  <div>
+                    <dt>Status externo</dt>
+                    <dd>{uncertainRecoveryPreview.external?.status ?? '-'}</dd>
+                  </div>
+                  <div>
+                    <dt>Valor externo</dt>
+                    <dd>
+                      {uncertainRecoveryPreview.external
+                        ? formatCurrency(uncertainRecoveryPreview.external.amount)
+                        : '-'}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Preview válido até</dt>
+                    <dd>{formatDateTime(uncertainRecoveryPreview.expiresAt)}</dd>
+                  </div>
+                </dl>
+                <div className="mini-list">
+                  {uncertainRecoveryPreview.impact.map((item) => (
+                    <article key={item}>
+                      <strong>Impacto</strong>
+                      <p>{item}</p>
+                    </article>
+                  ))}
+                  {uncertainRecoveryPreview.blockers.map((blocker) => (
                     <article key={blocker.code}>
                       <strong>{blocker.code}</strong>
                       <p>{blocker.message}</p>

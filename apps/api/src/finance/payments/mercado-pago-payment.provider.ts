@@ -23,6 +23,7 @@ import type {
   PaymentProviderPix,
   PaymentProviderStatus,
   PaymentProviderTransaction,
+  PixProviderCredentialAccess,
 } from './payment-provider';
 
 @Injectable()
@@ -158,6 +159,35 @@ export class MercadoPagoPaymentProvider implements PaymentProvider {
     return this.normalizeOrder(response, null, access);
   }
 
+  async getPixTransactionWithAccess(
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
+  ): Promise<PaymentProviderTransaction> {
+    this.assertEnabled();
+    this.assertTestEnvironment();
+    if (
+      access.provider !== 'MERCADO_PAGO' ||
+      !access.token ||
+      !access.credentialId ||
+      !access.environment ||
+      !access.credentialFingerprint ||
+      !access.accountIdHash ||
+      !access.proofExpiresAt
+    ) {
+      throw new BadRequestException('Identidade Mercado Pago incompleta para consulta.');
+    }
+    const orderId = this.requireIdentifier(providerTransactionId, 'order', 160);
+    const response = await this.apiClient.getOrder(access.token, orderId);
+    return this.normalizeOrder(response, null, {
+      token: access.token,
+      credentialId: access.credentialId,
+      environment: access.environment,
+      credentialFingerprint: access.credentialFingerprint,
+      accountIdHash: access.accountIdHash,
+      proofExpiresAt: access.proofExpiresAt,
+    });
+  }
+
   private normalizeOrder(
     response: MercadoPagoOrderResponse,
     fallbackExpiresAt: Date | null,
@@ -213,6 +243,8 @@ export class MercadoPagoPaymentProvider implements PaymentProvider {
       providerAccountIdHash: access.accountIdHash,
       providerApplicationId: applicationId,
       environmentProofExpiresAt: access.proofExpiresAt,
+      createdAt: this.parseDate(response.created_date),
+      payerPhone: null,
     };
   }
 

@@ -8,6 +8,7 @@ import type {
   PaymentProviderPix,
   PaymentProviderStatus,
   PaymentProviderTransaction,
+  PixProviderCredentialAccess,
 } from './payment-provider';
 
 abstract class BaseFastDepixPaymentProvider implements PaymentProvider {
@@ -85,6 +86,24 @@ abstract class BaseFastDepixPaymentProvider implements PaymentProvider {
       throw new NotFoundException('Credencial de pagamento nao configurada.');
     }
 
+    return this.fetchPixTransaction(providerTransactionId, token, null);
+  }
+
+  async getPixTransactionWithAccess(
+    providerTransactionId: string,
+    access: PixProviderCredentialAccess,
+  ): Promise<PaymentProviderTransaction> {
+    if (access.provider !== this.providerCode || !access.token) {
+      throw new BadRequestException('Identidade da credencial diverge do provider consultado.');
+    }
+    return this.fetchPixTransaction(providerTransactionId, access.token, access);
+  }
+
+  private async fetchPixTransaction(
+    providerTransactionId: string,
+    token: string,
+    access: PixProviderCredentialAccess | null,
+  ): Promise<PaymentProviderTransaction> {
     const response = await this.apiClient.getTransaction(token, providerTransactionId);
     const normalizedStatus = this.normalizeStatus(response.status);
 
@@ -104,6 +123,13 @@ abstract class BaseFastDepixPaymentProvider implements PaymentProvider {
       paidAt: normalizedStatus === 'PAID' ? (this.parseDate(response.paid_at) ?? new Date()) : null,
       failureCode: null,
       failureMessage: null,
+      createdAt: this.parseDate(response.created_at),
+      payerPhone: response.payer_phone?.trim() || null,
+      ...(access?.environment ? { environment: access.environment } : {}),
+      providerCredentialId: access?.credentialId ?? null,
+      providerCredentialFingerprint: access?.credentialFingerprint ?? null,
+      providerAccountIdHash: access?.accountIdHash ?? null,
+      environmentProofExpiresAt: access?.proofExpiresAt ?? null,
     };
   }
 

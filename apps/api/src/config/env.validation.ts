@@ -38,6 +38,8 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalCountryAllowlist(config, 'PHONE_INTERNATIONAL_PIX_BUTTONS_COUNTRIES');
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_BILLING_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ENABLED');
+  validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CACHE_TTL_SECONDS', 5, 300);
   validateOptionalUuidAllowlist(
     config,
     'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST',

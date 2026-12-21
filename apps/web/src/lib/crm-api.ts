@@ -896,6 +896,34 @@ export interface WhatsAppConnection {
   updatedAt: string;
 }
 
+export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' | 'UNKNOWN';
+
+export interface WhatsAppGroupsCapabilities {
+  enabled: boolean;
+  readOnly: true;
+  persistence: 'NONE';
+  synchronization: 'ON_DEMAND';
+  avatar: { enabled: false; reason: 'UNVERIFIED_SUCCESS_ENVELOPE' };
+  retentionPolicies: Array<'REALTIME_ONLY' | 'HOURS_24' | 'DAYS_7' | 'DAYS_30' | 'FULL_OPT_IN'>;
+  messaging: false;
+  administration: false;
+}
+
+export interface WhatsAppGroupView {
+  jid: string;
+  name: string;
+  ownerJid: string | null;
+  topic: string | null;
+  participants: Array<{ jid: string; isAdmin: boolean; isSuperAdmin: boolean }>;
+  participantCount: number;
+  selfRole: WhatsAppGroupSelfRole;
+  identityMatched: boolean;
+  isAnnounce: boolean;
+  isEphemeral: boolean;
+  isLocked: boolean;
+  disappearingTimer: number | null;
+}
+
 export interface MessageDispatch {
   id: string;
   clientId: string | null;
@@ -4269,6 +4297,29 @@ export function reconcileRecovery() {
 
 export function getWhatsAppProviderHealth() {
   return apiFetch<WhatsAppProviderHealth>('/whatsapp/provider/health');
+}
+
+export function getWhatsAppGroupsCapabilities() {
+  return apiFetch<WhatsAppGroupsCapabilities>('/whatsapp-groups/capabilities');
+}
+
+export function listWhatsAppGroupConnections() {
+  return apiFetch<{ items: Array<{ id: string; name: string; phone: string | null }> }>(
+    '/whatsapp-groups/connections',
+  );
+}
+
+export function listWhatsAppGroups(connectionId: string, refresh = false) {
+  const params = new URLSearchParams({ connectionId });
+  if (refresh) params.set('refresh', 'true');
+  return apiFetch<{ items: WhatsAppGroupView[]; total: number; synchronizedAt: string }>(
+    `/whatsapp-groups?${params}`,
+  );
+}
+
+export function getWhatsAppGroup(connectionId: string, groupJid: string) {
+  const params = new URLSearchParams({ connectionId });
+  return apiFetch<WhatsAppGroupView>(`/whatsapp-groups/${encodeURIComponent(groupJid)}?${params}`);
 }
 
 export function listWhatsAppPendingContacts(

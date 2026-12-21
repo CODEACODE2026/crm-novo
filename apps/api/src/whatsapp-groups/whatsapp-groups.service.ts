@@ -1,0 +1,272 @@
+import { Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { WhatsAppConnectionStatus, WhatsAppProvider } from '@prisma/client';
+import { PrismaService } from '../common/prisma/prisma.service';
+import { TokenEncryptionService } from '../whatsapp/security/token-encryption.service';
+import type { KiragoGroup, KiragoGroupIdentityData } from './kirago-groups.contracts';
+import { KiragoGroupsClient } from './kirago-groups.client';
+import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
+
+export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' | 'UNKNOWN';
+
+type ConnectionRecord = {
+  id: string;
+  name: string;
+  phone: string | null;
+  providerUserId: string | null;
+  providerTokenEncrypted: string;
+};
+
+export type WhatsAppGroupView = {
+  jid: string;
+  name: string;
+  ownerJid: string | null;
+  topic: string | null;
+  participants: Array<{ jid: string; isAdmin: boolean; isSuperAdmin: boolean }>;
+  participantCount: number;
+  selfRole: WhatsAppGroupSelfRole;
+  identityMatched: boolean;
+  isAnnounce: boolean;
+  isEphemeral: boolean;
+  isLocked: boolean;
+  disappearingTimer: number | null;
+  groupCreated: number | string | null;
+  nameSetAt: number | string | null;
+  participantVersionId: string | null;
+  announceVersionId: string | null;
+};
+
+type CacheEntry = { expiresAt: number; groups: WhatsAppGroupView[] };
+
+@Injectable()
+export class WhatsAppGroupsService {
+  private readonly cache = new Map<string, CacheEntry>();
+
+  constructor(
+    @Inject(ConfigService) private readonly config: ConfigService,
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(TokenEncryptionService) private readonly encryption: TokenEncryptionService,
+    @Inject(KiragoGroupsClient) private readonly kirago: KiragoGroupsClient,
+  ) {}
+
+  capabilities() {
+    return {
+      enabled: this.enabled(),
+      readOnly: true,
+      persistence: 'NONE',
+      synchronization: 'ON_DEMAND',
+      avatar: { enabled: false, reason: 'UNVERIFIED_SUCCESS_ENVELOPE' },
+      retentionPolicies: ['REALTIME_ONLY', 'HOURS_24', 'DAYS_7', 'DAYS_30', 'FULL_OPT_IN'],
+      messaging: false,
+      administration: false,
+    } as const;
+  }
+
+  async connections() {
+    this.assertEnabled();
+    const connections = await this.prisma.whatsAppConnection.findMany({
+      where: {
+        provider: WhatsAppProvider.KIRAGO,
+        status: WhatsAppConnectionStatus.CONNECTED,
+        connected: true,
+        loggedIn: true,
+      },
+      select: { id: true, name: true, phone: true },
+      orderBy: { name: 'asc' },
+    });
+    return { items: connections };
+  }
+
+  async list(input: {
+    connectionId: string;
+    search?: string;
+    role?: WhatsAppGroupRoleFilter;
+    refresh?: boolean;
+  }) {
+    this.assertEnabled();
+    const groups = await this.groupsForConnection(input.connectionId, Boolean(input.refresh));
+    const search = input.search?.trim().toLocaleLowerCase('pt-BR');
+    const role = input.role ?? WhatsAppGroupRoleFilter.ALL;
+    const filtered = groups.filter((group) => {
+      const matchesSearch =
+        !search ||
+        group.name.toLocaleLowerCase('pt-BR').includes(search) ||
+        group.jid.toLocaleLowerCase('pt-BR').includes(search) ||
+        group.topic?.toLocaleLowerCase('pt-BR').includes(search);
+      if (!matchesSearch) return false;
+      if (role === WhatsAppGroupRoleFilter.ADMINISTERED) {
+        return ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole);
+      }
+      if (role === WhatsAppGroupRoleFilter.PARTICIPATING) return group.selfRole === 'MEMBER';
+      return true;
+    });
+    return { items: filtered, total: filtered.length, synchronizedAt: new Date().toISOString() };
+  }
+
+  async detail(connectionId: string, groupJid: string, refresh = false) {
+    this.assertEnabled();
+    this.assertGroupJid(groupJid);
+    const cached = !refresh
+      ? this.getCached(connectionId)?.find((group) => group.jid === groupJid)
+      : undefined;
+    if (cached) return cached;
+
+    const connection = await this.connection(connectionId);
+    const token = this.encryption.decrypt(connection.providerTokenEncrypted);
+    const [groupEnvelope, identityEnvelope] = await Promise.all([
+      this.kirago.info(token, groupJid),
+      this.kirago.identity(token),
+    ]);
+    if (!groupEnvelope?.success || !groupEnvelope.data) {
+      throw new ServiceUnavailableException('Kirago nao retornou detalhes validos do grupo.');
+    }
+    return this.toView(
+      groupEnvelope.data,
+      this.identityCandidates(connection, identityEnvelope.data),
+    );
+  }
+
+  avatarCapability(groupJid: string) {
+    this.assertEnabled();
+    this.assertGroupJid(groupJid);
+    return {
+      available: false,
+      fallback: true,
+      reason: 'UNVERIFIED_SUCCESS_ENVELOPE',
+    } as const;
+  }
+
+  private async groupsForConnection(connectionId: string, refresh: boolean) {
+    if (!refresh) {
+      const cached = this.getCached(connectionId);
+      if (cached) return cached;
+    }
+    const connection = await this.connection(connectionId);
+    const token = this.encryption.decrypt(connection.providerTokenEncrypted);
+    const [groupsEnvelope, identityEnvelope] = await Promise.all([
+      this.kirago.list(token),
+      this.kirago.identity(token),
+    ]);
+    if (!groupsEnvelope?.success || !Array.isArray(groupsEnvelope.data?.Groups)) {
+      throw new ServiceUnavailableException('Kirago nao retornou uma lista de grupos valida.');
+    }
+    const identities = this.identityCandidates(connection, identityEnvelope.data);
+    const groups = groupsEnvelope.data.Groups.filter((group) => this.validGroup(group)).map(
+      (group) => this.toView(group, identities),
+    );
+    this.setCached(connectionId, groups);
+    return groups;
+  }
+
+  private async connection(id: string): Promise<ConnectionRecord> {
+    const connection = await this.prisma.whatsAppConnection.findFirst({
+      where: {
+        id,
+        provider: WhatsAppProvider.KIRAGO,
+        status: WhatsAppConnectionStatus.CONNECTED,
+        connected: true,
+        loggedIn: true,
+      },
+      select: {
+        id: true,
+        name: true,
+        phone: true,
+        providerUserId: true,
+        providerTokenEncrypted: true,
+      },
+    });
+    if (!connection) throw new NotFoundException('Conexao WhatsApp ativa nao encontrada.');
+    return connection;
+  }
+
+  private identityCandidates(connection: ConnectionRecord, identity?: KiragoGroupIdentityData) {
+    const candidates = new Set<string>();
+    for (const value of [identity?.jid, identity?.JID, identity?.lid, identity?.LID]) {
+      if (value?.includes('@')) candidates.add(value.trim().toLowerCase());
+    }
+    for (const value of [identity?.phone, identity?.Phone, connection.phone]) {
+      const digits = value?.replace(/\D/g, '');
+      if (digits) candidates.add(`${digits}@s.whatsapp.net`);
+    }
+    if (connection.providerUserId?.includes('@')) {
+      candidates.add(connection.providerUserId.trim().toLowerCase());
+    }
+    return candidates;
+  }
+
+  private toView(group: KiragoGroup, identities: Set<string>): WhatsAppGroupView {
+    const participants = (group.Participants ?? [])
+      .filter(
+        (participant) => typeof participant?.JID === 'string' && participant.JID.includes('@'),
+      )
+      .map((participant) => ({
+        jid: participant.JID,
+        isAdmin: participant.IsAdmin === true,
+        isSuperAdmin: participant.IsSuperAdmin === true,
+      }));
+    const ownerMatch = group.OwnerJID && identities.has(group.OwnerJID.toLowerCase());
+    const self = participants.find((participant) => identities.has(participant.jid.toLowerCase()));
+    const selfRole: WhatsAppGroupSelfRole = ownerMatch
+      ? 'OWNER'
+      : self?.isSuperAdmin
+        ? 'SUPERADMIN'
+        : self?.isAdmin
+          ? 'ADMIN'
+          : self
+            ? 'MEMBER'
+            : 'UNKNOWN';
+    return {
+      jid: group.JID,
+      name: group.Name?.trim() || group.JID,
+      ownerJid: group.OwnerJID ?? null,
+      topic: group.Topic?.trim() || null,
+      participants,
+      participantCount: participants.length,
+      selfRole,
+      identityMatched: selfRole !== 'UNKNOWN',
+      isAnnounce: group.IsAnnounce === true,
+      isEphemeral: group.IsEphemeral === true,
+      isLocked: group.IsLocked === true,
+      disappearingTimer:
+        typeof group.DisappearingTimer === 'number' ? group.DisappearingTimer : null,
+      groupCreated: group.GroupCreated ?? null,
+      nameSetAt: group.NameSetAt ?? null,
+      participantVersionId: group.ParticipantVersionID ?? null,
+      announceVersionId: group.AnnounceVersionID ?? null,
+    };
+  }
+
+  private validGroup(group: KiragoGroup) {
+    return typeof group?.JID === 'string' && group.JID.endsWith('@g.us');
+  }
+
+  private assertGroupJid(jid: string) {
+    if (!jid.endsWith('@g.us') || jid.length > 160) throw new NotFoundException('Grupo invalido.');
+  }
+
+  private enabled() {
+    return this.config.get<string>('WHATSAPP_GROUPS_ENABLED') === 'true';
+  }
+
+  private assertEnabled() {
+    if (!this.enabled()) throw new NotFoundException('Modulo Grupos WhatsApp desabilitado.');
+  }
+
+  private getCached(connectionId: string) {
+    const entry = this.cache.get(connectionId);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      this.cache.delete(connectionId);
+      return undefined;
+    }
+    return entry.groups;
+  }
+
+  private setCached(connectionId: string, groups: WhatsAppGroupView[]) {
+    if (!this.cache.has(connectionId) && this.cache.size >= 32) {
+      const oldest = this.cache.keys().next().value;
+      if (oldest) this.cache.delete(oldest);
+    }
+    const ttl = Number(this.config.get<string>('WHATSAPP_GROUPS_CACHE_TTL_SECONDS') ?? '30');
+    this.cache.set(connectionId, { expiresAt: Date.now() + ttl * 1_000, groups });
+  }
+}

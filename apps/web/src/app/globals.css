@@ -29,6 +29,301 @@
   --radius-md: 8px;
 }
 
+/* WhatsApp Groups is intentionally isolated from the individual inbox styles. */
+.wg-shell {
+  display: grid;
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  min-height: 680px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+}
+.wg-list-panel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+}
+.wg-toolbar,
+.wg-detail-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.wg-toolbar {
+  justify-content: space-between;
+}
+.wg-toolbar strong,
+.wg-toolbar small,
+.wg-group-row strong,
+.wg-group-row small,
+.wg-participant strong,
+.wg-participant small {
+  display: block;
+}
+.wg-toolbar small,
+.wg-group-row small,
+.wg-participant small,
+.wg-retention small {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.wg-icon-button,
+.wg-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wg-connection-label,
+.wg-retention {
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+.wg-connection-label select,
+.wg-retention select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  background: var(--surface);
+  color: var(--text-primary);
+}
+.wg-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 16px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-muted);
+}
+.wg-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+}
+.wg-filters {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin: 4px 16px 10px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+.wg-filters button {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+.wg-filters button.is-active {
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 8%);
+}
+.wg-groups {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+.wg-group-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  padding: 13px 16px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.wg-group-row:hover,
+.wg-group-row.is-active {
+  background: var(--surface-muted);
+}
+.wg-avatar {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #25d366, #128c7e);
+  color: white;
+  font-weight: 800;
+}
+.wg-avatar-small {
+  width: 34px;
+  height: 34px;
+  flex-basis: 34px;
+  font-size: 12px;
+}
+.wg-detail-panel {
+  min-width: 0;
+  background: var(--surface-muted);
+}
+.wg-detail-header {
+  background: var(--surface);
+}
+.wg-detail-header h2,
+.wg-detail-header p {
+  margin: 0;
+}
+.wg-detail-header p {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.wg-back {
+  display: none;
+}
+.wg-detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+  gap: 16px;
+  padding: 20px;
+}
+.wg-overview,
+.wg-participants {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  background: var(--surface);
+}
+.wg-overview h3,
+.wg-participants h3 {
+  margin: 0 0 14px;
+}
+.wg-overview dl {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+.wg-overview dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 20px;
+  border-bottom: 1px solid var(--border);
+  padding: 12px 0;
+}
+.wg-overview dt {
+  color: var(--text-muted);
+}
+.wg-overview dd {
+  margin: 0;
+  text-align: right;
+}
+.wg-readonly-banner {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 20px;
+  border-radius: 12px;
+  padding: 12px;
+  background: #eaf8f1;
+  color: #176b4b;
+}
+.wg-readonly-banner strong {
+  display: block;
+}
+.wg-retention {
+  padding: 18px 0 0;
+}
+.wg-participants h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wg-participant {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+  min-width: 0;
+}
+.wg-participant strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+.wg-placeholder {
+  display: grid;
+  min-height: 620px;
+  place-items: center;
+  align-content: center;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.wg-placeholder h2,
+.wg-placeholder p {
+  margin: 8px 0 0;
+}
+.wg-error,
+.wg-empty {
+  padding: 16px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.wg-error {
+  color: var(--danger);
+}
+
+@media (max-width: 760px) {
+  .wg-shell {
+    display: block;
+    min-height: calc(100dvh - 190px);
+  }
+  .wg-list-panel {
+    min-height: inherit;
+    border-right: 0;
+  }
+  .wg-detail-panel {
+    display: none;
+    min-height: inherit;
+  }
+  .wg-shell.wg-has-selection .wg-list-panel {
+    display: none;
+  }
+  .wg-shell.wg-has-selection .wg-detail-panel {
+    display: block;
+  }
+  .wg-back {
+    display: inline-flex;
+  }
+  .wg-detail-body {
+    grid-template-columns: 1fr;
+    padding: 12px;
+  }
+  .wg-detail-header {
+    padding: 12px;
+  }
+}
+
 .attendance-status {
   align-items: center;
   border: 1px solid var(--border);

@@ -900,7 +900,7 @@ export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' 
 
 export interface WhatsAppGroupsCapabilities {
   enabled: boolean;
-  readOnly: true;
+  readOnly: boolean;
   receptionEnabled: boolean;
   persistenceEnabled: boolean;
   cleanupEnabled: boolean;
@@ -908,8 +908,16 @@ export interface WhatsAppGroupsCapabilities {
   synchronization: 'ON_DEMAND';
   avatar: { enabled: false; reason: 'UNVERIFIED_SUCCESS_ENVELOPE' };
   retentionPolicies: Array<WhatsAppGroupRetentionPolicy | 'FULL_OPT_IN'>;
-  messaging: true;
-  mediaOnDemand: false;
+  messaging: {
+    text: { enabled: boolean; reason: string | null };
+    image: { enabled: boolean; reason: string | null };
+    audio: { enabled: boolean; reason: string | null };
+    video: { enabled: boolean; reason: string | null };
+    document: { enabled: boolean; reason: string | null };
+    sticker: { enabled: boolean; reason: string | null };
+    replies: { text: boolean; sticker: boolean; media: false };
+  };
+  mediaOnDemand: { enabled: boolean; reason: string | null; transientCache: true };
   administration: false;
 }
 
@@ -930,6 +938,9 @@ export interface WhatsAppGroupMessageView {
   quotedText?: string | null;
   occurredAt: string;
   expiresAt: string | null;
+  sendStatus?: 'PENDING' | 'SENT' | 'UNCERTAIN' | 'FAILED' | null;
+  sendErrorCode?: string | null;
+  mediaAvailable?: boolean;
 }
 export interface WhatsAppGroupMessagesPage {
   items: WhatsAppGroupMessageView[];
@@ -4381,6 +4392,37 @@ export function markWhatsAppGroupRead(connectionId: string, groupJid: string, me
     method: 'POST',
     body: JSON.stringify({ connectionId, ...(messageId ? { messageId } : {}) }),
   });
+}
+
+export type SendWhatsAppGroupMessageInput = {
+  connectionId: string;
+  requestId: string;
+  type: 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER';
+  text?: string;
+  mediaDataUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  ptt?: boolean;
+  durationSeconds?: number;
+  replyToMessageId?: string;
+};
+
+export function sendWhatsAppGroupMessage(groupJid: string, input: SendWhatsAppGroupMessageInput) {
+  return apiFetch<{ message: WhatsAppGroupMessageView; deduplicated: boolean; resent: false }>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages`,
+    { method: 'POST', body: JSON.stringify(input) },
+  );
+}
+
+export function getWhatsAppGroupMediaUrl(
+  connectionId: string,
+  groupJid: string,
+  messageId: string,
+) {
+  const params = new URLSearchParams({ connectionId });
+  return buildApiUrl(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages/${encodeURIComponent(messageId)}/media?${params}`,
+  );
 }
 
 export function createWhatsAppGroupsRealtimeEventSource() {

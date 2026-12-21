@@ -32,17 +32,20 @@ describe('WhatsAppGroupsView', () => {
     expect(filterWhatsAppGroups(groups, 'ALL', 'campo')[0]?.name).toBe('Operação');
   });
 
-  it('keeps sending/admin isolated and exposes retention with explicit media limitations', () => {
+  it('keeps messaging isolated and exposes guarded send, media and retention controls', () => {
     const source = readFileSync(new URL('./WhatsAppGroupsView.tsx', import.meta.url), 'utf8');
-    expect(source).toContain('Timeline isolada');
+    expect(source).toContain('Mensageria isolada');
     expect(source).toContain('Somente tempo real');
     expect(source).toContain('24 horas');
     expect(source).toContain('7 dias');
     expect(source).toContain('30 dias');
     expect(source).toContain('Histórico completo (opt-in e quota)');
-    expect(source).toContain('Mídia sob demanda indisponível até contrato comprovado.');
+    expect(source).toContain('Resultado incerto não é reenviado automaticamente.');
+    expect(source).toContain('Visualizar sob demanda');
+    expect(source).toContain('Gravar áudio');
     expect(source).toContain('O histórico pode conter lacunas');
-    expect(source).not.toContain('sendWhatsApp');
+    expect(source).toContain('sendWhatsAppGroupMessage');
+    expect(source).not.toContain('sendWhatsAppMessage');
     expect(source).not.toContain('createClient');
     expect(source).not.toContain('PaymentIntent');
   });
@@ -52,5 +55,7 @@ describe('WhatsAppGroupsView', () => {
     expect(css).toContain('@media (max-width: 760px)');
     expect(css).toContain('.wg-shell.wg-has-selection .wg-list-panel');
     expect(css).toContain('.wg-shell.wg-has-selection .wg-detail-panel');
+    expect(css).toContain('.wg-shell * {\n  box-sizing: border-box;');
+    expect(css).toContain('grid-template-columns: 32px 32px minmax(0, 1fr) 32px 32px;');
   });
 });

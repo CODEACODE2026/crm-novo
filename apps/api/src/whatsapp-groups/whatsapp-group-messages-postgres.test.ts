@@ -40,6 +40,7 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
       } as never,
       prisma as never,
       { emit: vi.fn() } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
     );
   });
 
@@ -95,5 +96,67 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
     });
     expect(await service.cleanupExpiredBatch(1)).toBe(1);
     expect(await prisma.whatsAppGroupMessage.count()).toBe(0);
+  });
+
+  it('enforces one outbound attempt per request id and rejects send state on inbound rows', async () => {
+    const group = await prisma.whatsAppGroup.upsert({
+      where: {
+        whatsAppConnectionId_jid: {
+          whatsAppConnectionId: connectionId,
+          jid: '120363000073@g.us',
+        },
+      },
+      create: {
+        whatsAppConnectionId: connectionId,
+        jid: '120363000073@g.us',
+        name: 'send-state',
+      },
+      update: {},
+    });
+    const requestId = '73333333-3333-4333-8333-333333333333';
+    const attempt = (id: string, eventIdentity: string) =>
+      prisma.whatsAppGroupMessage.create({
+        data: {
+          id,
+          groupId: group.id,
+          whatsAppConnectionId: connectionId,
+          eventIdentity,
+          direction: 'OUTBOUND',
+          type: 'TEXT',
+          text: 'uma vez',
+          occurredAt: new Date(),
+          sendRequestId: requestId,
+          sendPayloadFingerprint: 'a'.repeat(64),
+          sendStatus: 'UNCERTAIN',
+        },
+      });
+    const concurrent = await Promise.allSettled([
+      attempt('73333333-3333-4333-8333-333333333331', 'b'.repeat(64)),
+      attempt('73333333-3333-4333-8333-333333333332', 'c'.repeat(64)),
+    ]);
+    expect(concurrent.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    expect(concurrent.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    expect(
+      await prisma.whatsAppGroupMessage.count({
+        where: { groupId: group.id, sendRequestId: requestId },
+      }),
+    ).toBe(1);
+
+    await expect(
+      prisma.whatsAppGroupMessage.create({
+        data: {
+          groupId: group.id,
+          whatsAppConnectionId: connectionId,
+          eventIdentity: 'd'.repeat(64),
+          direction: 'INBOUND',
+          type: 'TEXT',
+          text: 'invalida',
+          occurredAt: new Date(),
+          sendRequestId: '74444444-4444-4444-8444-444444444444',
+          sendPayloadFingerprint: 'e'.repeat(64),
+          sendStatus: 'SENT',
+        },
+      }),
+    ).rejects.toThrow();
   });
 });

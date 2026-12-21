@@ -22,8 +22,11 @@ import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.servic
 import {
   ListWhatsAppGroupMessagesDto,
   MarkWhatsAppGroupReadDto,
+  SendWhatsAppGroupMessageDto,
   UpdateWhatsAppGroupRetentionDto,
+  WhatsAppGroupMediaQueryDto,
 } from './dto/whatsapp-group-messages.dto';
+import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
 
 type AuthenticatedRequest = Request & { user: AuthenticatedUser };
 
@@ -34,6 +37,7 @@ export class WhatsAppGroupsController {
     @Inject(WhatsAppGroupsService) private readonly service: WhatsAppGroupsService,
     @Inject(WhatsAppGroupMessagesService) private readonly messages: WhatsAppGroupMessagesService,
     @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
+    @Inject(WhatsAppGroupSendService) private readonly sendService: WhatsAppGroupSendService,
   ) {}
 
   @Get('capabilities')
@@ -89,6 +93,27 @@ export class WhatsAppGroupsController {
     @Req() request: AuthenticatedRequest,
   ) {
     return this.messages.markRead(dto.connectionId, groupJid, request.user.id, dto.messageId);
+  }
+
+  @Post(':groupJid/messages')
+  send(@Param('groupJid') groupJid: string, @Body() dto: SendWhatsAppGroupMessageDto) {
+    return this.sendService.send(groupJid, dto);
+  }
+
+  @Get(':groupJid/messages/:messageId/media')
+  async media(
+    @Param('groupJid') groupJid: string,
+    @Param('messageId') messageId: string,
+    @Query() query: WhatsAppGroupMediaQueryDto,
+    @Res() response: Response,
+  ) {
+    const media = await this.sendService.media(query.connectionId, groupJid, messageId);
+    response.setHeader('Content-Type', media.mimeType);
+    response.setHeader('Content-Length', String(media.buffer.length));
+    response.setHeader('Content-Disposition', 'inline');
+    response.setHeader('Cache-Control', 'private, max-age=60');
+    response.setHeader('X-Content-Type-Options', 'nosniff');
+    response.send(media.buffer);
   }
 
   @Get(':groupJid/avatar')

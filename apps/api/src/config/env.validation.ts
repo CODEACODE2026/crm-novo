@@ -42,8 +42,21 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_RECEIVE_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_PERSISTENCE_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_CLEANUP_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_SEND_TEXT_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_SEND_MEDIA_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_SEND_STICKER_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED');
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CACHE_TTL_SECONDS', 5, 300);
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CLEANUP_INTERVAL_MS', 60_000, 3_600_000);
+  validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS', 30, 3_600);
+  validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_MEDIA_CACHE_MAX_ENTRIES', 10, 10_000);
+  validateOptionalIntegerRange(
+    config,
+    'WHATSAPP_GROUPS_MEDIA_CACHE_MAX_BYTES',
+    1_048_576,
+    536_870_912,
+  );
+  validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_MEDIA_MAX_FILE_BYTES', 65_536, 67_108_864);
   validateOptionalUuidAllowlist(
     config,
     'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST',

@@ -100,6 +100,25 @@ describe('WhatsAppGroupsService', () => {
     });
   });
 
+  it('authorizes the exact active group identity and blocks unknown membership', async () => {
+    await expect(service.authorizeMessaging(connection.id, groups[0]!.JID)).resolves.toMatchObject({
+      instanceToken: 'instance-token',
+      group: { jid: groups[0]!.JID, selfRole: 'ADMIN', identityMatched: true },
+    });
+
+    identity.mockResolvedValueOnce({ success: true, data: { JID: 'unknown@s.whatsapp.net' } });
+    info.mockResolvedValueOnce({
+      success: true,
+      data: {
+        ...groups[0],
+        Participants: [{ JID: '5544888888888@s.whatsapp.net', IsSuperAdmin: true }],
+      },
+    });
+    await expect(service.authorizeMessaging(connection.id, groups[0]!.JID)).rejects.toThrow(
+      'Identidade da conexao nao confirmada como participante.',
+    );
+  });
+
   it('fails closed when the feature flag is absent or disabled', async () => {
     const disabled = new WhatsAppGroupsService(
       { get: () => undefined } as never,

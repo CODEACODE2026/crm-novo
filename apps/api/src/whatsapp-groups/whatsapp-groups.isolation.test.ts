@@ -9,6 +9,8 @@ describe('WhatsApp Groups isolation boundary', () => {
       'whatsapp-group-messages.service.ts',
       'whatsapp-groups-realtime.service.ts',
       'whatsapp-groups-cleanup.service.ts',
+      'whatsapp-group-send.service.ts',
+      'whatsapp-group-media-cache.service.ts',
     ]
       .map((file) => readFileSync(join(__dirname, file), 'utf8'))
       .join('\n');

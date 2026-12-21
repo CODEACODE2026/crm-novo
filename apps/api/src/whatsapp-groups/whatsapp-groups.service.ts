@@ -1,4 +1,10 @@
-import { Inject, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { WhatsAppConnectionStatus, WhatsAppProvider } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
@@ -50,9 +56,13 @@ export class WhatsAppGroupsService {
   ) {}
 
   capabilities() {
+    const text = this.flag('WHATSAPP_GROUPS_SEND_TEXT_ENABLED');
+    const media = this.flag('WHATSAPP_GROUPS_SEND_MEDIA_ENABLED');
+    const sticker = this.flag('WHATSAPP_GROUPS_SEND_STICKER_ENABLED');
+    const downloads = this.flag('WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED');
     return {
       enabled: this.enabled(),
-      readOnly: true,
+      readOnly: !(text || media || sticker),
       receptionEnabled: this.config.get<string>('WHATSAPP_GROUPS_RECEIVE_ENABLED') === 'true',
       persistenceEnabled: this.config.get<string>('WHATSAPP_GROUPS_PERSISTENCE_ENABLED') === 'true',
       cleanupEnabled: this.config.get<string>('WHATSAPP_GROUPS_CLEANUP_ENABLED') === 'true',
@@ -60,10 +70,47 @@ export class WhatsAppGroupsService {
       synchronization: 'ON_DEMAND',
       avatar: { enabled: false, reason: 'UNVERIFIED_SUCCESS_ENVELOPE' },
       retentionPolicies: ['REALTIME_ONLY', 'HOURS_24', 'DAYS_7', 'DAYS_30', 'FULL_OPT_IN'],
-      messaging: true,
-      mediaOnDemand: false,
+      messaging: {
+        text: { enabled: text, reason: text ? null : 'DISABLED_UNVERIFIED_GROUP_SUPPORT' },
+        image: { enabled: media, reason: media ? null : 'DISABLED_UNVERIFIED_GROUP_SUPPORT' },
+        audio: { enabled: media, reason: media ? null : 'DISABLED_UNVERIFIED_GROUP_SUPPORT' },
+        video: { enabled: media, reason: media ? null : 'DISABLED_UNVERIFIED_GROUP_SUPPORT' },
+        document: { enabled: media, reason: media ? null : 'DISABLED_UNVERIFIED_GROUP_SUPPORT' },
+        sticker: { enabled: sticker, reason: sticker ? null : 'DISABLED_BY_DEFAULT' },
+        replies: { text, sticker, media: false },
+      },
+      mediaOnDemand: {
+        enabled: downloads,
+        reason: downloads ? null : 'DISABLED_BY_DEFAULT',
+        transientCache: true,
+      },
       administration: false,
     } as const;
+  }
+
+  async authorizeMessaging(connectionId: string, groupJid: string) {
+    this.assertEnabled();
+    this.assertGroupJid(groupJid);
+    const connection = await this.connection(connectionId);
+    const instanceToken = this.encryption.decrypt(connection.providerTokenEncrypted);
+    const [groupEnvelope, identityEnvelope] = await Promise.all([
+      this.kirago.info(instanceToken, groupJid),
+      this.kirago.identity(instanceToken),
+    ]);
+    if (!groupEnvelope?.success || !groupEnvelope.data || groupEnvelope.data.JID !== groupJid) {
+      throw new NotFoundException('Grupo ativo nao confirmado na conexao selecionada.');
+    }
+    const group = this.toView(
+      groupEnvelope.data,
+      this.identityCandidates(connection, identityEnvelope.data),
+    );
+    if (!group.identityMatched) {
+      throw new ForbiddenException('Identidade da conexao nao confirmada como participante.');
+    }
+    if (group.isAnnounce && !['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole)) {
+      throw new ForbiddenException('Somente administradores podem enviar neste grupo de anuncios.');
+    }
+    return { instanceToken, group };
   }
 
   async connections() {
@@ -288,6 +335,10 @@ export class WhatsAppGroupsService {
 
   private enabled() {
     return this.config.get<string>('WHATSAPP_GROUPS_ENABLED') === 'true';
+  }
+
+  private flag(key: string) {
+    return this.config.get<string>(key) === 'true';
   }
 
   private assertEnabled() {

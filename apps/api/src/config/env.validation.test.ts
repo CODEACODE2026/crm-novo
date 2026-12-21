@@ -20,6 +20,31 @@ function productionEnv(overrides: Record<string, string | undefined> = {}) {
 }
 
 describe('validateEnv', () => {
+  it.each([
+    'WHATSAPP_GROUPS_SEND_TEXT_ENABLED',
+    'WHATSAPP_GROUPS_SEND_MEDIA_ENABLED',
+    'WHATSAPP_GROUPS_SEND_STICKER_ENABLED',
+    'WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED',
+  ])('keeps %s disabled by default and validates the kill switch', (key) => {
+    expect(validateEnv({ NODE_ENV: 'test' })[key]).toBeUndefined();
+    expect(validateEnv({ [key]: 'false' })).toMatchObject({ [key]: 'false' });
+    expect(() => validateEnv({ [key]: 'yes' })).toThrow(`${key} deve ser true ou false.`);
+  });
+
+  it('validates bounded private group-media cache configuration', () => {
+    expect(
+      validateEnv({
+        WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS: '300',
+        WHATSAPP_GROUPS_MEDIA_CACHE_MAX_ENTRIES: '500',
+        WHATSAPP_GROUPS_MEDIA_CACHE_MAX_BYTES: '67108864',
+        WHATSAPP_GROUPS_MEDIA_MAX_FILE_BYTES: '16777216',
+      }),
+    ).toMatchObject({ WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS: '300' });
+    expect(() => validateEnv({ WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS: '10' })).toThrow(
+      'WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS deve estar entre 30 e 3600.',
+    );
+  });
+
   it.each(['NORMAL', 'SCHEMA67_CONTINGENCY_READ_ONLY'])(
     'accepts REFERRAL_RUNTIME_MODE=%s',
     (value) => {

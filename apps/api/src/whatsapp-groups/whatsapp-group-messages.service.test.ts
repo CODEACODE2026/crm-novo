@@ -45,6 +45,7 @@ describe('WhatsAppGroupMessagesService', () => {
         },
       } as never,
       { emit: (event: unknown) => emitted.push(event) } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
     );
     expect(await service.receive(message())).toMatchObject({
       processed: true,
@@ -79,6 +80,7 @@ describe('WhatsAppGroupMessagesService', () => {
       { get: () => 'false' } as never,
       { whatsAppConnection: { findFirst } } as never,
       { emit: vi.fn() } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
     );
     await expect(service.receive(message())).resolves.toMatchObject({
       processed: false,

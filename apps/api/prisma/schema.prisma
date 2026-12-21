@@ -445,6 +445,13 @@ enum WhatsAppGroupMessageType {
   UNKNOWN
 }
 
+enum WhatsAppGroupSendStatus {
+  PENDING
+  SENT
+  UNCERTAIN
+  FAILED
+}
+
 enum WhatsAppGroupHistoryGapReason {
   CAPTURE_STARTED
   CONNECTION_OFFLINE
@@ -744,12 +751,18 @@ model WhatsAppGroupMessage {
   occurredAt               DateTime
   expiresAt                DateTime?
   ephemeralExpiresAt       DateTime?
+  sendRequestId            String?                       @db.VarChar(64)
+  sendPayloadFingerprint   String?                       @db.Char(64)
+  sendStatus               WhatsAppGroupSendStatus?
+  sendErrorCode            String?                       @db.VarChar(64)
   createdAt                DateTime                      @default(now())
   group                    WhatsAppGroup                 @relation(fields: [groupId], references: [id], onDelete: Cascade)
   connection               WhatsAppConnection            @relation(fields: [whatsAppConnectionId], references: [id], onDelete: Restrict)
 
   @@unique([whatsAppConnectionId, groupId, eventIdentity])
+  @@unique([whatsAppConnectionId, groupId, sendRequestId])
   @@index([groupId, occurredAt, id])
+  @@index([groupId, sendStatus, occurredAt])
   @@index([expiresAt, id])
   @@index([whatsAppConnectionId, groupId, providerMessageId])
   @@map("whatsapp_group_messages")

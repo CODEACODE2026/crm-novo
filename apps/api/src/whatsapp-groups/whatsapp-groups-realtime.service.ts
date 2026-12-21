@@ -8,7 +8,11 @@ import {
 } from '../auth/auth-session-events.service';
 
 export type WhatsAppGroupsRealtimeEvent = {
-  type: 'group.message.created' | 'group.read.updated' | 'group.retention.updated';
+  type:
+    | 'group.message.created'
+    | 'group.message.updated'
+    | 'group.read.updated'
+    | 'group.retention.updated';
   groupId: string;
   messageId?: string;
   direction?: 'INBOUND' | 'OUTBOUND';

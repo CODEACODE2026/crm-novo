@@ -6,6 +6,8 @@ import {
   kiragoWebhookBodyLimitBytes,
   legacyCutoverActivateBodyLimit,
   legacyCutoverActivateBodyLimitBytes,
+  whatsAppGroupSendBodyLimit,
+  whatsAppGroupSendBodyLimitBytes,
 } from './request-body-limits';
 
 const uuidPayload = (count: number) =>
@@ -72,6 +74,10 @@ async function startBodyLimitApp() {
     res
       .status(201)
       .json({ count: (req.body as { clientReferenceIds?: string[] }).clientReferenceIds?.length });
+  });
+  app.use('/whatsapp-groups', json({ limit: whatsAppGroupSendBodyLimit }));
+  app.post('/whatsapp-groups/test/messages', (req, res) => {
+    res.status(201).json({ length: (req.body as { mediaDataUrl?: string }).mediaDataUrl?.length });
   });
   app.use(json({ limit: '1mb' }));
   app.post('/clients', (_req, res) => {
@@ -164,6 +170,31 @@ describe('request body limits', () => {
         hasMessage: true,
       });
     }
+  });
+
+  it('accepts a scoped group-media body above the global limit and rejects above 24 MB', async () => {
+    expect(whatsAppGroupSendBodyLimit).toBe('24mb');
+    expect(whatsAppGroupSendBodyLimitBytes).toBe(24 * 1024 * 1024);
+    const started = await startBodyLimitApp();
+    server = started.server;
+
+    const accepted = JSON.stringify({ mediaDataUrl: 'x'.repeat(2 * 1024 * 1024) });
+    const acceptedResponse = await postJson(
+      started.baseUrl,
+      '/whatsapp-groups/test/messages',
+      accepted,
+    );
+    expect(acceptedResponse.status).toBe(201);
+
+    const rejected = JSON.stringify({
+      mediaDataUrl: 'x'.repeat(whatsAppGroupSendBodyLimitBytes + 1024),
+    });
+    const rejectedResponse = await postJson(
+      started.baseUrl,
+      '/whatsapp-groups/test/messages',
+      rejected,
+    );
+    expect(rejectedResponse.status).toBe(413);
   });
 
   it('rejects Kirago webhook JSON payloads above the dedicated limit with 413', async () => {

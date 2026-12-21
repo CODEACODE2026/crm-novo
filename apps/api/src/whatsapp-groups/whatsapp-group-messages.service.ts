@@ -10,6 +10,7 @@ import {
 import { PrismaService } from '../common/prisma/prisma.service';
 import type { NormalizedWhatsAppMessage } from '../whatsapp/kirago/kirago-webhook-normalizer';
 import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.service';
+import { WhatsAppGroupMediaCacheService } from './whatsapp-group-media-cache.service';
 
 type MemoryMessage = ReturnType<WhatsAppGroupMessagesService['memoryView']>;
 type Cursor = { occurredAt: string; id: string };
@@ -25,6 +26,8 @@ export class WhatsAppGroupMessagesService {
     @Inject(ConfigService) private readonly config: ConfigService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
+    @Inject(WhatsAppGroupMediaCacheService)
+    private readonly mediaCache: WhatsAppGroupMediaCacheService,
   ) {}
 
   async receive(normalized: NormalizedWhatsAppMessage) {
@@ -50,6 +53,7 @@ export class WhatsAppGroupMessagesService {
         occurredAt,
       );
       this.storeMemory(key, message);
+      this.rememberMedia(message.id, connection.id, normalized.groupJid, normalized, null);
       this.realtime.emit({
         type: 'group.message.created',
         groupId: key,
@@ -90,6 +94,45 @@ export class WhatsAppGroupMessagesService {
             "displayName" = EXCLUDED."displayName", "lastSeenAt" = GREATEST("whatsapp_group_memberships"."lastSeenAt", EXCLUDED."lastSeenAt"), "updatedAt" = NOW()
         `);
       }
+      if (normalized.direction === 'OUTGOING' && normalized.messageId) {
+        const existingOutbound = await tx.whatsAppGroupMessage.findFirst({
+          where: {
+            groupId: group.id,
+            direction: 'OUTBOUND',
+            OR: [
+              { providerMessageId: normalized.messageId },
+              { sendRequestId: normalized.messageId },
+            ],
+          },
+        });
+        if (existingOutbound) {
+          const mediaType = existingOutbound.type !== 'TEXT' && existingOutbound.type !== 'UNKNOWN';
+          const incomingType = this.dbType(normalized.messageType);
+          const updated = await tx.whatsAppGroupMessage.update({
+            where: { id: existingOutbound.id },
+            data: {
+              providerMessageId: normalized.messageId,
+              sendStatus: existingOutbound.sendStatus ? 'SENT' : existingOutbound.sendStatus,
+              sendErrorCode: existingOutbound.sendStatus ? null : existingOutbound.sendErrorCode,
+              ...(mediaType && (incomingType === 'TEXT' || incomingType === 'UNKNOWN')
+                ? {}
+                : { type: incomingType }),
+              ...(existingOutbound.text ? {} : { text: this.limit(normalized.text, 64 * 1024) }),
+            },
+          });
+          return {
+            group,
+            message: {
+              id: updated.id,
+              direction: updated.direction,
+              expiresAt: updated.expiresAt,
+            },
+            memory: false,
+            duplicate: true,
+            reconciled: true,
+          };
+        }
+      }
       if (group.retentionPolicy === 'REALTIME_ONLY')
         return { group, message: null, memory: true, duplicate: false };
       if (group.retentionPolicy === 'FULL') {
@@ -119,7 +162,9 @@ export class WhatsAppGroupMessagesService {
       `);
       return {
         group,
-        message: inserted[0] ? { id: inserted[0].id, direction: data.direction } : null,
+        message: inserted[0]
+          ? { id: inserted[0].id, direction: data.direction, expiresAt: data.expiresAt }
+          : null,
         memory: false,
         duplicate: inserted.length === 0,
       };
@@ -136,6 +181,7 @@ export class WhatsAppGroupMessagesService {
         occurredAt,
       );
       this.storeMemory(key, message);
+      this.rememberMedia(message.id, connection.id, normalized.groupJid, normalized, null);
       this.realtime.emit({
         type: 'group.message.created',
         groupId: result.group.id,
@@ -146,6 +192,14 @@ export class WhatsAppGroupMessagesService {
       return { processed: true, duplicate: false, storage: 'MEMORY' };
     }
     if (result.quotaReached) return { processed: false, reason: 'full_history_quota_reached' };
+    if (result.message)
+      this.rememberMedia(
+        result.message.id,
+        connection.id,
+        normalized.groupJid,
+        normalized,
+        result.message.expiresAt,
+      );
     if (result.message)
       this.realtime.emit({
         type: 'group.message.created',
@@ -220,7 +274,7 @@ export class WhatsAppGroupMessagesService {
       },
     });
     return {
-      items: selected.map((row) => this.present(row)),
+      items: selected.map((row) => this.present(row, connectionId, groupJid)),
       nextCursor: hasMore && last ? this.encodeCursor(last.occurredAt, last.id) : null,
       hasMore,
       historyComplete: group.historyComplete,
@@ -409,11 +463,37 @@ export class WhatsAppGroupMessagesService {
     this.memory.delete(key);
     this.memory.set(key, items.slice(-memoryLimitPerGroup));
   }
-  private present(row: WhatsAppGroupMessage) {
+  private present(row: WhatsAppGroupMessage, connectionId: string, groupJid: string) {
     return {
       ...row,
       mediaSizeBytes: row.mediaSizeBytes === null ? null : Number(row.mediaSizeBytes),
+      mediaAvailable:
+        this.isMediaType(row.type) && this.mediaCache.available(row.id, connectionId, groupJid),
     };
+  }
+  private rememberMedia(
+    messageId: string,
+    connectionId: string,
+    groupJid: string,
+    normalized: NormalizedWhatsAppMessage,
+    expiresAt: Date | null,
+  ) {
+    if (!normalized.mediaDownloadMetadata) return;
+    const type = this.dbType(normalized.messageType);
+    if (!this.isMediaType(type)) return;
+    this.mediaCache.rememberReference({
+      messageId,
+      connectionId,
+      groupJid,
+      type,
+      payload: normalized.mediaDownloadMetadata,
+      messageExpiresAt: expiresAt,
+    });
+  }
+  private isMediaType(
+    type: WhatsAppGroupMessageType,
+  ): type is 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER' {
+    return ['IMAGE', 'AUDIO', 'VIDEO', 'DOCUMENT', 'STICKER'].includes(type);
   }
   private eventIdentity(connectionId: string, n: NormalizedWhatsAppMessage, occurredAt: Date) {
     return createHash('sha256')

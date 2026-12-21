@@ -1,29 +1,48 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   FileText,
   Image,
+  Mic,
+  Paperclip,
   RefreshCw,
+  Reply,
   Search,
+  Send,
   ShieldCheck,
+  Smile,
+  Square,
   UsersRound,
+  X,
 } from 'lucide-react';
 import {
   createWhatsAppGroupsRealtimeEventSource,
   getWhatsAppGroup,
+  getWhatsAppGroupMediaUrl,
+  getWhatsAppGroupsCapabilities,
   listWhatsAppGroupMessages,
   listWhatsAppGroupConnections,
   listWhatsAppGroups,
   markWhatsAppGroupRead,
+  sendWhatsAppGroupMessage,
   updateWhatsAppGroupRetention,
   type WhatsAppGroupMessageView,
   type WhatsAppGroupMessagesPage,
   type WhatsAppGroupRetentionPolicy,
   type WhatsAppGroupSelfRole,
   type WhatsAppGroupView,
+  type WhatsAppGroupsCapabilities,
 } from '../../lib/crm-api';
+
+type PendingAttachment = {
+  type: 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER';
+  dataUrl: string;
+  mimeType: string;
+  fileName: string;
+  ptt?: boolean;
+};
 
 type GroupFilter = 'ALL' | 'ADMINISTERED' | 'PARTICIPATING';
 const filters: Array<{ id: GroupFilter; label: string }> = [
@@ -79,9 +98,27 @@ export function WhatsAppGroupsView() {
   const [error, setError] = useState('');
   const [timeline, setTimeline] = useState<WhatsAppGroupMessagesPage | null>(null);
   const [timelineLoading, setTimelineLoading] = useState(false);
+  const [capabilities, setCapabilities] = useState<WhatsAppGroupsCapabilities | null>(null);
+  const [draft, setDraft] = useState('');
+  const [attachment, setAttachment] = useState<PendingAttachment | null>(null);
+  const [replyTo, setReplyTo] = useState<WhatsAppGroupMessageView | null>(null);
+  const [sendError, setSendError] = useState('');
+  const [sending, setSending] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const attachmentInput = useRef<HTMLInputElement>(null);
+  const stickerInput = useRef<HTMLInputElement>(null);
+  const recorder = useRef<MediaRecorder | null>(null);
+  const recordingStream = useRef<MediaStream | null>(null);
+  const recordingChunks = useRef<Blob[]>([]);
+  const requestId = useRef<string | null>(null);
 
   useEffect(() => {
     let active = true;
+    void getWhatsAppGroupsCapabilities()
+      .then((payload) => {
+        if (active) setCapabilities(payload);
+      })
+      .catch(() => undefined);
     listWhatsAppGroupConnections()
       .then(({ items }) => {
         if (!active) return;
@@ -100,6 +137,13 @@ export function WhatsAppGroupsView() {
       active = false;
     };
   }, []);
+
+  useEffect(
+    () => () => {
+      recordingStream.current?.getTracks().forEach((track) => track.stop());
+    },
+    [],
+  );
 
   async function loadGroups(refresh = false) {
     if (!connectionId) return;
@@ -147,6 +191,7 @@ export function WhatsAppGroupsView() {
       void listWhatsAppGroupMessages(connectionId, selected.jid).then(setTimeline);
     };
     source.addEventListener('group.message.created', refresh);
+    source.addEventListener('group.message.updated', refresh);
     source.addEventListener('group.retention.updated', refresh);
     return () => source.close();
   }, [connectionId, selected?.jid]);
@@ -163,6 +208,107 @@ export function WhatsAppGroupsView() {
     setTimeline((current) => (current ? { ...current, retention: policy } : current));
   }
 
+  function changeDraft(value: string) {
+    requestId.current = null;
+    setDraft(value);
+  }
+
+  async function chooseFile(file: File, sticker = false) {
+    const dataUrl = await fileDataUrl(file);
+    const type = sticker
+      ? 'STICKER'
+      : file.type.startsWith('image/')
+        ? 'IMAGE'
+        : file.type.startsWith('audio/')
+          ? 'AUDIO'
+          : file.type.startsWith('video/')
+            ? 'VIDEO'
+            : 'DOCUMENT';
+    requestId.current = null;
+    setAttachment({ type, dataUrl, mimeType: file.type, fileName: file.name });
+    setSendError('');
+  }
+
+  async function toggleRecording() {
+    if (recording) {
+      recorder.current?.stop();
+      setRecording(false);
+      return;
+    }
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setSendError('Gravação de áudio indisponível neste navegador.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      recordingStream.current = stream;
+      recordingChunks.current = [];
+      const next = new MediaRecorder(stream);
+      recorder.current = next;
+      next.ondataavailable = (event) => {
+        if (event.data.size) recordingChunks.current.push(event.data);
+      };
+      next.onstop = () => {
+        const blob = new Blob(recordingChunks.current, { type: next.mimeType || 'audio/webm' });
+        recordingStream.current?.getTracks().forEach((track) => track.stop());
+        recordingStream.current = null;
+        void blobDataUrl(blob).then((dataUrl) => {
+          requestId.current = null;
+          setAttachment({
+            type: 'AUDIO',
+            dataUrl,
+            mimeType: blob.type || 'audio/webm',
+            fileName: 'audio-gravado.webm',
+            ptt: true,
+          });
+        });
+      };
+      next.start();
+      setRecording(true);
+      setSendError('');
+    } catch {
+      setSendError('Não foi possível acessar o microfone.');
+    }
+  }
+
+  async function submitMessage() {
+    if (!selected || sending || (!draft.trim() && !attachment)) return;
+    const nextRequestId = requestId.current ?? crypto.randomUUID();
+    requestId.current = nextRequestId;
+    setSending(true);
+    setSendError('');
+    try {
+      await sendWhatsAppGroupMessage(selected.jid, {
+        connectionId,
+        requestId: nextRequestId,
+        type: attachment?.type ?? 'TEXT',
+        ...(draft.trim() ? { text: draft.trim() } : {}),
+        ...(attachment
+          ? {
+              mediaDataUrl: attachment.dataUrl,
+              mimeType: attachment.mimeType,
+              fileName: attachment.fileName,
+              ptt: attachment.ptt === true,
+            }
+          : {}),
+        ...(replyTo ? { replyToMessageId: replyTo.id } : {}),
+      });
+      requestId.current = null;
+      setDraft('');
+      setAttachment(null);
+      setReplyTo(null);
+      setTimeline(await listWhatsAppGroupMessages(connectionId, selected.jid));
+    } catch (requestError) {
+      setSendError(
+        requestError instanceof Error
+          ? requestError.message
+          : 'Falha no envio. O sistema não reenviará automaticamente.',
+      );
+    } finally {
+      setSending(false);
+    }
+  }
+
   const visibleGroups = useMemo(
     () => filterWhatsAppGroups(groups, filter, search),
     [filter, groups, search],
@@ -177,7 +323,10 @@ export function WhatsAppGroupsView() {
         <div className="wg-toolbar">
           <div>
             <strong>Grupos WhatsApp</strong>
-            <small>Somente leitura · sincronização manual</small>
+            <small>
+              {capabilities?.readOnly ? 'Envio bloqueado' : 'Envio controlado'} · sincronização
+              manual
+            </small>
           </div>
           <button
             className="wg-icon-button"
@@ -262,8 +411,8 @@ export function WhatsAppGroupsView() {
                 <div className="wg-readonly-banner">
                   <ShieldCheck size={20} />
                   <span>
-                    <strong>Timeline isolada</strong>Sem envio, automações comerciais ou vínculo com
-                    clientes.
+                    <strong>Mensageria isolada</strong>Envio e mídia obedecem capabilities locais;
+                    sem automações comerciais ou vínculo com clientes.
                   </span>
                 </div>
                 {!timeline?.historyComplete ? (
@@ -283,8 +432,134 @@ export function WhatsAppGroupsView() {
                     <p className="wg-empty">Nenhuma mensagem capturada nesta política.</p>
                   ) : null}
                   {[...(timeline?.items ?? [])].reverse().map((message) => (
-                    <GroupMessage key={message.id} message={message} />
+                    <GroupMessage
+                      key={message.id}
+                      message={message}
+                      connectionId={connectionId}
+                      groupJid={selected.jid}
+                      downloadEnabled={capabilities?.mediaOnDemand.enabled === true}
+                      onReply={() => {
+                        requestId.current = null;
+                        setReplyTo(message);
+                      }}
+                    />
                   ))}
+                </div>
+                <div className="wg-composer" aria-label="Compositor de mensagem do grupo">
+                  {replyTo ? (
+                    <div className="wg-composer-reply">
+                      <Reply size={16} />
+                      <span>
+                        <strong>Respondendo</strong>
+                        {replyTo.text || replyTo.mediaFileName || replyTo.type}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setReplyTo(null)}
+                        aria-label="Cancelar resposta"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  ) : null}
+                  {attachment ? (
+                    <div className="wg-composer-attachment">
+                      <FileText size={16} />
+                      <span>{attachment.fileName}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          requestId.current = null;
+                          setAttachment(null);
+                        }}
+                        aria-label="Remover anexo"
+                      >
+                        <X size={16} />
+                      </button>
+                    </div>
+                  ) : null}
+                  {sendError ? <p className="wg-composer-error">{sendError}</p> : null}
+                  <div className="wg-composer-row">
+                    <input
+                      ref={attachmentInput}
+                      type="file"
+                      hidden
+                      accept="image/jpeg,image/png,image/webp,image/gif,audio/*,video/mp4,video/webm,application/pdf,text/plain"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void chooseFile(file);
+                        event.currentTarget.value = '';
+                      }}
+                    />
+                    <input
+                      ref={stickerInput}
+                      type="file"
+                      hidden
+                      accept="image/webp"
+                      onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void chooseFile(file, true);
+                        event.currentTarget.value = '';
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={!capabilities?.messaging.image.enabled}
+                      onClick={() => attachmentInput.current?.click()}
+                      aria-label="Anexar mídia ou documento"
+                    >
+                      <Paperclip size={19} />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!capabilities?.messaging.sticker.enabled}
+                      onClick={() => stickerInput.current?.click()}
+                      aria-label="Anexar figurinha"
+                    >
+                      <Smile size={19} />
+                    </button>
+                    <textarea
+                      value={draft}
+                      disabled={!capabilities?.messaging.text.enabled && !attachment}
+                      onChange={(event) => changeDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault();
+                          void submitMessage();
+                        }
+                      }}
+                      placeholder={
+                        capabilities?.readOnly
+                          ? 'Envio bloqueado pelas capabilities'
+                          : attachment
+                            ? 'Adicionar legenda'
+                            : 'Digite uma mensagem'
+                      }
+                      rows={1}
+                    />
+                    <button
+                      type="button"
+                      disabled={!capabilities?.messaging.audio.enabled}
+                      onClick={() => void toggleRecording()}
+                      aria-label={recording ? 'Parar gravação' : 'Gravar áudio'}
+                      className={recording ? 'is-recording' : ''}
+                    >
+                      {recording ? <Square size={18} /> : <Mic size={19} />}
+                    </button>
+                    <button
+                      type="button"
+                      className="wg-send-button"
+                      disabled={sending || (!draft.trim() && !attachment)}
+                      onClick={() => void submitMessage()}
+                      aria-label="Enviar mensagem"
+                    >
+                      <Send size={19} />
+                    </button>
+                  </div>
+                  <small>
+                    Resultado incerto não é reenviado automaticamente. Replies de mídia ficam
+                    bloqueados até contrato comprovado.
+                  </small>
                 </div>
                 <label className="wg-retention">
                   Retenção deste grupo
@@ -301,8 +576,8 @@ export function WhatsAppGroupsView() {
                     <option value="FULL">Histórico completo (opt-in e quota)</option>
                   </select>
                   <small>
-                    Mídias não são baixadas; conteúdo temporário nunca ultrapassa a expiração
-                    comprovada.
+                    Mídias ficam apenas em cache privado temporário; conteúdo temporário nunca
+                    ultrapassa a expiração comprovada.
                   </small>
                 </label>
               </section>
@@ -345,7 +620,20 @@ export function WhatsAppGroupsView() {
   );
 }
 
-function GroupMessage({ message }: { message: WhatsAppGroupMessageView }) {
+function GroupMessage({
+  message,
+  connectionId,
+  groupJid,
+  downloadEnabled,
+  onReply,
+}: {
+  message: WhatsAppGroupMessageView;
+  connectionId: string;
+  groupJid: string;
+  downloadEnabled: boolean;
+  onReply: () => void;
+}) {
+  const [mediaUrl, setMediaUrl] = useState('');
   const mediaLabel = (
     {
       IMAGE: 'Imagem',
@@ -365,15 +653,83 @@ function GroupMessage({ message }: { message: WhatsAppGroupMessageView }) {
       {message.quotedText ? <blockquote>{message.quotedText}</blockquote> : null}
       {mediaLabel ? (
         <div className="wg-media-placeholder">
-          {message.type === 'IMAGE' ? <Image size={18} /> : <FileText size={18} />}
+          {mediaUrl && message.type === 'IMAGE' ? (
+            // Authenticated, short-lived media is intentionally not routed through Next Image.
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={mediaUrl} alt={message.text || 'Imagem do grupo'} />
+          ) : null}
+          {mediaUrl && message.type === 'STICKER' ? (
+            // Authenticated, short-lived media is intentionally not routed through Next Image.
+            // eslint-disable-next-line @next/next/no-img-element
+            <img src={mediaUrl} alt="Figurinha do grupo" />
+          ) : null}
+          {mediaUrl && message.type === 'VIDEO' ? (
+            <video src={mediaUrl} controls preload="metadata" />
+          ) : null}
+          {mediaUrl && message.type === 'AUDIO' ? (
+            <audio src={mediaUrl} controls preload="metadata" />
+          ) : null}
+          {!mediaUrl ? (
+            message.type === 'IMAGE' ? (
+              <Image size={18} />
+            ) : (
+              <FileText size={18} />
+            )
+          ) : null}
           <span>
             {mediaLabel}
-            <small>Mídia sob demanda indisponível até contrato comprovado.</small>
+            {mediaUrl && message.type === 'DOCUMENT' ? (
+              <a href={mediaUrl} download={message.mediaFileName || 'documento'}>
+                Baixar documento
+              </a>
+            ) : null}
+            {!mediaUrl ? (
+              <button
+                type="button"
+                disabled={!downloadEnabled || !message.mediaAvailable}
+                onClick={() =>
+                  setMediaUrl(getWhatsAppGroupMediaUrl(connectionId, groupJid, message.id))
+                }
+              >
+                {downloadEnabled && message.mediaAvailable
+                  ? 'Visualizar sob demanda'
+                  : 'Mídia privada indisponível'}
+              </button>
+            ) : null}
           </span>
         </div>
       ) : null}
       {message.text ? <p>{message.text}</p> : null}
-      <time>{new Date(message.occurredAt).toLocaleString('pt-BR')}</time>
+      <footer>
+        <button type="button" onClick={onReply} aria-label="Responder mensagem">
+          <Reply size={13} />
+        </button>
+        {message.sendStatus ? <small>{sendStatusLabel(message.sendStatus)}</small> : null}
+        <time>{new Date(message.occurredAt).toLocaleString('pt-BR')}</time>
+      </footer>
     </article>
   );
+}
+
+function sendStatusLabel(status: NonNullable<WhatsAppGroupMessageView['sendStatus']>) {
+  if (status === 'SENT') return 'Enviada';
+  if (status === 'FAILED') return 'Falhou';
+  if (status === 'UNCERTAIN') return 'Resultado incerto · não reenviar';
+  return 'Preparando';
+}
+
+function fileDataUrl(file: File) {
+  return blobDataUrl(file);
+}
+
+function blobDataUrl(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') resolve(reader.result);
+      else reject(new Error('Arquivo nao foi convertido para Data URL.'));
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Falha ao ler arquivo.'));
+    reader.readAsDataURL(blob);
+  });
 }

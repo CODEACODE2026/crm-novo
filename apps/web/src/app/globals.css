@@ -292,6 +292,102 @@
 .wg-error {
   color: var(--danger);
 }
+.wg-timeline-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 290px);
+}
+.wg-timeline {
+  display: flex;
+  min-height: 540px;
+  flex-direction: column;
+  background:
+    linear-gradient(rgb(13 19 27 / 94%), rgb(13 19 27 / 94%)),
+    radial-gradient(circle at 20% 20%, #25d366 1px, transparent 1px);
+  background-size:
+    auto,
+    22px 22px;
+}
+.wg-history-gap {
+  margin: 0 0 12px;
+  border: 1px solid #8b6b2a;
+  border-radius: 10px;
+  padding: 10px;
+  color: #f3ca74;
+  font-size: 12px;
+}
+.wg-message-list {
+  display: flex;
+  min-height: 300px;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  overflow-y: auto;
+}
+.wg-message {
+  width: min(78%, 620px);
+  align-self: flex-start;
+  border-radius: 4px 12px 12px;
+  padding: 9px 11px;
+  background: #202c38;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+}
+.wg-message.is-outbound {
+  align-self: flex-end;
+  border-radius: 12px 4px 12px 12px;
+  background: #075e54;
+}
+.wg-message > strong {
+  display: block;
+  color: var(--accent-strong);
+  font-size: 12px;
+}
+.wg-message p {
+  margin: 5px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wg-message time {
+  display: block;
+  color: #b8c3cf;
+  font-size: 10px;
+  text-align: right;
+}
+.wg-message blockquote {
+  margin: 6px 0;
+  border-left: 3px solid var(--accent);
+  padding: 6px 8px;
+  background: rgb(0 0 0 / 18%);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.wg-media-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0;
+  border-radius: 8px;
+  padding: 9px;
+  background: rgb(0 0 0 / 18%);
+}
+.wg-media-placeholder span,
+.wg-media-placeholder small {
+  display: block;
+}
+.wg-media-placeholder small {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.wg-load-older {
+  align-self: center;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 7px 12px;
+  background: var(--surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
 
 @media (max-width: 760px) {
   .wg-shell {

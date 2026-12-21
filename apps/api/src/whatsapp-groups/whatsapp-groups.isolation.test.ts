@@ -4,7 +4,14 @@ import { describe, expect, it } from 'vitest';
 
 describe('WhatsApp Groups isolation boundary', () => {
   it('does not import individual, client, finance or automation domains', () => {
-    const source = readFileSync(join(__dirname, 'whatsapp-groups.service.ts'), 'utf8');
+    const source = [
+      'whatsapp-groups.service.ts',
+      'whatsapp-group-messages.service.ts',
+      'whatsapp-groups-realtime.service.ts',
+      'whatsapp-groups-cleanup.service.ts',
+    ]
+      .map((file) => readFileSync(join(__dirname, file), 'utf8'))
+      .join('\n');
     for (const forbidden of [
       '/clients/',
       '/finance/',
@@ -15,6 +22,8 @@ describe('WhatsApp Groups isolation boundary', () => {
       'WhatsAppConversation',
       'MessageDispatch',
       'PaymentIntent',
+      'WhatsAppInboundMessage',
+      'WhatsAppPendingContact',
     ]) {
       expect(source).not.toContain(forbidden);
     }

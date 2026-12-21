@@ -53,11 +53,15 @@ export class WhatsAppGroupsService {
     return {
       enabled: this.enabled(),
       readOnly: true,
-      persistence: 'NONE',
+      receptionEnabled: this.config.get<string>('WHATSAPP_GROUPS_RECEIVE_ENABLED') === 'true',
+      persistenceEnabled: this.config.get<string>('WHATSAPP_GROUPS_PERSISTENCE_ENABLED') === 'true',
+      cleanupEnabled: this.config.get<string>('WHATSAPP_GROUPS_CLEANUP_ENABLED') === 'true',
+      persistence: 'CONFIGURABLE',
       synchronization: 'ON_DEMAND',
       avatar: { enabled: false, reason: 'UNVERIFIED_SUCCESS_ENVELOPE' },
       retentionPolicies: ['REALTIME_ONLY', 'HOURS_24', 'DAYS_7', 'DAYS_30', 'FULL_OPT_IN'],
-      messaging: false,
+      messaging: true,
+      mediaOnDemand: false,
       administration: false,
     } as const;
   }
@@ -154,8 +158,46 @@ export class WhatsAppGroupsService {
     const groups = groupsEnvelope.data.Groups.filter((group) => this.validGroup(group)).map(
       (group) => this.toView(group, identities),
     );
+    if (this.config.get<string>('WHATSAPP_GROUPS_PERSISTENCE_ENABLED') === 'true') {
+      await this.persistMetadata(connectionId, groups);
+    }
     this.setCached(connectionId, groups);
     return groups;
+  }
+
+  private async persistMetadata(connectionId: string, groups: WhatsAppGroupView[]) {
+    await this.prisma.$transaction(async (tx) => {
+      for (const group of groups) {
+        const stored = await tx.whatsAppGroup.upsert({
+          where: {
+            whatsAppConnectionId_jid: { whatsAppConnectionId: connectionId, jid: group.jid },
+          },
+          create: {
+            whatsAppConnectionId: connectionId,
+            jid: group.jid,
+            name: group.name,
+            ownerJid: group.ownerJid,
+            topic: group.topic,
+          },
+          update: { name: group.name, ownerJid: group.ownerJid, topic: group.topic },
+          select: { id: true },
+        });
+        for (const participant of group.participants) {
+          await tx.whatsAppGroupMembership.upsert({
+            where: {
+              groupId_participantJid: { groupId: stored.id, participantJid: participant.jid },
+            },
+            create: {
+              groupId: stored.id,
+              participantJid: participant.jid,
+              isAdmin: participant.isAdmin,
+              isSuperAdmin: participant.isSuperAdmin,
+            },
+            update: { isAdmin: participant.isAdmin, isSuperAdmin: participant.isSuperAdmin },
+          });
+        }
+      }
+    });
   }
 
   private async connection(id: string): Promise<ConnectionRecord> {

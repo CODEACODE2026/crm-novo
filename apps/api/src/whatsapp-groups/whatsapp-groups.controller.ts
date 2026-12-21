@@ -1,13 +1,40 @@
-import { Controller, Get, Inject, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  Inject,
+  Param,
+  Patch,
+  Post,
+  Query,
+  Req,
+  Res,
+  UseGuards,
+} from '@nestjs/common';
+import type { Request, Response } from 'express';
+import type { AuthenticatedUser } from '../auth/authenticated-user';
 import { AdminGuard } from '../auth/admin.guard';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard';
 import { ListWhatsAppGroupsDto, WhatsAppGroupDetailDto } from './dto/list-whatsapp-groups.dto';
 import { WhatsAppGroupsService } from './whatsapp-groups.service';
+import { WhatsAppGroupMessagesService } from './whatsapp-group-messages.service';
+import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.service';
+import {
+  ListWhatsAppGroupMessagesDto,
+  MarkWhatsAppGroupReadDto,
+  UpdateWhatsAppGroupRetentionDto,
+} from './dto/whatsapp-group-messages.dto';
+
+type AuthenticatedRequest = Request & { user: AuthenticatedUser };
 
 @UseGuards(JwtAuthGuard, AdminGuard)
 @Controller('whatsapp-groups')
 export class WhatsAppGroupsController {
-  constructor(@Inject(WhatsAppGroupsService) private readonly service: WhatsAppGroupsService) {}
+  constructor(
+    @Inject(WhatsAppGroupsService) private readonly service: WhatsAppGroupsService,
+    @Inject(WhatsAppGroupMessagesService) private readonly messages: WhatsAppGroupMessagesService,
+    @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
+  ) {}
 
   @Get('capabilities')
   capabilities() {
@@ -22,6 +49,46 @@ export class WhatsAppGroupsController {
   @Get()
   list(@Query() query: ListWhatsAppGroupsDto) {
     return this.service.list(query);
+  }
+
+  @Get('events')
+  events(@Req() request: AuthenticatedRequest, @Res() response: Response) {
+    this.realtime.subscribe(request, response, request.user);
+  }
+
+  @Get(':groupJid/messages')
+  messagesList(
+    @Param('groupJid') groupJid: string,
+    @Query() query: ListWhatsAppGroupMessagesDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.messages.list(
+      query.connectionId,
+      groupJid,
+      query.cursor,
+      query.limit,
+      request.user.id,
+    );
+  }
+
+  @Patch(':groupJid/retention')
+  retention(@Param('groupJid') groupJid: string, @Body() dto: UpdateWhatsAppGroupRetentionDto) {
+    return this.messages.updateRetention(
+      dto.connectionId,
+      groupJid,
+      dto.policy,
+      dto.fullHistoryQuotaMessages,
+      dto.mediaRetentionEnabled,
+    );
+  }
+
+  @Post(':groupJid/read')
+  read(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: MarkWhatsAppGroupReadDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.messages.markRead(dto.connectionId, groupJid, request.user.id, dto.messageId);
   }
 
   @Get(':groupJid/avatar')

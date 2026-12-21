@@ -18,7 +18,6 @@ import { ReportsModule } from './reports/reports.module';
 import { RenewalsModule } from './renewals/renewals.module';
 import { UsersModule } from './users/users.module';
 import { WhatsAppModule } from './whatsapp/whatsapp.module';
-import { WhatsAppGroupsModule } from './whatsapp-groups/whatsapp-groups.module';
 import { validateEnv } from './config/env.validation';
 import { rateLimitThrottlers } from './config/rate-limit';
 
@@ -36,7 +35,6 @@ import { rateLimitThrottlers } from './config/rate-limit';
     FinanceModule,
     DashboardModule,
     WhatsAppModule,
-    WhatsAppGroupsModule,
     BillingModule,
     RecoveryModule,
     ReferralsModule,

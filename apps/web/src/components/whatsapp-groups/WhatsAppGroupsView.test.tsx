@@ -32,15 +32,16 @@ describe('WhatsAppGroupsView', () => {
     expect(filterWhatsAppGroups(groups, 'ALL', 'campo')[0]?.name).toBe('Operação');
   });
 
-  it('keeps the foundation read-only and exposes all future retention choices disabled', () => {
+  it('keeps sending/admin isolated and exposes retention with explicit media limitations', () => {
     const source = readFileSync(new URL('./WhatsAppGroupsView.tsx', import.meta.url), 'utf8');
-    expect(source).toContain('Fundação read-only');
+    expect(source).toContain('Timeline isolada');
     expect(source).toContain('Somente tempo real');
     expect(source).toContain('24 horas');
     expect(source).toContain('7 dias');
     expect(source).toContain('30 dias');
-    expect(source).toContain('Histórico completo (opt-in)');
-    expect(source).toContain('<select disabled');
+    expect(source).toContain('Histórico completo (opt-in e quota)');
+    expect(source).toContain('Mídia sob demanda indisponível até contrato comprovado.');
+    expect(source).toContain('O histórico pode conter lacunas');
     expect(source).not.toContain('sendWhatsApp');
     expect(source).not.toContain('createClient');
     expect(source).not.toContain('PaymentIntent');

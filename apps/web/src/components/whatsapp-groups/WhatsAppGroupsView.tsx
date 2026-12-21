@@ -1,11 +1,26 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, RefreshCw, Search, ShieldCheck, UsersRound } from 'lucide-react';
 import {
+  ArrowLeft,
+  FileText,
+  Image,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  UsersRound,
+} from 'lucide-react';
+import {
+  createWhatsAppGroupsRealtimeEventSource,
   getWhatsAppGroup,
+  listWhatsAppGroupMessages,
   listWhatsAppGroupConnections,
   listWhatsAppGroups,
+  markWhatsAppGroupRead,
+  updateWhatsAppGroupRetention,
+  type WhatsAppGroupMessageView,
+  type WhatsAppGroupMessagesPage,
+  type WhatsAppGroupRetentionPolicy,
   type WhatsAppGroupSelfRole,
   type WhatsAppGroupView,
 } from '../../lib/crm-api';
@@ -62,6 +77,8 @@ export function WhatsAppGroupsView() {
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+  const [timeline, setTimeline] = useState<WhatsAppGroupMessagesPage | null>(null);
+  const [timelineLoading, setTimelineLoading] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -107,11 +124,43 @@ export function WhatsAppGroupsView() {
 
   async function selectGroup(group: WhatsAppGroupView) {
     setSelected(group);
+    setTimelineLoading(true);
     try {
-      setSelected(await getWhatsAppGroup(connectionId, group.jid));
+      const [detail, page] = await Promise.all([
+        getWhatsAppGroup(connectionId, group.jid),
+        listWhatsAppGroupMessages(connectionId, group.jid),
+      ]);
+      setSelected(detail);
+      setTimeline(page);
+      void markWhatsAppGroupRead(connectionId, group.jid, page.items[0]?.id);
     } catch {
       /* /group/list already provides the complete participant list. */
+    } finally {
+      setTimelineLoading(false);
     }
+  }
+
+  useEffect(() => {
+    if (!selected || typeof EventSource === 'undefined') return;
+    const source = createWhatsAppGroupsRealtimeEventSource();
+    const refresh = () => {
+      void listWhatsAppGroupMessages(connectionId, selected.jid).then(setTimeline);
+    };
+    source.addEventListener('group.message.created', refresh);
+    source.addEventListener('group.retention.updated', refresh);
+    return () => source.close();
+  }, [connectionId, selected?.jid]);
+
+  async function loadOlder() {
+    if (!selected || !timeline?.nextCursor) return;
+    const page = await listWhatsAppGroupMessages(connectionId, selected.jid, timeline.nextCursor);
+    setTimeline({ ...page, items: [...timeline.items, ...page.items] });
+  }
+
+  async function changeRetention(policy: WhatsAppGroupRetentionPolicy) {
+    if (!selected) return;
+    await updateWhatsAppGroupRetention(connectionId, selected.jid, policy);
+    setTimeline((current) => (current ? { ...current, retention: policy } : current));
   }
 
   const visibleGroups = useMemo(
@@ -208,49 +257,61 @@ export function WhatsAppGroupsView() {
                 <p>{selected.jid}</p>
               </div>
             </header>
-            <div className="wg-detail-body">
-              <section className="wg-overview">
+            <div className="wg-detail-body wg-timeline-layout">
+              <section className="wg-overview wg-timeline" aria-label="Mensagens do grupo">
                 <div className="wg-readonly-banner">
                   <ShieldCheck size={20} />
                   <span>
-                    <strong>Fundação read-only</strong>Mensagens, envios e administração entram em
-                    fases futuras.
+                    <strong>Timeline isolada</strong>Sem envio, automações comerciais ou vínculo com
+                    clientes.
                   </span>
                 </div>
-                <h3>Informações</h3>
-                <dl>
-                  <div>
-                    <dt>Seu papel</dt>
-                    <dd>{roleLabels[selected.selfRole]}</dd>
-                  </div>
-                  <div>
-                    <dt>Participantes</dt>
-                    <dd>{selected.participantCount}</dd>
-                  </div>
-                  <div>
-                    <dt>Tipo</dt>
-                    <dd>
-                      {selected.isAnnounce ? 'Somente administradores publicam' : 'Grupo aberto'}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>Descrição</dt>
-                    <dd>{selected.topic ?? 'Sem descrição'}</dd>
-                  </div>
-                </dl>
+                {!timeline?.historyComplete ? (
+                  <p className="wg-history-gap">
+                    O histórico pode conter lacunas anteriores à captura ou durante períodos
+                    offline. O KiraGo não possui API de histórico comprovada.
+                  </p>
+                ) : null}
+                {timeline?.hasMore ? (
+                  <button className="wg-load-older" type="button" onClick={() => void loadOlder()}>
+                    Carregar mensagens anteriores
+                  </button>
+                ) : null}
+                <div className="wg-message-list" aria-live="polite">
+                  {timelineLoading ? <p className="wg-empty">Carregando timeline…</p> : null}
+                  {!timelineLoading && !timeline?.items.length ? (
+                    <p className="wg-empty">Nenhuma mensagem capturada nesta política.</p>
+                  ) : null}
+                  {[...(timeline?.items ?? [])].reverse().map((message) => (
+                    <GroupMessage key={message.id} message={message} />
+                  ))}
+                </div>
                 <label className="wg-retention">
-                  Retenção futura
-                  <select disabled defaultValue="DAYS_7">
+                  Retenção deste grupo
+                  <select
+                    value={timeline?.retention ?? 'DAYS_7'}
+                    onChange={(event) =>
+                      void changeRetention(event.target.value as WhatsAppGroupRetentionPolicy)
+                    }
+                  >
                     <option value="REALTIME_ONLY">Somente tempo real</option>
                     <option value="HOURS_24">24 horas</option>
                     <option value="DAYS_7">7 dias</option>
                     <option value="DAYS_30">30 dias</option>
-                    <option value="FULL_OPT_IN">Histórico completo (opt-in)</option>
+                    <option value="FULL">Histórico completo (opt-in e quota)</option>
                   </select>
-                  <small>Política preparada; nenhuma mensagem é persistida nesta fase.</small>
+                  <small>
+                    Mídias não são baixadas; conteúdo temporário nunca ultrapassa a expiração
+                    comprovada.
+                  </small>
                 </label>
               </section>
               <aside className="wg-participants">
+                <h3>Informações</h3>
+                <p>{selected.topic ?? 'Sem descrição'}</p>
+                <small>
+                  {roleLabels[selected.selfRole]} · {selected.participantCount} participantes
+                </small>
                 <h3>
                   <UsersRound size={18} /> Participantes
                 </h3>
@@ -281,5 +342,38 @@ export function WhatsAppGroupsView() {
         )}
       </main>
     </section>
+  );
+}
+
+function GroupMessage({ message }: { message: WhatsAppGroupMessageView }) {
+  const mediaLabel = (
+    {
+      IMAGE: 'Imagem',
+      AUDIO: 'Áudio',
+      VIDEO: 'Vídeo',
+      DOCUMENT: 'Documento',
+      STICKER: 'Figurinha',
+    } as Record<string, string>
+  )[message.type];
+  return (
+    <article className={`wg-message ${message.direction === 'OUTBOUND' ? 'is-outbound' : ''}`}>
+      <strong>
+        {message.participantName ??
+          message.participantJid ??
+          (message.direction === 'OUTBOUND' ? 'Você' : 'Participante')}
+      </strong>
+      {message.quotedText ? <blockquote>{message.quotedText}</blockquote> : null}
+      {mediaLabel ? (
+        <div className="wg-media-placeholder">
+          {message.type === 'IMAGE' ? <Image size={18} /> : <FileText size={18} />}
+          <span>
+            {mediaLabel}
+            <small>Mídia sob demanda indisponível até contrato comprovado.</small>
+          </span>
+        </div>
+      ) : null}
+      {message.text ? <p>{message.text}</p> : null}
+      <time>{new Date(message.occurredAt).toLocaleString('pt-BR')}</time>
+    </article>
   );
 }

@@ -6,10 +6,22 @@ import { TokenEncryptionService } from '../whatsapp/security/token-encryption.se
 import { KiragoGroupsClient } from './kirago-groups.client';
 import { WhatsAppGroupsController } from './whatsapp-groups.controller';
 import { WhatsAppGroupsService } from './whatsapp-groups.service';
+import { WhatsAppGroupMessagesService } from './whatsapp-group-messages.service';
+import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.service';
+import { WhatsAppGroupsCleanupService } from './whatsapp-groups-cleanup.service';
 
 @Module({
   imports: [AuthModule, PrismaModule],
   controllers: [WhatsAppGroupsController],
-  providers: [KiragoHttpClient, KiragoGroupsClient, TokenEncryptionService, WhatsAppGroupsService],
+  providers: [
+    KiragoHttpClient,
+    KiragoGroupsClient,
+    TokenEncryptionService,
+    WhatsAppGroupsService,
+    WhatsAppGroupMessagesService,
+    WhatsAppGroupsRealtimeService,
+    WhatsAppGroupsCleanupService,
+  ],
+  exports: [WhatsAppGroupMessagesService],
 })
 export class WhatsAppGroupsModule {}

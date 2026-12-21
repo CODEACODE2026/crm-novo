@@ -901,12 +901,44 @@ export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' 
 export interface WhatsAppGroupsCapabilities {
   enabled: boolean;
   readOnly: true;
-  persistence: 'NONE';
+  receptionEnabled: boolean;
+  persistenceEnabled: boolean;
+  cleanupEnabled: boolean;
+  persistence: 'CONFIGURABLE';
   synchronization: 'ON_DEMAND';
   avatar: { enabled: false; reason: 'UNVERIFIED_SUCCESS_ENVELOPE' };
-  retentionPolicies: Array<'REALTIME_ONLY' | 'HOURS_24' | 'DAYS_7' | 'DAYS_30' | 'FULL_OPT_IN'>;
-  messaging: false;
+  retentionPolicies: Array<WhatsAppGroupRetentionPolicy | 'FULL_OPT_IN'>;
+  messaging: true;
+  mediaOnDemand: false;
   administration: false;
+}
+
+export type WhatsAppGroupRetentionPolicy =
+  'REALTIME_ONLY' | 'HOURS_24' | 'DAYS_7' | 'DAYS_30' | 'FULL';
+export interface WhatsAppGroupMessageView {
+  id: string;
+  providerMessageId: string | null;
+  participantJid: string | null;
+  participantName: string | null;
+  direction: 'INBOUND' | 'OUTBOUND';
+  type: 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER' | 'UNKNOWN';
+  text: string | null;
+  mediaMimeType?: string | null;
+  mediaFileName?: string | null;
+  replyToProviderMessageId?: string | null;
+  quotedParticipantJid?: string | null;
+  quotedText?: string | null;
+  occurredAt: string;
+  expiresAt: string | null;
+}
+export interface WhatsAppGroupMessagesPage {
+  items: WhatsAppGroupMessageView[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  historyComplete: boolean;
+  gaps: Array<{ reason: string; startedAt?: string | null; endedAt?: string | null }>;
+  retention: WhatsAppGroupRetentionPolicy;
+  unreadCount: number;
 }
 
 export interface WhatsAppGroupView {
@@ -4320,6 +4352,39 @@ export function listWhatsAppGroups(connectionId: string, refresh = false) {
 export function getWhatsAppGroup(connectionId: string, groupJid: string) {
   const params = new URLSearchParams({ connectionId });
   return apiFetch<WhatsAppGroupView>(`/whatsapp-groups/${encodeURIComponent(groupJid)}?${params}`);
+}
+
+export function listWhatsAppGroupMessages(connectionId: string, groupJid: string, cursor?: string) {
+  const params = new URLSearchParams({ connectionId, limit: '50' });
+  if (cursor) params.set('cursor', cursor);
+  return apiFetch<WhatsAppGroupMessagesPage>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages?${params}`,
+  );
+}
+
+export function updateWhatsAppGroupRetention(
+  connectionId: string,
+  groupJid: string,
+  policy: WhatsAppGroupRetentionPolicy,
+) {
+  return apiFetch<{ policy: WhatsAppGroupRetentionPolicy }>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/retention`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ connectionId, policy, mediaRetentionEnabled: false }),
+    },
+  );
+}
+
+export function markWhatsAppGroupRead(connectionId: string, groupJid: string, messageId?: string) {
+  return apiFetch<{ updated: boolean }>(`/whatsapp-groups/${encodeURIComponent(groupJid)}/read`, {
+    method: 'POST',
+    body: JSON.stringify({ connectionId, ...(messageId ? { messageId } : {}) }),
+  });
+}
+
+export function createWhatsAppGroupsRealtimeEventSource() {
+  return new EventSource(buildApiUrl('/whatsapp-groups/events'), { withCredentials: true });
 }
 
 export function listWhatsAppPendingContacts(

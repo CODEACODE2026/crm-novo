@@ -39,7 +39,11 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalBooleanFlag(config, 'PHONE_INTERNATIONAL_BILLING_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_RECEIVE_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_PERSISTENCE_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_CLEANUP_ENABLED');
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CACHE_TTL_SECONDS', 5, 300);
+  validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CLEANUP_INTERVAL_MS', 60_000, 3_600_000);
   validateOptionalUuidAllowlist(
     config,
     'WHATSAPP_SUCCESSOR_PREPARATION_APPLY_PREDECESSOR_ALLOWLIST',

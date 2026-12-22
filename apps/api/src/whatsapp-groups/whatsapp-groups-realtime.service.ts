@@ -6,6 +6,8 @@ import {
   AuthSessionEventsService,
   type AuthSessionRevocationEvent,
 } from '../auth/auth-session-events.service';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
+import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 
 export type WhatsAppGroupsRealtimeEvent = {
   type:
@@ -14,6 +16,7 @@ export type WhatsAppGroupsRealtimeEvent = {
     | 'group.read.updated'
     | 'group.retention.updated';
   groupId: string;
+  connectionId: string;
   messageId?: string;
   direction?: 'INBOUND' | 'OUTBOUND';
   occurredAt: string;
@@ -26,6 +29,7 @@ type Subscriber = {
   familyId: string;
   sessionId: string;
   userId: string;
+  connectionId: string;
 };
 
 @Injectable()
@@ -34,19 +38,33 @@ export class WhatsAppGroupsRealtimeService implements OnModuleInit, OnModuleDest
   private readonly subscribers = new Map<number, Subscriber>();
   private nextId = 1;
   private unsubscribeRevocations: (() => void) | null = null;
+  private unsubscribeScope: (() => void) | null = null;
 
   constructor(
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(AuthSessionEventsService) private readonly sessionEvents: AuthSessionEventsService,
+    @Inject(WhatsAppGroupConnectionScopeService)
+    private readonly connectionScope: WhatsAppGroupConnectionScopeService,
+    @Inject(WhatsAppGroupScopeEventsService)
+    private readonly scopeEvents: WhatsAppGroupScopeEventsService,
   ) {}
 
   onModuleInit() {
     this.unsubscribeRevocations = this.sessionEvents.subscribe((event) =>
       this.disconnectRevoked(event),
     );
+    this.unsubscribeScope = this.scopeEvents.subscribe((event) => {
+      if (!event.authorized) this.disconnectConnection(event.connectionId);
+    });
   }
 
-  subscribe(request: Request, response: Response, user: AuthenticatedUser) {
+  async subscribe(
+    request: Request,
+    response: Response,
+    user: AuthenticatedUser,
+    connectionId: string,
+  ) {
+    await this.connectionScope.assertAuthorized(connectionId);
     const id = this.nextId++;
     response.status(200);
     response.setHeader('Content-Type', 'text/event-stream');
@@ -63,6 +81,7 @@ export class WhatsAppGroupsRealtimeService implements OnModuleInit, OnModuleDest
       familyId: user.sessionFamilyId,
       sessionId: user.sessionId,
       userId: user.id,
+      connectionId,
     });
     const close = () => this.unsubscribe(id);
     request.on('close', close);
@@ -71,11 +90,12 @@ export class WhatsAppGroupsRealtimeService implements OnModuleInit, OnModuleDest
   }
 
   emit(event: WhatsAppGroupsRealtimeEvent) {
-    for (const id of this.subscribers.keys()) this.write(id, event.type, event);
+    void this.deliver(event).catch(() => this.disconnectConnection(event.connectionId));
   }
 
   onModuleDestroy() {
     this.unsubscribeRevocations?.();
+    this.unsubscribeScope?.();
     for (const id of [...this.subscribers.keys()]) this.unsubscribe(id, true);
   }
 
@@ -84,6 +104,8 @@ export class WhatsAppGroupsRealtimeService implements OnModuleInit, OnModuleDest
     if (!subscriber) return;
     try {
       if (!(await this.auth.isSessionActive(subscriber.sessionId, subscriber.userId)))
+        return this.unsubscribe(id, true);
+      if (!(await this.connectionScope.isAuthorized(subscriber.connectionId)))
         return this.unsubscribe(id, true);
       subscriber.response.write('event: ping\ndata: {}\n\n');
     } catch {
@@ -108,6 +130,22 @@ export class WhatsAppGroupsRealtimeService implements OnModuleInit, OnModuleDest
         subscriber.userId === event.userId &&
         (event.scope === 'user' || subscriber.familyId === event.familyId);
       if (matches) this.unsubscribe(id, true);
+    }
+  }
+
+  private async deliver(event: WhatsAppGroupsRealtimeEvent) {
+    if (!(await this.connectionScope.isAuthorized(event.connectionId))) {
+      this.disconnectConnection(event.connectionId);
+      return;
+    }
+    for (const [id, subscriber] of this.subscribers) {
+      if (subscriber.connectionId === event.connectionId) this.write(id, event.type, event);
+    }
+  }
+
+  private disconnectConnection(connectionId: string) {
+    for (const [id, subscriber] of this.subscribers) {
+      if (subscriber.connectionId === connectionId) this.unsubscribe(id, true);
     }
   }
 

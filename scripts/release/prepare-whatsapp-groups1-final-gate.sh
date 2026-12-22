@@ -13,6 +13,7 @@ tree="$(git -C "$repo_root" rev-parse HEAD^{tree})"
 branch="$(git -C "$repo_root" branch --show-current)"
 node_version="$(node --version)"
 pnpm_version="$(pnpm --version)"
+artifact_prefix="WHATSAPP-GROUPS1-CONNECTION-SCOPE1"
 
 [[ "$node_version" == "v22.16.0" ]] || {
   echo "Node v22.16.0 is required; found $node_version" >&2
@@ -67,7 +68,7 @@ for target in debian-openssl-1.1.x debian-openssl-3.0.x; do
   cp "$schema_source" "$stage_root/base/api/prisma-engines/schema-engine-${target}"
 done
 
-cp "$repo_root/docs/project/WHATSAPP-GROUPS1-FINAL-GATE-RUNBOOK.md" "$stage_root/base/"
+cp "$repo_root/docs/project/WHATSAPP-GROUPS1-CONNECTION-SCOPE1-FINAL-GATE-RUNBOOK.md" "$stage_root/base/"
 cp "$repo_root/docs/project/CHAT-PIX-THIRD-PARTY1-FIX4-RUNBOOK.md" "$stage_root/base/"
 cat > "$stage_root/base/GROUP-FLAGS.env.example" <<'EOF'
 WHATSAPP_GROUPS_ENABLED=false
@@ -90,14 +91,15 @@ required_files=(
   api/dist/src/operations/inspect-auth-schema68.js
   api/dist/src/operations/inspect-pix-schema71.js
   api/dist/src/operations/inspect-whatsapp-groups-schema74.js
+  api/dist/src/operations/inspect-whatsapp-groups-schema75.js
   api/prisma/schema.prisma
   web/node_modules/next/dist/bin/next
-  WHATSAPP-GROUPS1-FINAL-GATE-RUNBOOK.md
+  WHATSAPP-GROUPS1-CONNECTION-SCOPE1-FINAL-GATE-RUNBOOK.md
   CHAT-PIX-THIRD-PARTY1-FIX4-RUNBOOK.md
   GROUP-FLAGS.env.example
 )
 for required in "${required_files[@]}"; do test -f "$stage_root/base/$required"; done
-[[ "$(find "$stage_root/base/api/prisma/migrations" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 74 ]]
+[[ "$(find "$stage_root/base/api/prisma/migrations" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 75 ]]
 test -x "$stage_root/base/api/node_modules/.bin/prisma"
 
 create_profile() {
@@ -133,6 +135,7 @@ cd "$runtime_dir/api"
 node dist/src/operations/inspect-auth-schema68.js
 node dist/src/operations/inspect-pix-schema71.js
 node dist/src/operations/inspect-whatsapp-groups-schema74.js
+node dist/src/operations/inspect-whatsapp-groups-schema75.js
 EOF
 
   cat > "$target/START-API.sh" <<EOF
@@ -170,13 +173,13 @@ GIT_BRANCH=$branch
 NODE_VERSION=22.16.0
 PNPM_VERSION=12.3.4
 PRISMA_VERSION=6.19.3
-SCHEMA_COMPATIBILITY=71-74
+SCHEMA_COMPATIBILITY=74-75
 AUTH_SCHEMA=68_PRESERVED
 PIX_SCHEMA=71_PRESERVED
 FIX4=PRESERVED
 PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED=false
 GROUPS_AUTO_ENABLE=false
-MIGRATION_COUNT=74
+MIGRATION_COUNT=75
 WEB_ENTRYPOINT=web/node_modules/next/dist/bin/next_start
 EOF
 
@@ -192,7 +195,7 @@ EOF
     find . -type f ! -name RELEASE-CONTENTS-SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > RELEASE-CONTENTS-SHA256SUMS
   )
   tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$stage_root" \
-    -czf "$output_dir/WHATSAPP-GROUPS1-${profile^^}-${commit:0:12}.tar.gz" "$profile"
+    -czf "$output_dir/${artifact_prefix}-${profile^^}-${commit:0:12}.tar.gz" "$profile"
   find "$target" -depth -delete
 }
 
@@ -207,13 +210,13 @@ GIT_TREE=$tree
 GIT_BRANCH=$branch
 EOF
 tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -C "$stage_root" \
-  -czf "$output_dir/WHATSAPP-GROUPS1-SOURCE-${commit:0:12}.tar.gz" source
-git -C "$repo_root" bundle create "$output_dir/WHATSAPP-GROUPS1-${commit:0:12}.bundle" "refs/heads/$branch"
-cp "$repo_root/docs/project/WHATSAPP-GROUPS1-FINAL-GATE-RUNBOOK.md" "$output_dir/"
+  -czf "$output_dir/${artifact_prefix}-SOURCE-${commit:0:12}.tar.gz" source
+git -C "$repo_root" bundle create "$output_dir/${artifact_prefix}-${commit:0:12}.bundle" "refs/heads/$branch"
+cp "$repo_root/docs/project/WHATSAPP-GROUPS1-CONNECTION-SCOPE1-FINAL-GATE-RUNBOOK.md" "$output_dir/"
 
 validate_runtime() {
   local profile="$1"
-  local archive="$output_dir/WHATSAPP-GROUPS1-${profile^^}-${commit:0:12}.tar.gz"
+  local archive="$output_dir/${artifact_prefix}-${profile^^}-${commit:0:12}.tar.gz"
   local root="$stage_root/validate-$profile"
   mkdir -p "$root"
   tar -xzf "$archive" -C "$root"
@@ -221,7 +224,7 @@ validate_runtime() {
   (cd "$runtime" && sha256sum -c RELEASE-CONTENTS-SHA256SUMS >/dev/null)
   test -z "$(find "$runtime" -type l -print -quit)"
   test -z "$(find "$runtime" -type f \( -name '.env' -o -name '.env.local' -o -name '*.pem' -o -name '*.key' \) -print -quit)"
-  [[ "$(find "$runtime/api/prisma/migrations" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 74 ]]
+  [[ "$(find "$runtime/api/prisma/migrations" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 75 ]]
   (cd "$runtime/api" && node -e "const p=require('@prisma/client'); if(!p.PrismaClient) process.exit(1)")
   (cd "$runtime/api" && ./node_modules/.bin/prisma --version >/dev/null)
   node -e "require('$runtime/api/dist/src/app.module.js')"
@@ -249,29 +252,32 @@ validate_runtime candidate
 validate_runtime contingency
 
 mkdir -p "$stage_root/source-check"
-tar -xzf "$output_dir/WHATSAPP-GROUPS1-SOURCE-${commit:0:12}.tar.gz" -C "$stage_root/source-check"
+tar -xzf "$output_dir/${artifact_prefix}-SOURCE-${commit:0:12}.tar.gz" -C "$stage_root/source-check"
 grep -qx "GIT_COMMIT=$commit" "$stage_root/source-check/source/RELEASE-IDENTITY"
 grep -qx "GIT_TREE=$tree" "$stage_root/source-check/source/RELEASE-IDENTITY"
-git clone -q "$output_dir/WHATSAPP-GROUPS1-${commit:0:12}.bundle" "$stage_root/bundle-check"
+git clone -q "$output_dir/${artifact_prefix}-${commit:0:12}.bundle" "$stage_root/bundle-check"
 git -C "$stage_root/bundle-check" checkout -q "$branch"
 [[ "$(git -C "$stage_root/bundle-check" rev-parse HEAD)" == "$commit" ]]
 [[ "$(git -C "$stage_root/bundle-check" rev-parse HEAD^{tree})" == "$tree" ]]
 [[ -z "$(git -C "$stage_root/bundle-check" status --short)" ]]
 
-cat > "$output_dir/WHATSAPP-GROUPS1-VALIDATION-REPORT.txt" <<EOF
+cat > "$output_dir/${artifact_prefix}-VALIDATION-REPORT.txt" <<EOF
 VERDICT=TRANSFER_READY_LOCAL_ONLY
 GIT_COMMIT=$commit
 GIT_TREE=$tree
 NODE_VERSION=$node_version
 PNPM_VERSION=$pnpm_version
 PRISMA_VERSION=6.19.3
-MIGRATION_COUNT=74
+MIGRATION_COUNT=75
 CANDIDATE_RUNTIME=PASS
 CONTINGENCY_RUNTIME=PASS
 SOURCE_IDENTITY=PASS
 GIT_BUNDLE_IDENTITY=PASS
 PRISMA_CLIENT_CLI_ENGINES=PASS
 NEXT_STANDALONE_LOCAL_OFFLINE=PASS
+SCHEMA_74_75_INSPECTOR=PASS
+PIX_WORKER_FALSE=PASS
+GROUP_FLAGS_FALSE=PASS
 SECRETS_SCAN=PASS
 PUSH_PR_MERGE_DEPLOY_PRODUCTION_KIRAGO=NOT_PERFORMED
 EOF

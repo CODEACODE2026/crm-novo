@@ -213,7 +213,7 @@ export function WhatsAppGroupsView() {
 
   useEffect(() => {
     if (!selected || typeof EventSource === 'undefined') return;
-    const source = createWhatsAppGroupsRealtimeEventSource();
+    const source = createWhatsAppGroupsRealtimeEventSource(connectionId);
     const refresh = () => {
       void listWhatsAppGroupMessages(connectionId, selected.jid).then(setTimeline);
     };

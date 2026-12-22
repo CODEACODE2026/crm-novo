@@ -13,6 +13,8 @@ import { WhatsAppGroupsCleanupService } from './whatsapp-groups-cleanup.service'
 import { WhatsAppGroupMediaCacheService } from './whatsapp-group-media-cache.service';
 import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
 import { WhatsAppGroupAdminService } from './whatsapp-group-admin.service';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
+import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 
 @Module({
   imports: [AuthModule, PrismaModule],
@@ -29,7 +31,9 @@ import { WhatsAppGroupAdminService } from './whatsapp-group-admin.service';
     WhatsAppGroupMediaCacheService,
     WhatsAppGroupSendService,
     WhatsAppGroupAdminService,
+    WhatsAppGroupConnectionScopeService,
+    WhatsAppGroupScopeEventsService,
   ],
-  exports: [WhatsAppGroupMessagesService],
+  exports: [WhatsAppGroupMessagesService, WhatsAppGroupConnectionScopeService],
 })
 export class WhatsAppGroupsModule {}

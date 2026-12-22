@@ -65,6 +65,8 @@ describe('WhatsAppGroupsService', () => {
       } as never,
       { decrypt: vi.fn().mockReturnValue('instance-token') } as never,
       { list, info, identity, avatar } as never,
+      { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );
   });
 
@@ -133,6 +135,8 @@ describe('WhatsAppGroupsService', () => {
     const disabled = new WhatsAppGroupsService(
       { get: () => undefined } as never,
       {} as never,
+      { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
       {} as never,
       {} as never,
     );

@@ -145,7 +145,7 @@ export class WhatsAppGroupSendService {
         where: { id: message.id },
         data: { providerMessageId, sendStatus: 'SENT', sendErrorCode: null },
       });
-      this.emitUpdated(group.id, updated.id, updated.occurredAt);
+      this.emitUpdated(input.connectionId, group.id, updated.id, updated.occurredAt);
       return { message: this.present(updated, groupJid), deduplicated: false, resent: false };
     } catch (error) {
       const uncertain = this.isUncertain(error);
@@ -154,7 +154,7 @@ export class WhatsAppGroupSendService {
         where: { id: message.id },
         data: { sendStatus: uncertain ? 'UNCERTAIN' : 'FAILED', sendErrorCode: code },
       });
-      this.emitUpdated(group.id, updated.id, updated.occurredAt);
+      this.emitUpdated(input.connectionId, group.id, updated.id, updated.occurredAt);
       if (uncertain) {
         throw new ServiceUnavailableException({
           code: 'WHATSAPP_GROUP_SEND_UNCERTAIN',
@@ -516,9 +516,10 @@ export class WhatsAppGroupSendService {
     };
   }
 
-  private emitUpdated(groupId: string, messageId: string, occurredAt: Date) {
+  private emitUpdated(connectionId: string, groupId: string, messageId: string, occurredAt: Date) {
     this.realtime.emit({
       type: 'group.message.updated',
+      connectionId,
       groupId,
       messageId,
       occurredAt: occurredAt.toISOString(),

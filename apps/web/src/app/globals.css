@@ -9084,6 +9084,12 @@ video.conversation-saved-sticker-preview {
   color: var(--info);
 }
 
+.whatsapp-groups-scope-note > button {
+  grid-column: 2;
+  justify-self: start;
+  max-width: 100%;
+}
+
 .whatsapp-actions-row {
   margin-top: 14px;
 }

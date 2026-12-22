@@ -246,6 +246,7 @@ import {
   createWhatsAppConnection,
   disconnectWhatsApp,
   configureWhatsAppWebhook,
+  updateWhatsAppGroupConnectionScope,
   approveWhatsAppPendingContact,
   applyReferralReward,
   cancelRecoveryCampaign,
@@ -14272,7 +14273,7 @@ function WhatsAppView() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [activeModal, setActiveModal] = useState<
-    'webhook' | 'diagnostic' | 'logout-confirm' | null
+    'webhook' | 'diagnostic' | 'logout-confirm' | 'groups-scope' | null
   >(null);
   const [webhookInfo, setWebhookInfo] = useState<unknown>(null);
   const pollerRef = useRef<WhatsAppQrPoller | null>(null);
@@ -14482,6 +14483,37 @@ function WhatsAppView() {
     if (success) setActiveModal(null);
   }
 
+  async function confirmGroupScopeChange() {
+    if (!connection) return;
+    const authorized = !connection.groupsAuthorized;
+    if (!canStartWhatsAppAction(workingRef.current)) return;
+    setWorkingState('groups-scope');
+    setError('');
+    setNotice('');
+    try {
+      await updateWhatsAppGroupConnectionScope(connection.id, {
+        authorized,
+        confirmed: true,
+        requestId: crypto.randomUUID(),
+        expectedVersion: connection.groupsAuthorizationVersion,
+      });
+      const refreshed = await getWhatsAppConnection();
+      setConnection(refreshed);
+      setNotice(
+        authorized
+          ? 'Grupos autorizados para esta conexão.'
+          : 'Grupos desativados. O histórico e as políticas de expiração foram preservados.',
+      );
+      setActiveModal(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Não foi possível alterar a autorização.');
+      const refreshed = await getWhatsAppConnection().catch(() => null);
+      if (refreshed) setConnection(refreshed);
+    } finally {
+      setWorkingState('');
+    }
+  }
+
   async function loadMessagesOnly() {
     const nextMessages = await listWhatsAppMessages();
     setMessages(nextMessages);
@@ -14651,6 +14683,22 @@ function WhatsAppView() {
                   O WhatsApp é utilizado para o envio de cobranças, lembretes e comunicações
                   automáticas do sistema.
                 </span>
+              </div>
+
+              <div className="whatsapp-operational-note whatsapp-groups-scope-note">
+                <ShieldCheck aria-hidden="true" size={16} />
+                <span>
+                  Grupos nesta conexão: <strong>{connection.groupsAuthorized ? 'Autorizados' : 'Bloqueados'}</strong>.
+                  As flags globais continuam sendo o limite superior.
+                </span>
+                <Button
+                  size="sm"
+                  variant={connection.groupsAuthorized ? 'secondary' : 'primary'}
+                  disabled={hasWorkingAction}
+                  onClick={() => setActiveModal('groups-scope')}
+                >
+                  {connection.groupsAuthorized ? 'Desativar grupos' : 'Autorizar grupos'}
+                </Button>
               </div>
 
               <div className="button-row wrap whatsapp-actions-row">
@@ -14960,6 +15008,39 @@ function WhatsAppView() {
                 onClick={() => void confirmLogout()}
               >
                 {working === 'logout' ? 'Deslogando...' : 'Deslogar WhatsApp'}
+              </button>
+            </div>
+          </section>
+        </div>
+      ) : null}
+
+      {activeModal === 'groups-scope' && connection ? (
+        <div className="modal-backdrop" role="presentation">
+          <section className="modal" aria-labelledby="whatsapp-groups-scope-title">
+            <header className="modal-header">
+              <h2 id="whatsapp-groups-scope-title">
+                {connection.groupsAuthorized ? 'Desativar grupos' : 'Autorizar grupos'}
+              </h2>
+              <button className="icon-button" type="button" onClick={() => setActiveModal(null)}>
+                <X aria-hidden="true" size={17} />
+              </button>
+            </header>
+            <p>
+              {connection.groupsAuthorized
+                ? 'A conexão deixará de listar, receber, transmitir, enviar ou administrar grupos. O histórico persistido e suas políticas de expiração não serão apagados.'
+                : 'A conexão poderá processar grupos somente nas capacidades também habilitadas pelas flags globais.'}
+            </p>
+            <div className="button-row">
+              <button className="secondary-button" type="button" onClick={() => setActiveModal(null)}>
+                Cancelar
+              </button>
+              <button
+                className="primary-button"
+                disabled={working === 'groups-scope'}
+                type="button"
+                onClick={() => void confirmGroupScopeChange()}
+              >
+                {working === 'groups-scope' ? 'Salvando...' : 'Confirmar alteração'}
               </button>
             </div>
           </section>

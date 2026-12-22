@@ -3,6 +3,8 @@ import {
   Inject,
   Injectable,
   NotFoundException,
+  OnModuleDestroy,
+  OnModuleInit,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
@@ -12,6 +14,8 @@ import { TokenEncryptionService } from '../whatsapp/security/token-encryption.se
 import type { KiragoGroup, KiragoGroupIdentityData } from './kirago-groups.contracts';
 import { KiragoGroupsClient } from './kirago-groups.client';
 import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
+import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 
 export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' | 'UNKNOWN';
 
@@ -45,15 +49,30 @@ export type WhatsAppGroupView = {
 type CacheEntry = { expiresAt: number; groups: WhatsAppGroupView[] };
 
 @Injectable()
-export class WhatsAppGroupsService {
+export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
   private readonly cache = new Map<string, CacheEntry>();
+  private unsubscribeScope: (() => void) | null = null;
 
   constructor(
     @Inject(ConfigService) private readonly config: ConfigService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(TokenEncryptionService) private readonly encryption: TokenEncryptionService,
     @Inject(KiragoGroupsClient) private readonly kirago: KiragoGroupsClient,
+    @Inject(WhatsAppGroupConnectionScopeService)
+    private readonly connectionScope: WhatsAppGroupConnectionScopeService,
+    @Inject(WhatsAppGroupScopeEventsService)
+    private readonly scopeEvents: WhatsAppGroupScopeEventsService,
   ) {}
+
+  onModuleInit() {
+    this.unsubscribeScope = this.scopeEvents.subscribe((event) => {
+      if (!event.authorized) this.cache.delete(event.connectionId);
+    });
+  }
+
+  onModuleDestroy() {
+    this.unsubscribeScope?.();
+  }
 
   capabilities() {
     const text = this.flag('WHATSAPP_GROUPS_SEND_TEXT_ENABLED');
@@ -103,6 +122,7 @@ export class WhatsAppGroupsService {
 
   async authorizeConnection(connectionId: string) {
     this.assertEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     const connection = await this.connection(connectionId);
     return {
       instanceToken: this.encryption.decrypt(connection.providerTokenEncrypted),
@@ -120,6 +140,7 @@ export class WhatsAppGroupsService {
 
   private async groupAuthorization(connectionId: string, groupJid: string) {
     this.assertEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     this.assertGroupJid(groupJid);
     const connection = await this.connection(connectionId);
     const instanceToken = this.encryption.decrypt(connection.providerTokenEncrypted);
@@ -154,6 +175,7 @@ export class WhatsAppGroupsService {
         status: WhatsAppConnectionStatus.CONNECTED,
         connected: true,
         loggedIn: true,
+        groupsAuthorized: true,
       },
       select: { id: true, name: true, phone: true },
       orderBy: { name: 'asc' },
@@ -168,6 +190,7 @@ export class WhatsAppGroupsService {
     refresh?: boolean;
   }) {
     this.assertEnabled();
+    await this.connectionScope.assertAuthorized(input.connectionId);
     const groups = await this.groupsForConnection(input.connectionId, Boolean(input.refresh));
     const search = input.search?.trim().toLocaleLowerCase('pt-BR');
     const role = input.role ?? WhatsAppGroupRoleFilter.ALL;
@@ -189,6 +212,7 @@ export class WhatsAppGroupsService {
 
   async detail(connectionId: string, groupJid: string, refresh = false) {
     this.assertEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     this.assertGroupJid(groupJid);
     const cached = !refresh
       ? this.getCached(connectionId)?.find((group) => group.jid === groupJid)
@@ -221,6 +245,7 @@ export class WhatsAppGroupsService {
   }
 
   private async groupsForConnection(connectionId: string, refresh: boolean) {
+    await this.connectionScope.assertAuthorized(connectionId);
     if (!refresh) {
       const cached = this.getCached(connectionId);
       if (cached) return cached;

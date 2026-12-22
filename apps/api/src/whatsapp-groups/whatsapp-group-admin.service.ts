@@ -185,6 +185,7 @@ export class WhatsAppGroupAdminService {
   }
 
   async operation(connectionId: string, operationId: string) {
+    await this.groups.authorizeConnection(connectionId);
     const result = await this.prisma.whatsAppGroupAdminOperation.findFirst({
       where: { id: operationId, whatsAppConnectionId: connectionId },
     });
@@ -193,6 +194,7 @@ export class WhatsAppGroupAdminService {
   }
 
   async reconcile(connectionId: string, operationId: string) {
+    await this.groups.authorizeConnection(connectionId);
     const operation = await this.prisma.whatsAppGroupAdminOperation.findFirst({
       where: { id: operationId, whatsAppConnectionId: connectionId },
     });

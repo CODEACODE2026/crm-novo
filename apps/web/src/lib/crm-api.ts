@@ -890,6 +890,9 @@ export interface WhatsAppConnection {
   connected: boolean;
   loggedIn: boolean;
   webhookConfigured: boolean;
+  groupsAuthorized: boolean;
+  groupsAuthorizationVersion: number;
+  groupsAuthorizedAt: string | null;
   lastStatusAt: string | null;
   connectedAt: string | null;
   createdAt: string;
@@ -3620,6 +3623,22 @@ export function configureWhatsAppWebhook() {
   return apiFetch<WhatsAppConnection>('/whatsapp/connection/webhook', { method: 'POST' });
 }
 
+export function updateWhatsAppGroupConnectionScope(
+  connectionId: string,
+  payload: { authorized: boolean; confirmed: true; requestId: string; expectedVersion: number },
+) {
+  return apiFetch<{
+    connectionId: string;
+    groupsAuthorized: boolean;
+    groupsAuthorizationVersion: number;
+    changed: boolean;
+    replayed: boolean;
+  }>(`/whatsapp-groups/connections/${connectionId}/scope`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  });
+}
+
 export function sendWhatsAppMessage(payload: {
   clientId: string;
   body: string;
@@ -4480,8 +4499,11 @@ export function getWhatsAppGroupMediaUrl(
   );
 }
 
-export function createWhatsAppGroupsRealtimeEventSource() {
-  return new EventSource(buildApiUrl('/whatsapp-groups/events'), { withCredentials: true });
+export function createWhatsAppGroupsRealtimeEventSource(connectionId: string) {
+  const params = new URLSearchParams({ connectionId });
+  return new EventSource(buildApiUrl(`/whatsapp-groups/events?${params}`), {
+    withCredentials: true,
+  });
 }
 
 export function listWhatsAppPendingContacts(

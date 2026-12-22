@@ -4,6 +4,7 @@ import {
   Get,
   Inject,
   Param,
+  ParseUUIDPipe,
   Patch,
   Post,
   Query,
@@ -37,6 +38,8 @@ import {
   UpdateWhatsAppGroupPhotoDto,
   WhatsAppGroupAdminOperationConnectionDto,
 } from './dto/whatsapp-group-admin.dto';
+import { UpdateWhatsAppGroupConnectionScopeDto } from './dto/update-whatsapp-group-connection-scope.dto';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
 
 type AuthenticatedRequest = Request & { user: AuthenticatedUser };
 
@@ -49,6 +52,8 @@ export class WhatsAppGroupsController {
     @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
     @Inject(WhatsAppGroupSendService) private readonly sendService: WhatsAppGroupSendService,
     @Inject(WhatsAppGroupAdminService) private readonly adminService: WhatsAppGroupAdminService,
+    @Inject(WhatsAppGroupConnectionScopeService)
+    private readonly connectionScope: WhatsAppGroupConnectionScopeService,
   ) {}
 
   @Get('capabilities')
@@ -61,14 +66,27 @@ export class WhatsAppGroupsController {
     return this.service.connections();
   }
 
+  @Patch('connections/:connectionId/scope')
+  updateConnectionScope(
+    @Param('connectionId', new ParseUUIDPipe()) connectionId: string,
+    @Body() dto: UpdateWhatsAppGroupConnectionScopeDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.connectionScope.update(connectionId, dto, request.user.id);
+  }
+
   @Get()
   list(@Query() query: ListWhatsAppGroupsDto) {
     return this.service.list(query);
   }
 
   @Get('events')
-  events(@Req() request: AuthenticatedRequest, @Res() response: Response) {
-    this.realtime.subscribe(request, response, request.user);
+  async events(
+    @Query() query: WhatsAppGroupAdminOperationConnectionDto,
+    @Req() request: AuthenticatedRequest,
+    @Res() response: Response,
+  ) {
+    await this.realtime.subscribe(request, response, request.user, query.connectionId);
   }
 
   @Post('admin/groups')

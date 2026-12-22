@@ -41,11 +41,13 @@ describe('WhatsAppGroupMessagesService', () => {
       } as never,
       {
         whatsAppConnection: {
-          findFirst: vi.fn().mockResolvedValue({ id: '11111111-1111-4111-8111-111111111111' }),
+          findMany: vi.fn().mockResolvedValue([{ id: '11111111-1111-4111-8111-111111111111' }]),
         },
       } as never,
       { emit: (event: unknown) => emitted.push(event) } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );
     expect(await service.receive(message())).toMatchObject({
       processed: true,
@@ -75,17 +77,64 @@ describe('WhatsAppGroupMessagesService', () => {
   });
 
   it('fails closed before any lookup when group reception is disabled', async () => {
-    const findFirst = vi.fn();
+    const findMany = vi.fn();
     const service = new WhatsAppGroupMessagesService(
       { get: () => 'false' } as never,
-      { whatsAppConnection: { findFirst } } as never,
+      { whatsAppConnection: { findMany } } as never,
       { emit: vi.fn() } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );
     await expect(service.receive(message())).resolves.toMatchObject({
       processed: false,
       reason: 'group_reception_disabled',
     });
-    expect(findFirst).not.toHaveBeenCalled();
+    expect(findMany).not.toHaveBeenCalled();
+  });
+
+  it('does not persist, cache or emit for an unauthorized resolved connection', async () => {
+    const emit = vi.fn();
+    const rememberReference = vi.fn();
+    const service = new WhatsAppGroupMessagesService(
+      { get: () => 'true' } as never,
+      {
+        whatsAppConnection: {
+          findMany: vi.fn().mockResolvedValue([{ id: '11111111-1111-4111-8111-111111111111' }]),
+        },
+        $transaction: vi.fn(),
+      } as never,
+      { emit } as never,
+      { rememberReference, available: vi.fn(), purgeConnection: vi.fn() } as never,
+      { isAuthorized: vi.fn().mockResolvedValue(false), assertAuthorized: vi.fn() } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+    );
+    await expect(service.receive(message())).resolves.toEqual({
+      processed: false,
+      reason: 'group_connection_not_authorized',
+    });
+    expect(emit).not.toHaveBeenCalled();
+    expect(rememberReference).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when provider identity matches more than one stored connection', async () => {
+    const isAuthorized = vi.fn();
+    const service = new WhatsAppGroupMessagesService(
+      { get: () => 'true' } as never,
+      {
+        whatsAppConnection: {
+          findMany: vi.fn().mockResolvedValue([{ id: 'old' }, { id: 'replacement' }]),
+        },
+      } as never,
+      { emit: vi.fn() } as never,
+      { rememberReference: vi.fn(), available: vi.fn(), purgeConnection: vi.fn() } as never,
+      { isAuthorized, assertAuthorized: vi.fn() } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+    );
+    await expect(service.receive(message())).resolves.toEqual({
+      processed: false,
+      reason: 'connection_not_found',
+    });
+    expect(isAuthorized).not.toHaveBeenCalled();
   });
 });

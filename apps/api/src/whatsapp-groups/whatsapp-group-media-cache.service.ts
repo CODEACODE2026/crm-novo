@@ -105,6 +105,15 @@ export class WhatsAppGroupMediaCacheService {
     );
   }
 
+  purgeConnection(connectionId: string) {
+    for (const [key, entry] of this.references) {
+      if (entry.connectionId === connectionId) this.references.delete(key);
+    }
+    for (const [key, entry] of this.binaries) {
+      if (entry.connectionId === connectionId) this.deleteBinary(key, entry);
+    }
+  }
+
   private validReference(payload: NormalizedMediaDownloadMetadata) {
     if (!payload.Url || !payload.MediaKey || !payload.Mimetype || !payload.FileSHA256) return false;
     if (!Number.isSafeInteger(payload.FileLength) || payload.FileLength <= 0) return false;

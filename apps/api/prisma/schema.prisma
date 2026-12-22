@@ -668,6 +668,10 @@ model WhatsAppConnection {
   connected              Boolean                                    @default(false)
   loggedIn               Boolean                                    @default(false)
   webhookConfigured      Boolean                                    @default(false)
+  groupsAuthorized       Boolean                                    @default(false)
+  groupsAuthorizationVersion Int                                    @default(0)
+  groupsAuthorizedAt     DateTime?
+  groupsAuthorizedByUserId String?                                  @db.Uuid
   lastStatusAt           DateTime?
   connectedAt            DateTime?
   createdAt              DateTime                                   @default(now())
@@ -687,12 +691,33 @@ model WhatsAppConnection {
   groups                 WhatsAppGroup[]
   groupMessages          WhatsAppGroupMessage[]
   groupAdminOperations   WhatsAppGroupAdminOperation[]
+  groupScopeAudits       WhatsAppGroupConnectionScopeAudit[]
 
   @@index([provider])
   @@index([providerInstanceName])
   @@index([status])
   @@index([createdAt])
   @@map("whatsapp_connections")
+}
+
+model WhatsAppGroupConnectionScopeAudit {
+  id                     String             @id @default(uuid()) @db.Uuid
+  whatsAppConnectionId   String             @db.Uuid
+  actorUserId            String?            @db.Uuid
+  requestId              String             @db.Uuid
+  action                 String             @db.VarChar(16)
+  previousAuthorized     Boolean
+  nextAuthorized         Boolean
+  previousVersion        Int
+  nextVersion            Int
+  connectionIdentityHash String             @db.Char(64)
+  createdAt              DateTime           @default(now())
+  connection             WhatsAppConnection @relation(fields: [whatsAppConnectionId], references: [id], onDelete: Restrict)
+
+  @@unique([whatsAppConnectionId, requestId])
+  @@index([whatsAppConnectionId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@map("whatsapp_group_connection_scope_audits")
 }
 
 model WhatsAppGroup {

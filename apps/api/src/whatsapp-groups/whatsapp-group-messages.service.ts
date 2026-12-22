@@ -1,4 +1,4 @@
-import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { createHash, randomUUID } from 'node:crypto';
 import {
@@ -11,6 +11,8 @@ import { PrismaService } from '../common/prisma/prisma.service';
 import type { NormalizedWhatsAppMessage } from '../whatsapp/kirago/kirago-webhook-normalizer';
 import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.service';
 import { WhatsAppGroupMediaCacheService } from './whatsapp-group-media-cache.service';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
+import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 
 type MemoryMessage = ReturnType<WhatsAppGroupMessagesService['memoryView']>;
 type Cursor = { occurredAt: string; id: string };
@@ -18,9 +20,10 @@ const memoryLimitPerGroup = 200;
 const memoryGroupLimit = 20;
 
 @Injectable()
-export class WhatsAppGroupMessagesService {
+export class WhatsAppGroupMessagesService implements OnModuleInit, OnModuleDestroy {
   private readonly memory = new Map<string, MemoryMessage[]>();
   private readonly memoryDedupe = new Map<string, Set<string>>();
+  private unsubscribeScope: (() => void) | null = null;
 
   constructor(
     @Inject(ConfigService) private readonly config: ConfigService,
@@ -28,7 +31,21 @@ export class WhatsAppGroupMessagesService {
     @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
     @Inject(WhatsAppGroupMediaCacheService)
     private readonly mediaCache: WhatsAppGroupMediaCacheService,
+    @Inject(WhatsAppGroupConnectionScopeService)
+    private readonly connectionScope: WhatsAppGroupConnectionScopeService,
+    @Inject(WhatsAppGroupScopeEventsService)
+    private readonly scopeEvents: WhatsAppGroupScopeEventsService,
   ) {}
+
+  onModuleInit() {
+    this.unsubscribeScope = this.scopeEvents.subscribe((event) => {
+      if (!event.authorized) this.purgeConnectionMemory(event.connectionId);
+    });
+  }
+
+  onModuleDestroy() {
+    this.unsubscribeScope?.();
+  }
 
   async receive(normalized: NormalizedWhatsAppMessage) {
     if (!this.receiveEnabled()) return { processed: false, reason: 'group_reception_disabled' };
@@ -38,6 +55,8 @@ export class WhatsAppGroupMessagesService {
       return { processed: false, reason: 'unsupported_group_message' };
     const connection = await this.findConnection(normalized);
     if (!connection) return { processed: false, reason: 'connection_not_found' };
+    if (!(await this.connectionScope.isAuthorized(connection.id)))
+      return { processed: false, reason: 'group_connection_not_authorized' };
     const occurredAt = normalized.messageTimestamp ?? normalized.receivedAt;
     const identity = this.eventIdentity(connection.id, normalized, occurredAt);
     const key = this.key(connection.id, normalized.groupJid);
@@ -57,6 +76,7 @@ export class WhatsAppGroupMessagesService {
       this.realtime.emit({
         type: 'group.message.created',
         groupId: key,
+        connectionId: connection.id,
         messageId: message.id,
         direction: message.direction,
         occurredAt: occurredAt.toISOString(),
@@ -185,6 +205,7 @@ export class WhatsAppGroupMessagesService {
       this.realtime.emit({
         type: 'group.message.created',
         groupId: result.group.id,
+        connectionId: connection.id,
         messageId: message.id,
         direction: message.direction,
         occurredAt: occurredAt.toISOString(),
@@ -204,6 +225,7 @@ export class WhatsAppGroupMessagesService {
       this.realtime.emit({
         type: 'group.message.created',
         groupId: result.group.id,
+        connectionId: connection.id,
         messageId: result.message.id,
         direction: result.message.direction,
         occurredAt: occurredAt.toISOString(),
@@ -219,6 +241,7 @@ export class WhatsAppGroupMessagesService {
     userId: string,
   ) {
     this.assertReadEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     const key = this.key(connectionId, groupJid);
     if (!this.persistenceEnabled()) return this.memoryPage(key, cursorValue, limit);
     const group = await this.prisma.whatsAppGroup.findUnique({
@@ -292,6 +315,7 @@ export class WhatsAppGroupMessagesService {
     mediaRetentionEnabled?: boolean,
   ) {
     this.assertReadEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     if (!this.persistenceEnabled())
       throw new BadRequestException('Persistencia de grupos desabilitada.');
     if (mediaRetentionEnabled)
@@ -309,6 +333,7 @@ export class WhatsAppGroupMessagesService {
     this.realtime.emit({
       type: 'group.retention.updated',
       groupId: group.id,
+      connectionId,
       occurredAt: new Date().toISOString(),
     });
     return {
@@ -320,6 +345,7 @@ export class WhatsAppGroupMessagesService {
 
   async markRead(connectionId: string, groupJid: string, userId: string, messageId?: string) {
     this.assertReadEnabled();
+    await this.connectionScope.assertAuthorized(connectionId);
     if (!this.persistenceEnabled()) return { updated: false, reason: 'persistence_disabled' };
     const group = await this.prisma.whatsAppGroup.findUnique({
       where: { whatsAppConnectionId_jid: { whatsAppConnectionId: connectionId, jid: groupJid } },
@@ -338,6 +364,7 @@ export class WhatsAppGroupMessagesService {
     this.realtime.emit({
       type: 'group.read.updated',
       groupId: group.id,
+      connectionId,
       occurredAt: state.lastReadAt.toISOString(),
     });
     return { updated: true, lastReadAt: state.lastReadAt };
@@ -520,20 +547,19 @@ export class WhatsAppGroupMessagesService {
     return true;
   }
   private async findConnection(n: NormalizedWhatsAppMessage) {
-    return n.providerUserId
-      ? this.prisma.whatsAppConnection.findFirst({
-          where: { provider: 'KIRAGO', providerUserId: n.providerUserId },
-          orderBy: { createdAt: 'asc' },
-        })
-      : n.instanceName
-        ? this.prisma.whatsAppConnection.findFirst({
-            where: {
-              provider: 'KIRAGO',
-              OR: [{ providerInstanceName: n.instanceName }, { name: n.instanceName }],
-            },
-            orderBy: { createdAt: 'asc' },
-          })
-        : null;
+    if (!n.providerUserId && !n.instanceName) return null;
+    const matches = await this.prisma.whatsAppConnection.findMany({
+      where: {
+        provider: 'KIRAGO',
+        ...(n.providerUserId ? { providerUserId: n.providerUserId } : {}),
+        ...(n.instanceName
+          ? { OR: [{ providerInstanceName: n.instanceName }, { name: n.instanceName }] }
+          : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 2,
+    });
+    return matches.length === 1 ? matches[0] : null;
   }
   private expiresAt(policy: WhatsAppGroupRetentionPolicy, at: Date, ephemeral: Date | null) {
     const durations: Partial<Record<WhatsAppGroupRetentionPolicy, number>> = {
@@ -587,6 +613,13 @@ export class WhatsAppGroupMessagesService {
   }
   private key(connectionId: string, jid: string) {
     return `${connectionId}:${jid}`;
+  }
+  private purgeConnectionMemory(connectionId: string) {
+    const prefix = `${connectionId}:`;
+    for (const key of this.memory.keys()) if (key.startsWith(prefix)) this.memory.delete(key);
+    for (const key of this.memoryDedupe.keys())
+      if (key.startsWith(prefix)) this.memoryDedupe.delete(key);
+    this.mediaCache.purgeConnection(connectionId);
   }
   private receiveEnabled() {
     return this.config.get<string>('WHATSAPP_GROUPS_RECEIVE_ENABLED') === 'true';

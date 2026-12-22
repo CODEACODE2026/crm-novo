@@ -24,6 +24,7 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
         status: 'CONNECTED',
         connected: true,
         loggedIn: true,
+        groupsAuthorized: true,
       },
     });
     service = new WhatsAppGroupMessagesService(
@@ -40,7 +41,9 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
       } as never,
       prisma as never,
       { emit: vi.fn() } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false) } as never,
+      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
+      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );
   });
 

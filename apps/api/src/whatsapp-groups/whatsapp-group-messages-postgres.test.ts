@@ -41,7 +41,11 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
       } as never,
       prisma as never,
       { emit: vi.fn() } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      {
+        rememberReference: vi.fn(),
+        available: vi.fn().mockReturnValue(false),
+        purgeConnection: vi.fn(),
+      } as never,
       { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );

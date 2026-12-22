@@ -58,10 +58,14 @@ describePg('WhatsApp group connection scope on disposable PostgreSQL', () => {
     ]);
     expect(attempts.filter((attempt) => attempt.status === 'fulfilled')).toHaveLength(1);
     expect(attempts.filter((attempt) => attempt.status === 'rejected')).toHaveLength(1);
-    const stored = await prisma.whatsAppConnection.findUniqueOrThrow({ where: { id: connectionId } });
+    const stored = await prisma.whatsAppConnection.findUniqueOrThrow({
+      where: { id: connectionId },
+    });
     expect(stored).toMatchObject({ groupsAuthorized: true, groupsAuthorizationVersion: 1 });
     await expect(
-      prisma.whatsAppGroupConnectionScopeAudit.count({ where: { whatsAppConnectionId: connectionId } }),
+      prisma.whatsAppGroupConnectionScopeAudit.count({
+        where: { whatsAppConnectionId: connectionId },
+      }),
     ).resolves.toBe(1);
   });
 
@@ -83,7 +87,9 @@ describePg('WhatsApp group connection scope on disposable PostgreSQL', () => {
       { authorized: false, requestId: randomUUID(), expectedVersion: 1 },
       actorUserId,
     );
-    await expect(prisma.whatsAppGroup.count({ where: { whatsAppConnectionId: connectionId } })).resolves.toBe(1);
+    await expect(
+      prisma.whatsAppGroup.count({ where: { whatsAppConnectionId: connectionId } }),
+    ).resolves.toBe(1);
     const replacement = await prisma.whatsAppConnection.create({
       data: {
         name: `${prefix}-replacement`,

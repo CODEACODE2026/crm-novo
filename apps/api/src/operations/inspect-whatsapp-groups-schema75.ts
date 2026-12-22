@@ -36,7 +36,9 @@ async function main() {
   const expected = Object.fromEntries(
     MIGRATIONS.map((name) => [
       name,
-      createHash('sha256').update(readFileSync(migrationPath(name))).digest('hex'),
+      createHash('sha256')
+        .update(readFileSync(migrationPath(name)))
+        .digest('hex'),
     ]),
   );
   const prisma = new PrismaClient();

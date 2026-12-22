@@ -26,8 +26,8 @@ describe('WhatsApp groups revocable SSE', () => {
       {
         subscribe: vi.fn(
           (listener: (event: { connectionId: string; authorized: boolean }) => void) => {
-          scopeListener = listener;
-          return () => undefined;
+            scopeListener = listener;
+            return () => undefined;
           },
         ),
       } as never,
@@ -72,8 +72,18 @@ describe('WhatsApp groups revocable SSE', () => {
       sessionFamilyId: 'family-1',
       authVersion: 1,
     };
-    await service.subscribe(connectionA.request as never, connectionA.response as never, user, 'connection-a');
-    await service.subscribe(connectionB.request as never, connectionB.response as never, user, 'connection-b');
+    await service.subscribe(
+      connectionA.request as never,
+      connectionA.response as never,
+      user,
+      'connection-a',
+    );
+    await service.subscribe(
+      connectionB.request as never,
+      connectionB.response as never,
+      user,
+      'connection-b',
+    );
     service.emit({
       type: 'group.message.created',
       connectionId: 'connection-a',
@@ -88,7 +98,6 @@ describe('WhatsApp groups revocable SSE', () => {
     expect(connectionB.response.write).toHaveBeenCalledTimes(1);
     service.onModuleDestroy();
   });
-
 
   it('disconnects only the revoked family and keeps another family isolated', async () => {
     let listener: ((event: AuthSessionRevocationEvent) => void) | undefined;
@@ -107,31 +116,48 @@ describe('WhatsApp groups revocable SSE', () => {
     service.onModuleInit();
     const first = transport();
     const second = transport();
-    await service.subscribe(first.request as never, first.response as never, {
-      id: 'user-1',
-      name: 'Admin',
-      email: 'admin@example.test',
-      role: 'ADMIN',
-      sessionId: 'session-1',
-      sessionFamilyId: 'family-1',
-      authVersion: 1,
-    }, 'connection-1');
-    await service.subscribe(second.request as never, second.response as never, {
-      id: 'user-1',
-      name: 'Admin',
-      email: 'admin@example.test',
-      role: 'ADMIN',
-      sessionId: 'session-2',
-      sessionFamilyId: 'family-2',
-      authVersion: 1,
-    }, 'connection-1');
+    await service.subscribe(
+      first.request as never,
+      first.response as never,
+      {
+        id: 'user-1',
+        name: 'Admin',
+        email: 'admin@example.test',
+        role: 'ADMIN',
+        sessionId: 'session-1',
+        sessionFamilyId: 'family-1',
+        authVersion: 1,
+      },
+      'connection-1',
+    );
+    await service.subscribe(
+      second.request as never,
+      second.response as never,
+      {
+        id: 'user-1',
+        name: 'Admin',
+        email: 'admin@example.test',
+        role: 'ADMIN',
+        sessionId: 'session-2',
+        sessionFamilyId: 'family-2',
+        authVersion: 1,
+      },
+      'connection-1',
+    );
 
     listener?.({ scope: 'family', familyId: 'family-1', userId: 'user-1' });
-    service.emit({ type: 'group.read.updated', connectionId: 'connection-1', groupId: 'group-1', occurredAt: '2026-12-22' });
+    service.emit({
+      type: 'group.read.updated',
+      connectionId: 'connection-1',
+      groupId: 'group-1',
+      occurredAt: '2026-12-22',
+    });
 
-    await vi.waitFor(() => expect(second.response.write).toHaveBeenCalledWith(
-      expect.stringContaining('group.read.updated'),
-    ));
+    await vi.waitFor(() =>
+      expect(second.response.write).toHaveBeenCalledWith(
+        expect.stringContaining('group.read.updated'),
+      ),
+    );
 
     expect(first.response.end).toHaveBeenCalledOnce();
     expect(second.response.end).not.toHaveBeenCalled();
@@ -158,20 +184,37 @@ describe('WhatsApp groups revocable SSE', () => {
       sessionFamilyId: 'family-old',
       authVersion: 1,
     };
-    await service.subscribe(oldConnection.request as never, oldConnection.response as never, user, 'connection-1');
+    await service.subscribe(
+      oldConnection.request as never,
+      oldConnection.response as never,
+      user,
+      'connection-1',
+    );
     listener?.({ scope: 'user', userId: 'user-1' });
 
     const reconnected = transport();
-    await service.subscribe(reconnected.request as never, reconnected.response as never, {
-      ...user,
-      sessionId: 'session-new',
-      sessionFamilyId: 'family-new',
-    }, 'connection-1');
-    service.emit({ type: 'group.message.created', connectionId: 'connection-1', groupId: 'group-1', occurredAt: '2026-12-22' });
+    await service.subscribe(
+      reconnected.request as never,
+      reconnected.response as never,
+      {
+        ...user,
+        sessionId: 'session-new',
+        sessionFamilyId: 'family-new',
+      },
+      'connection-1',
+    );
+    service.emit({
+      type: 'group.message.created',
+      connectionId: 'connection-1',
+      groupId: 'group-1',
+      occurredAt: '2026-12-22',
+    });
 
-    await vi.waitFor(() => expect(reconnected.response.write).toHaveBeenCalledWith(
-      expect.stringContaining('group.message.created'),
-    ));
+    await vi.waitFor(() =>
+      expect(reconnected.response.write).toHaveBeenCalledWith(
+        expect.stringContaining('group.message.created'),
+      ),
+    );
 
     expect(oldConnection.response.end).toHaveBeenCalledOnce();
     expect(oldConnection.response.write).toHaveBeenCalledTimes(1);

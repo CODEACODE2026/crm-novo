@@ -45,7 +45,11 @@ describe('WhatsAppGroupMessagesService', () => {
         },
       } as never,
       { emit: (event: unknown) => emitted.push(event) } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      {
+        rememberReference: vi.fn(),
+        available: vi.fn().mockReturnValue(false),
+        purgeConnection: vi.fn(),
+      } as never,
       { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );
@@ -82,7 +86,11 @@ describe('WhatsAppGroupMessagesService', () => {
       { get: () => 'false' } as never,
       { whatsAppConnection: { findMany } } as never,
       { emit: vi.fn() } as never,
-      { rememberReference: vi.fn(), available: vi.fn().mockReturnValue(false), purgeConnection: vi.fn() } as never,
+      {
+        rememberReference: vi.fn(),
+        available: vi.fn().mockReturnValue(false),
+        purgeConnection: vi.fn(),
+      } as never,
       { isAuthorized: vi.fn().mockResolvedValue(true), assertAuthorized: vi.fn() } as never,
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
     );

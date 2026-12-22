@@ -14688,8 +14688,9 @@ function WhatsAppView() {
               <div className="whatsapp-operational-note whatsapp-groups-scope-note">
                 <ShieldCheck aria-hidden="true" size={16} />
                 <span>
-                  Grupos nesta conexão: <strong>{connection.groupsAuthorized ? 'Autorizados' : 'Bloqueados'}</strong>.
-                  As flags globais continuam sendo o limite superior.
+                  Grupos nesta conexão:{' '}
+                  <strong>{connection.groupsAuthorized ? 'Autorizados' : 'Bloqueados'}</strong>. As
+                  flags globais continuam sendo o limite superior.
                 </span>
                 <Button
                   size="sm"
@@ -15031,7 +15032,11 @@ function WhatsAppView() {
                 : 'A conexão poderá processar grupos somente nas capacidades também habilitadas pelas flags globais.'}
             </p>
             <div className="button-row">
-              <button className="secondary-button" type="button" onClick={() => setActiveModal(null)}>
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => setActiveModal(null)}
+              >
                 Cancelar
               </button>
               <button

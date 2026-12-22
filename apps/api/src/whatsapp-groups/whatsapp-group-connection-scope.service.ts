@@ -1,4 +1,10 @@
-import { ConflictException, ForbiddenException, Inject, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  ConflictException,
+  ForbiddenException,
+  Inject,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
@@ -33,7 +39,10 @@ export class WhatsAppGroupConnectionScopeService {
     const result = await this.prisma.$transaction(async (tx) => {
       const priorAudit = await tx.whatsAppGroupConnectionScopeAudit.findUnique({
         where: {
-          whatsAppConnectionId_requestId: { whatsAppConnectionId: connectionId, requestId: input.requestId },
+          whatsAppConnectionId_requestId: {
+            whatsAppConnectionId: connectionId,
+            requestId: input.requestId,
+          },
         },
       });
       if (priorAudit) {
@@ -52,7 +61,9 @@ export class WhatsAppGroupConnectionScopeService {
       const connection = await tx.whatsAppConnection.findUnique({ where: { id: connectionId } });
       if (!connection) throw new NotFoundException('Conexao WhatsApp nao encontrada.');
       if (connection.groupsAuthorizationVersion !== input.expectedVersion) {
-        throw new ConflictException('Autorizacao alterada por outra operacao; recarregue a conexao.');
+        throw new ConflictException(
+          'Autorizacao alterada por outra operacao; recarregue a conexao.',
+        );
       }
       if (connection.groupsAuthorized === input.authorized) {
         return {
@@ -79,7 +90,9 @@ export class WhatsAppGroupConnectionScopeService {
         },
       });
       if (updated.count !== 1) {
-        throw new ConflictException('Autorizacao alterada por outra operacao; recarregue a conexao.');
+        throw new ConflictException(
+          'Autorizacao alterada por outra operacao; recarregue a conexao.',
+        );
       }
       await tx.whatsAppGroupConnectionScopeAudit.create({
         data: {
@@ -114,7 +127,14 @@ export class WhatsAppGroupConnectionScopeService {
     providerInstanceName: string | null;
   }) {
     return createHash('sha256')
-      .update([connection.id, connection.provider, connection.providerUserId ?? '', connection.providerInstanceName ?? ''].join('\u001f'))
+      .update(
+        [
+          connection.id,
+          connection.provider,
+          connection.providerUserId ?? '',
+          connection.providerInstanceName ?? '',
+        ].join('\u001f'),
+      )
       .digest('hex');
   }
 }

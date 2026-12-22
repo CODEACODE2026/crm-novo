@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
@@ -143,6 +144,19 @@ describe('WhatsAppGroupAdminService', () => {
         actorUserId,
       ),
     ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('blocks administration after scope revocation before ledger or provider effects', async () => {
+    const { service, prisma, groups, kirago } = fixture();
+    groups.authorizeAdministration.mockRejectedValueOnce(
+      new ForbiddenException('Grupos nao autorizados para esta conexao.'),
+    );
+
+    await expect(
+      service.name(groupJid, { connectionId, requestId, name: 'Bloqueado' }, actorUserId),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.whatsAppGroupAdminOperation.create).not.toHaveBeenCalled();
+    expect(kirago.updateName).not.toHaveBeenCalled();
   });
 
   it('marks timeouts uncertain and never dispatches the same request automatically again', async () => {

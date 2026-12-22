@@ -1,4 +1,4 @@
-import { ServiceUnavailableException } from '@nestjs/common';
+import { ForbiddenException, ServiceUnavailableException } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { KiragoProviderError } from '../whatsapp/kirago/kirago-provider.error';
@@ -158,6 +158,21 @@ describe('WhatsAppGroupSendService', () => {
     expect(authorizeMessaging).not.toHaveBeenCalled();
   });
 
+  it('blocks send after scope revocation before persistence or provider effects', async () => {
+    const sendText = vi.fn();
+    const { service, prisma, groups } = harness(sendText);
+    groups.authorizeMessaging.mockRejectedValueOnce(
+      new ForbiddenException('Grupos nao autorizados para esta conexao.'),
+    );
+
+    await expect(
+      service.send(groupJid, { connectionId, requestId, type: 'TEXT', text: 'bloqueado' }),
+    ).rejects.toBeInstanceOf(ForbiddenException);
+    expect(prisma.whatsAppGroup.upsert).not.toHaveBeenCalled();
+    expect(prisma.whatsAppGroupMessage.create).not.toHaveBeenCalled();
+    expect(sendText).not.toHaveBeenCalled();
+  });
+
   it('accepts canonical raw Base64 and data URIs without changing the media content', () => {
     const decode = base64Decoder();
     const content = Buffer.from('private-sticker');
@@ -249,5 +264,33 @@ describe('WhatsAppGroupSendService', () => {
     expect(rememberBinary).toHaveBeenCalledWith(
       expect.objectContaining({ connectionId, groupJid, buffer: content }),
     );
+  });
+
+  it('blocks media retrieval after scope revocation before cache, database or provider effects', async () => {
+    const findFirst = vi.fn();
+    const binary = vi.fn();
+    const downloadSticker = vi.fn();
+    const service = new WhatsAppGroupSendService(
+      {
+        get: (key: string) =>
+          key === 'WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED' ? 'true' : undefined,
+      } as never,
+      { whatsAppGroupMessage: { findFirst } } as never,
+      {
+        authorizeMessaging: vi
+          .fn()
+          .mockRejectedValue(new ForbiddenException('Grupos nao autorizados para esta conexao.')),
+      } as never,
+      { downloadSticker } as never,
+      { binary } as never,
+      {} as never,
+    );
+
+    await expect(service.media(connectionId, groupJid, requestId)).rejects.toBeInstanceOf(
+      ForbiddenException,
+    );
+    expect(findFirst).not.toHaveBeenCalled();
+    expect(binary).not.toHaveBeenCalled();
+    expect(downloadSticker).not.toHaveBeenCalled();
   });
 });

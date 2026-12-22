@@ -21,7 +21,8 @@
     "referrals:inspect-schema67": "node dist/src/operations/inspect-referral-schema67.js",
     "auth:recover-admin": "node dist/src/operations/recover-admin-access.js",
     "auth:inspect-schema68": "node dist/src/operations/inspect-auth-schema68.js",
-    "pix:inspect-schema71": "node dist/src/operations/inspect-pix-schema71.js"
+    "pix:inspect-schema71": "node dist/src/operations/inspect-pix-schema71.js",
+    "groups:inspect-schema74": "node dist/src/operations/inspect-whatsapp-groups-schema74.js"
   },
   "dependencies": {
     "@crm-novo/shared": "workspace:*",
@@ -42,7 +43,8 @@
     "helmet": "^8.1.0",
     "libphonenumber-js": "1.13.12",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2"
+    "rxjs": "^7.8.2",
+    "tslib": "2.8.1"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.9",

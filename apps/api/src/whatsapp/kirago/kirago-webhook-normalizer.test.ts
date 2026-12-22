@@ -1037,10 +1037,17 @@ describe('KiragoWebhookNormalizer', () => {
     );
     const group = normalizer.normalize(
       payload({
-        jid: { chat: { raw: '123@g.us' } },
+        jid: { chat: { raw: '123@g.us' }, sender: { raw: '5544999999999@s.whatsapp.net' } },
         event: {
-          Info: { ...payload().event.Info, IsGroup: true },
-          Message: { conversation: 'Oi' },
+          Info: {
+            ...payload().event.Info,
+            IsGroup: true,
+            Chat: '123@g.us',
+            Sender: '5544999999999@s.whatsapp.net',
+          },
+          Message: {
+            ephemeralMessage: { ephemeralExpiration: 3600, message: { conversation: 'Oi' } },
+          },
         },
       }),
       receivedAt,
@@ -1050,6 +1057,11 @@ describe('KiragoWebhookNormalizer', () => {
     expect(outgoing?.contactName).toBeNull();
     expect(group?.isGroup).toBe(true);
     expect(group?.phone).toBeNull();
+    expect(group).toMatchObject({
+      groupJid: '123@g.us',
+      participantJid: '5544999999999@s.whatsapp.net',
+      ephemeralExpirationSeconds: 3600,
+    });
   });
 
   it('only trusts inbound sender names and ignores technical instance names', () => {

@@ -106,6 +106,7 @@ import { WhatsAppRealtimeService } from './whatsapp-realtime.service';
 import { WhatsAppAutoReplyService } from './whatsapp-auto-reply.service';
 import { WhatsAppAttendanceService } from './whatsapp-attendance.service';
 import { WhatsAppPreparedSuccessorGuardService } from './whatsapp-prepared-successor-guard.service';
+import { WhatsAppGroupMessagesService } from '../whatsapp-groups/whatsapp-group-messages.service';
 import { ResolveWhatsAppAttendanceDto } from './dto/resolve-whatsapp-attendance.dto';
 import {
   PixWhatsAppUncertainResolution,
@@ -605,6 +606,9 @@ export class WhatsAppService {
     @Optional()
     @Inject(WhatsAppAttendanceService)
     private readonly attendanceService?: WhatsAppAttendanceService,
+    @Optional()
+    @Inject(WhatsAppGroupMessagesService)
+    private readonly groupMessagesService?: WhatsAppGroupMessagesService,
   ) {}
 
   private emitConversationUpdated(conversationId: string) {
@@ -5533,9 +5537,13 @@ export class WhatsAppService {
       throw new BadRequestException('Payload invalido.');
     }
 
-    this.logMediaDebugPayload(payload);
-
     const normalized = this.normalizer.normalize(payload);
+
+    // Raw media debug remains available for individual/unknown fixtures, but group content is
+    // categorically excluded from operational logs.
+    if (!normalized || normalized.kind !== 'MESSAGE' || !normalized.isGroup) {
+      this.logMediaDebugPayload(payload);
+    }
 
     if (normalized?.kind === 'MESSAGE_RECEIPT') {
       return { received: true, ...(await this.processMessageReceiptWebhook(normalized)) };
@@ -5554,7 +5562,12 @@ export class WhatsAppService {
     }
 
     if (normalized.isGroup) {
-      return { received: true, processed: false, reason: 'ignored_group' };
+      return {
+        received: true,
+        ...(this.groupMessagesService
+          ? await this.groupMessagesService.receive(normalized)
+          : { processed: false, reason: 'ignored_group' }),
+      };
     }
 
     if (!normalized.phone) {

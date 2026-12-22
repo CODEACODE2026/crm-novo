@@ -1,0 +1,145 @@
+import { NotFoundException } from '@nestjs/common';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
+import { WhatsAppGroupsService } from './whatsapp-groups.service';
+
+const connection = {
+  id: '11111111-1111-4111-8111-111111111111',
+  name: 'Principal',
+  phone: '5544999999999',
+  providerUserId: null,
+  providerTokenEncrypted: 'encrypted-token',
+};
+
+const groups = [
+  {
+    JID: '120363000001@g.us',
+    Name: 'Operacao',
+    OwnerJID: '5544888888888@s.whatsapp.net',
+    Participants: [
+      { JID: '5544999999999@s.whatsapp.net', IsAdmin: true },
+      { JID: '5544888888888@s.whatsapp.net', IsSuperAdmin: true },
+    ],
+    Topic: 'Grupo administrado',
+  },
+  {
+    JID: '120363000002@g.us',
+    Name: 'Parceiros',
+    Participants: [{ JID: '5544999999999@s.whatsapp.net' }],
+  },
+];
+
+describe('WhatsAppGroupsService', () => {
+  let list: ReturnType<typeof vi.fn>;
+  let info: ReturnType<typeof vi.fn>;
+  let identity: ReturnType<typeof vi.fn>;
+  let avatar: ReturnType<typeof vi.fn>;
+  let service: WhatsAppGroupsService;
+
+  beforeEach(() => {
+    list = vi.fn().mockResolvedValue({ success: true, data: { Groups: groups } });
+    info = vi.fn().mockResolvedValue({ success: true, data: groups[0] });
+    identity = vi.fn().mockResolvedValue({
+      success: true,
+      data: { JID: '5544999999999@s.whatsapp.net' },
+    });
+    avatar = vi.fn();
+    service = new WhatsAppGroupsService(
+      {
+        get: (key: string) =>
+          key === 'WHATSAPP_GROUPS_ENABLED'
+            ? 'true'
+            : key === 'WHATSAPP_GROUPS_CACHE_TTL_SECONDS'
+              ? '30'
+              : undefined,
+      } as never,
+      {
+        whatsAppConnection: {
+          findFirst: vi.fn().mockResolvedValue(connection),
+          findMany: vi
+            .fn()
+            .mockResolvedValue([
+              { id: connection.id, name: connection.name, phone: connection.phone },
+            ]),
+        },
+      } as never,
+      { decrypt: vi.fn().mockReturnValue('instance-token') } as never,
+      { list, info, identity, avatar } as never,
+    );
+  });
+
+  it('classifies roles by exact JID and filters without one info call per group', async () => {
+    const administered = await service.list({
+      connectionId: connection.id,
+      role: WhatsAppGroupRoleFilter.ADMINISTERED,
+    });
+    const participating = await service.list({
+      connectionId: connection.id,
+      role: WhatsAppGroupRoleFilter.PARTICIPATING,
+    });
+
+    expect(administered.items.map((group) => group.selfRole)).toEqual(['ADMIN']);
+    expect(participating.items.map((group) => group.selfRole)).toEqual(['MEMBER']);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(identity).toHaveBeenCalledTimes(1);
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it('serves detail from the bounded list cache and keeps avatar provider calls blocked', async () => {
+    await service.list({ connectionId: connection.id });
+    const detail = await service.detail(connection.id, groups[0]!.JID);
+    const avatarCapability = service.avatarCapability(groups[0]!.JID);
+
+    expect(detail.name).toBe('Operacao');
+    expect(info).not.toHaveBeenCalled();
+    expect(avatar).not.toHaveBeenCalled();
+    expect(avatarCapability).toEqual({
+      available: false,
+      fallback: true,
+      reason: 'UNVERIFIED_SUCCESS_ENVELOPE',
+    });
+  });
+
+  it('authorizes the exact active group identity and blocks unknown membership', async () => {
+    await expect(service.authorizeMessaging(connection.id, groups[0]!.JID)).resolves.toMatchObject({
+      instanceToken: 'instance-token',
+      group: { jid: groups[0]!.JID, selfRole: 'ADMIN', identityMatched: true },
+    });
+
+    identity.mockResolvedValueOnce({ success: true, data: { JID: 'unknown@s.whatsapp.net' } });
+    info.mockResolvedValueOnce({
+      success: true,
+      data: {
+        ...groups[0],
+        Participants: [{ JID: '5544888888888@s.whatsapp.net', IsSuperAdmin: true }],
+      },
+    });
+    await expect(service.authorizeMessaging(connection.id, groups[0]!.JID)).rejects.toThrow(
+      'Identidade da conexao nao confirmada como participante.',
+    );
+  });
+
+  it('requires a remotely confirmed admin role for mutations while allowing a member to leave', async () => {
+    info.mockResolvedValue({ success: true, data: groups[1] });
+    await expect(service.authorizeAdministration(connection.id, groups[1]!.JID)).rejects.toThrow(
+      'Somente administradores confirmados podem alterar o grupo.',
+    );
+    await expect(
+      service.authorizeAdministration(connection.id, groups[1]!.JID, true),
+    ).resolves.toMatchObject({ group: { selfRole: 'MEMBER', identityMatched: true } });
+  });
+
+  it('fails closed when the feature flag is absent or disabled', async () => {
+    const disabled = new WhatsAppGroupsService(
+      { get: () => undefined } as never,
+      {} as never,
+      {} as never,
+      {} as never,
+    );
+
+    expect(disabled.capabilities().enabled).toBe(false);
+    await expect(disabled.list({ connectionId: connection.id })).rejects.toBeInstanceOf(
+      NotFoundException,
+    );
+  });
+});

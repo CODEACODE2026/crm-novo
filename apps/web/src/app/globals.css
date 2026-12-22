@@ -29,6 +29,666 @@
   --radius-md: 8px;
 }
 
+/* WhatsApp Groups is intentionally isolated from the individual inbox styles. */
+.wg-shell {
+  display: grid;
+  grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+  min-height: 680px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 18px;
+  background: var(--surface);
+}
+.wg-shell,
+.wg-shell * {
+  box-sizing: border-box;
+}
+.wg-list-panel {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+}
+.wg-toolbar,
+.wg-detail-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 18px;
+  border-bottom: 1px solid var(--border);
+}
+.wg-toolbar {
+  justify-content: space-between;
+}
+.wg-toolbar-actions {
+  display: flex;
+  gap: 8px;
+}
+.wg-toolbar strong,
+.wg-toolbar small,
+.wg-group-row strong,
+.wg-group-row small,
+.wg-participant strong,
+.wg-participant small {
+  display: block;
+}
+.wg-toolbar small,
+.wg-group-row small,
+.wg-participant small,
+.wg-retention small {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.wg-icon-button,
+.wg-back {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.wg-connection-label,
+.wg-retention {
+  display: grid;
+  gap: 6px;
+  padding: 14px 16px 8px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+.wg-connection-label select,
+.wg-retention select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px;
+  background: var(--surface);
+  color: var(--text-primary);
+}
+.wg-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 16px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text-muted);
+}
+.wg-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+}
+.wg-filters {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+  margin: 4px 16px 10px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+}
+.wg-filters button {
+  border: 0;
+  border-radius: 8px;
+  padding: 8px 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font-size: 12px;
+}
+.wg-filters button.is-active {
+  background: var(--surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 8%);
+}
+.wg-groups {
+  min-height: 0;
+  flex: 1;
+  overflow: auto;
+}
+.wg-group-row {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 12px;
+  border: 0;
+  border-top: 1px solid var(--border);
+  padding: 13px 16px;
+  background: transparent;
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+}
+.wg-group-row:hover,
+.wg-group-row.is-active {
+  background: var(--surface-muted);
+}
+.wg-avatar {
+  display: grid;
+  width: 42px;
+  height: 42px;
+  flex: 0 0 42px;
+  place-items: center;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #25d366, #128c7e);
+  color: white;
+  font-weight: 800;
+}
+.wg-avatar-small {
+  width: 34px;
+  height: 34px;
+  flex-basis: 34px;
+  font-size: 12px;
+}
+.wg-detail-panel {
+  min-width: 0;
+  background: var(--surface-muted);
+}
+.wg-detail-header {
+  background: var(--surface);
+}
+.wg-detail-header h2,
+.wg-detail-header p {
+  margin: 0;
+}
+.wg-detail-header p {
+  margin-top: 3px;
+  color: var(--text-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.wg-back {
+  display: none;
+}
+.wg-detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 320px);
+  gap: 16px;
+  padding: 20px;
+}
+.wg-overview,
+.wg-participants {
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  background: var(--surface);
+}
+.wg-overview h3,
+.wg-participants h3 {
+  margin: 0 0 14px;
+}
+.wg-overview dl {
+  display: grid;
+  gap: 0;
+  margin: 0;
+}
+.wg-overview dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 20px;
+  border-bottom: 1px solid var(--border);
+  padding: 12px 0;
+}
+.wg-overview dt {
+  color: var(--text-muted);
+}
+.wg-overview dd {
+  margin: 0;
+  text-align: right;
+}
+.wg-readonly-banner {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 20px;
+  border-radius: 12px;
+  padding: 12px;
+  background: #eaf8f1;
+  color: #176b4b;
+}
+.wg-readonly-banner strong {
+  display: block;
+}
+.wg-retention {
+  padding: 18px 0 0;
+}
+.wg-participants h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wg-participant {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-top: 1px solid var(--border);
+  padding: 10px 0;
+  min-width: 0;
+}
+.wg-participant strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+}
+.wg-admin-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  justify-content: center;
+  margin: 14px 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.wg-admin-backdrop {
+  position: fixed;
+  z-index: 1000;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgb(0 0 0 / 68%);
+}
+.wg-admin-dialog {
+  display: grid;
+  width: min(100%, 560px);
+  max-height: calc(100dvh - 40px);
+  gap: 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgb(0 0 0 / 45%);
+}
+.wg-admin-dialog header,
+.wg-admin-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.wg-admin-dialog header small,
+.wg-admin-uncertain small {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+.wg-admin-dialog header button,
+.wg-admin-dialog footer button,
+.wg-admin-uncertain button {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.wg-admin-dialog label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+.wg-admin-dialog input:not([type='checkbox']),
+.wg-admin-dialog textarea,
+.wg-admin-dialog select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  font: inherit;
+}
+.wg-admin-file {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+.wg-admin-confirm {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  border: 1px solid #8b6b2a;
+  border-radius: 10px;
+  padding: 10px;
+  color: #f3ca74;
+}
+.wg-admin-danger,
+.wg-admin-uncertain {
+  border-radius: 10px;
+  padding: 11px;
+  background: rgb(169 44 56 / 18%);
+  color: #ffb0b8;
+}
+.wg-admin-danger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wg-admin-uncertain {
+  display: grid;
+  gap: 7px;
+}
+.wg-admin-dialog footer .wg-admin-primary {
+  border-color: #128c7e;
+  background: #128c7e;
+  color: white;
+}
+.wg-admin-dialog button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.wg-placeholder {
+  display: grid;
+  min-height: 620px;
+  place-items: center;
+  align-content: center;
+  padding: 24px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.wg-placeholder h2,
+.wg-placeholder p {
+  margin: 8px 0 0;
+}
+.wg-error,
+.wg-empty {
+  padding: 16px;
+  color: var(--text-muted);
+  text-align: center;
+}
+.wg-error {
+  color: var(--danger);
+}
+.wg-timeline-layout {
+  grid-template-columns: minmax(0, 1fr) minmax(220px, 290px);
+}
+.wg-timeline {
+  display: flex;
+  min-height: 540px;
+  flex-direction: column;
+  background:
+    linear-gradient(rgb(13 19 27 / 94%), rgb(13 19 27 / 94%)),
+    radial-gradient(circle at 20% 20%, #25d366 1px, transparent 1px);
+  background-size:
+    auto,
+    22px 22px;
+}
+.wg-history-gap {
+  margin: 0 0 12px;
+  border: 1px solid #8b6b2a;
+  border-radius: 10px;
+  padding: 10px;
+  color: #f3ca74;
+  font-size: 12px;
+}
+.wg-message-list {
+  display: flex;
+  min-height: 300px;
+  flex: 1;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  overflow-y: auto;
+}
+.wg-message {
+  width: min(78%, 620px);
+  align-self: flex-start;
+  border-radius: 4px 12px 12px;
+  padding: 9px 11px;
+  background: #202c38;
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+}
+.wg-message.is-outbound {
+  align-self: flex-end;
+  border-radius: 12px 4px 12px 12px;
+  background: #075e54;
+}
+.wg-message > strong {
+  display: block;
+  color: var(--accent-strong);
+  font-size: 12px;
+}
+.wg-message p {
+  margin: 5px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wg-message time {
+  display: block;
+  color: #b8c3cf;
+  font-size: 10px;
+  text-align: right;
+}
+.wg-message footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 7px;
+}
+.wg-message footer button,
+.wg-media-placeholder button,
+.wg-composer button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+.wg-message footer small {
+  color: #b8c3cf;
+  font-size: 10px;
+}
+.wg-message blockquote {
+  margin: 6px 0;
+  border-left: 3px solid var(--accent);
+  padding: 6px 8px;
+  background: rgb(0 0 0 / 18%);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.wg-media-placeholder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 7px 0;
+  border-radius: 8px;
+  padding: 9px;
+  background: rgb(0 0 0 / 18%);
+}
+.wg-media-placeholder span,
+.wg-media-placeholder small {
+  display: block;
+}
+.wg-media-placeholder img,
+.wg-media-placeholder video {
+  width: min(100%, 420px);
+  max-height: 360px;
+  border-radius: 8px;
+  object-fit: contain;
+}
+.wg-media-placeholder audio {
+  width: min(100%, 360px);
+}
+.wg-media-placeholder a,
+.wg-media-placeholder button {
+  display: block;
+  margin-top: 4px;
+  padding: 0;
+  color: #8bd8bd;
+  font-size: 11px;
+  text-decoration: underline;
+}
+.wg-media-placeholder button:disabled {
+  color: var(--text-muted);
+  cursor: not-allowed;
+  text-decoration: none;
+}
+.wg-composer {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  border-radius: 12px;
+  padding: 10px;
+  background: #202c38;
+}
+.wg-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+.wg-composer-row > button {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  place-items: center;
+  border-radius: 50%;
+  color: #d7e2eb;
+}
+.wg-composer-row > button:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+.wg-composer-row > button.is-recording {
+  background: #a92c38;
+  color: white;
+}
+.wg-composer-row > button.wg-send-button {
+  background: #128c7e;
+  color: white;
+}
+.wg-composer textarea {
+  min-width: 0;
+  max-height: 120px;
+  flex: 1;
+  resize: vertical;
+  border: 1px solid #3b4b5a;
+  border-radius: 18px;
+  padding: 9px 13px;
+  background: #2a3946;
+  color: white;
+  font: inherit;
+}
+.wg-composer > small {
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.wg-composer-reply,
+.wg-composer-attachment {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  padding: 7px 9px;
+  background: rgb(0 0 0 / 18%);
+  font-size: 12px;
+}
+.wg-composer-reply span,
+.wg-composer-attachment span {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wg-composer-reply strong {
+  display: block;
+  color: var(--accent-strong);
+}
+.wg-composer-error {
+  margin: 0;
+  color: #ff9ca6;
+  font-size: 12px;
+}
+.wg-media-placeholder small {
+  margin-top: 2px;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+.wg-load-older {
+  align-self: center;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 7px 12px;
+  background: var(--surface);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+@media (max-width: 760px) {
+  .wg-shell {
+    display: block;
+    min-height: calc(100dvh - 190px);
+  }
+  .wg-list-panel {
+    min-height: inherit;
+    border-right: 0;
+  }
+  .wg-detail-panel {
+    display: none;
+    min-height: inherit;
+  }
+  .wg-shell.wg-has-selection .wg-list-panel {
+    display: none;
+  }
+  .wg-shell.wg-has-selection .wg-detail-panel {
+    display: block;
+  }
+  .wg-back {
+    display: inline-flex;
+  }
+  .wg-detail-body {
+    grid-template-columns: 1fr;
+    padding: 12px;
+  }
+  .wg-detail-header {
+    padding: 12px;
+  }
+  .wg-overview,
+  .wg-participants {
+    padding: 12px;
+  }
+  .wg-message {
+    width: min(90%, 620px);
+  }
+  .wg-composer-row {
+    display: grid;
+    grid-template-columns: 32px 32px minmax(0, 1fr) 32px 32px;
+    gap: 3px;
+  }
+  .wg-composer-row > button {
+    width: 32px;
+    height: 32px;
+    flex-basis: 32px;
+  }
+  .wg-admin-backdrop {
+    align-items: end;
+    padding: 0;
+  }
+  .wg-admin-dialog {
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: 18px 18px 0 0;
+    padding: 16px;
+  }
+}
+
 .attendance-status {
   align-items: center;
   border: 1px solid var(--border);

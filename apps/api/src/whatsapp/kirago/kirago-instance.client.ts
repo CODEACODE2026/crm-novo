@@ -281,7 +281,11 @@ export class KiragoInstanceClient {
 
   sendSticker(
     instanceToken: string,
-    payload: { Phone: string; Sticker: string; ContextInfo?: { StanzaId: string } },
+    payload: {
+      Phone: string;
+      Sticker: string;
+      ContextInfo?: { StanzaId: string; Participant?: string };
+    },
   ) {
     return this.http.request<KiragoEnvelope<KiragoSendStickerData>>('/chat/send/sticker', {
       method: 'POST',

@@ -60,6 +60,9 @@ export type NormalizedWhatsAppMessage = {
   messageTimestamp: Date | null;
   receivedAt: Date;
   isGroup: boolean;
+  groupJid: string | null;
+  participantJid: string | null;
+  ephemeralExpirationSeconds: number | null;
   mediaMetadata: Record<string, unknown> | null;
   mediaDownloadMetadata: NormalizedMediaDownloadMetadata | null;
   replyContext: NormalizedReplyContext | null;
@@ -154,7 +157,8 @@ export class KiragoWebhookNormalizer {
 
     const event = asRecord(body.event);
     const info = asRecord(event?.Info);
-    const message = this.unwrapMessageContent(asRecord(event?.Message));
+    const rawMessage = asRecord(event?.Message);
+    const message = this.unwrapMessageContent(rawMessage);
     const isGroup = this.isGroup(body, info);
     const direction = info?.IsFromMe === true ? 'OUTGOING' : 'INCOMING';
     const phoneIdentity = isGroup ? null : this.extractPhoneIdentity(body, info);
@@ -177,6 +181,9 @@ export class KiragoWebhookNormalizer {
       messageTimestamp: this.parseTimestamp(info?.Timestamp),
       receivedAt,
       isGroup,
+      groupJid: isGroup ? this.extractGroupJid(body, info) : null,
+      participantJid: isGroup ? this.extractGroupParticipantJid(body, info) : null,
+      ephemeralExpirationSeconds: this.extractEphemeralExpirationSeconds(rawMessage, message, info),
       mediaMetadata:
         contacts === null
           ? this.extractMediaMetadata(message, messageType)
@@ -554,6 +561,60 @@ export class KiragoWebhookNormalizer {
     return candidates.some(
       (candidate) => typeof candidate === 'string' && /@g\.us/i.test(candidate),
     );
+  }
+
+  private extractGroupJid(body: RecordValue, info: RecordValue | null) {
+    const jid = asRecord(body.jid);
+    return this.firstJid(
+      [asRecord(jid?.chat)?.raw, asRecord(jid?.chat)?.pn, info?.Chat, asRecord(jid?.contact)?.jid],
+      '@g.us',
+    );
+  }
+
+  private extractGroupParticipantJid(body: RecordValue, info: RecordValue | null) {
+    const jid = asRecord(body.jid);
+    return this.firstJid(
+      [
+        info?.Sender,
+        info?.SenderAlt,
+        asRecord(jid?.sender)?.raw,
+        asRecord(jid?.sender)?.pn,
+        asRecord(jid?.contact)?.jid,
+      ],
+      '@',
+    );
+  }
+
+  private firstJid(values: unknown[], suffix: string) {
+    for (const value of values) {
+      const jid = stringOrNull(value)?.toLowerCase();
+      if (jid && jid.includes(suffix) && !jid.endsWith('@g.us'))
+        return suffix === '@g.us' ? null : jid;
+      if (jid && suffix === '@g.us' && jid.endsWith('@g.us')) return jid;
+    }
+    return null;
+  }
+
+  private extractEphemeralExpirationSeconds(
+    rawMessage: RecordValue | null,
+    message: RecordValue | null,
+    info: RecordValue | null,
+  ) {
+    const ephemeral = asRecord(rawMessage?.ephemeralMessage);
+    const context = this.extractContextInfo(message, this.extractMessageType(message, info));
+    for (const candidate of [
+      ephemeral?.ephemeralExpiration,
+      ephemeral?.expiration,
+      context?.expiration,
+      context?.ephemeralExpiration,
+      info?.EphemeralExpiration,
+    ]) {
+      const seconds = numberOrNull(candidate);
+      if (seconds !== null && Number.isInteger(seconds) && seconds > 0 && seconds <= 31_536_000) {
+        return seconds;
+      }
+    }
+    return null;
   }
 
   private extractText(message: RecordValue | null, messageType: NormalizedMessageType) {

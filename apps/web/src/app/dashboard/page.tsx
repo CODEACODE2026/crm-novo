@@ -98,6 +98,7 @@ import {
 } from '../../components/clients/mercado-pago-email';
 import { FinanceClientAutocomplete } from '../../components/clients/finance-client-autocomplete';
 import { WhatsAppInbox } from '../../components/whatsapp/WhatsAppInbox';
+import { WhatsAppGroupsView } from '../../components/whatsapp-groups/WhatsAppGroupsView';
 import { WhatsAppAttendanceAnalyticsView } from '../../components/whatsapp/WhatsAppAttendanceAnalytics';
 import {
   buildDashboardLocationPath,
@@ -196,6 +197,7 @@ import {
   getWhatsAppPendingContact,
   getWhatsAppPendingContactsSummary,
   getWhatsAppProviderHealth,
+  getWhatsAppGroupsCapabilities,
   getWhatsAppQrCode,
   getWhatsAppWebhook,
   ignoreWhatsAppPendingContact,
@@ -419,6 +421,7 @@ type View =
   | 'finance'
   | 'plans'
   | 'whatsapp'
+  | 'whatsapp-groups'
   | 'waitlist'
   | 'referrals'
   | 'billing'
@@ -477,6 +480,7 @@ const navItems = [
   { id: 'reports', label: 'Relatórios', icon: BarChart3 },
   { id: 'imports', label: 'Importação', icon: FileText },
   { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle },
+  { id: 'whatsapp-groups', label: 'Grupos WhatsApp', icon: UsersRound },
   { id: 'waitlist', label: 'Lista de Espera', icon: ListChecks },
   { id: 'settings', label: 'Configurações', icon: Settings },
 ] satisfies Array<{ id: View; label: string; icon: typeof LayoutDashboard }>;
@@ -730,6 +734,7 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
   const [accountActionBusy, setAccountActionBusy] = useState(false);
   const [accountActionError, setAccountActionError] = useState('');
   const [view, setView] = useState<View>(initialView);
+  const [whatsAppGroupsEnabled, setWhatsAppGroupsEnabled] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [plans, setPlans] = useState<Plan[]>([]);
   const [clientsPayload, setClientsPayload] = useState<PaginatedClients | null>(null);
@@ -768,15 +773,17 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
   const clients = clientsPayload?.items ?? [];
   const mainNavItems = useMemo(
     () =>
-      navItems.map((item) =>
-        item.id === 'conversations'
-          ? {
-              ...item,
-              badge: formatUnreadBadge(conversationSummary?.totalUnreadMessages),
-            }
-          : item,
-      ),
-    [conversationSummary],
+      navItems
+        .filter((item) => item.id !== 'whatsapp-groups' || whatsAppGroupsEnabled)
+        .map((item) =>
+          item.id === 'conversations'
+            ? {
+                ...item,
+                badge: formatUnreadBadge(conversationSummary?.totalUnreadMessages),
+              }
+            : item,
+        ),
+    [conversationSummary, whatsAppGroupsEnabled],
   );
 
   const loadData = useCallback(async () => {
@@ -847,6 +854,21 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
       controller.abort();
     };
   }, [sessionReloadSequence]);
+
+  useEffect(() => {
+    if (loadingSession || !user) return;
+    let active = true;
+    getWhatsAppGroupsCapabilities()
+      .then((capabilities) => {
+        if (active) setWhatsAppGroupsEnabled(capabilities.enabled);
+      })
+      .catch(() => {
+        if (active) setWhatsAppGroupsEnabled(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [loadingSession, user]);
 
   useEffect(() => {
     if (!loadingSession && user && view !== 'reports') {
@@ -1663,6 +1685,7 @@ export default function DashboardPage({ initialView = 'dashboard' }: { initialVi
           />
         ) : null}
         {view === 'whatsapp' ? <WhatsAppView /> : null}
+        {view === 'whatsapp-groups' && whatsAppGroupsEnabled ? <WhatsAppGroupsView /> : null}
         {view === 'billing' ? <BillingView /> : null}
         {view === 'automations' ? (
           <AutomationsView
@@ -1761,6 +1784,7 @@ function viewTitle(view: View) {
     settings: 'Configurações',
     waitlist: 'Lista de Espera',
     whatsapp: 'WhatsApp',
+    'whatsapp-groups': 'Grupos WhatsApp',
   } satisfies Record<View, string>;
 
   return labels[view];
@@ -1782,6 +1806,7 @@ function viewSubtitle(view: View) {
     settings: 'Configurações técnicas do CRM',
     waitlist: 'Contatos recebidos pelo WhatsApp aguardando atendimento.',
     whatsapp: 'Conexão e mensagens operacionais',
+    'whatsapp-groups': 'Listagem independente, detalhes e participantes',
   } satisfies Record<View, string>;
 
   return subtitles[view];

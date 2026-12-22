@@ -896,6 +896,90 @@ export interface WhatsAppConnection {
   updatedAt: string;
 }
 
+export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' | 'UNKNOWN';
+
+export interface WhatsAppGroupsCapabilities {
+  enabled: boolean;
+  readOnly: boolean;
+  receptionEnabled: boolean;
+  persistenceEnabled: boolean;
+  cleanupEnabled: boolean;
+  persistence: 'CONFIGURABLE';
+  synchronization: 'ON_DEMAND';
+  avatar: { enabled: false; reason: 'UNVERIFIED_SUCCESS_ENVELOPE' };
+  retentionPolicies: Array<WhatsAppGroupRetentionPolicy | 'FULL_OPT_IN'>;
+  messaging: {
+    text: { enabled: boolean; reason: string | null };
+    image: { enabled: boolean; reason: string | null };
+    audio: { enabled: boolean; reason: string | null };
+    video: { enabled: boolean; reason: string | null };
+    document: { enabled: boolean; reason: string | null };
+    sticker: { enabled: boolean; reason: string | null };
+    replies: { text: boolean; sticker: boolean; media: false };
+  };
+  mediaOnDemand: { enabled: boolean; reason: string | null; transientCache: true };
+  administration: { create: boolean; participants: boolean; edit: boolean; leave: boolean };
+}
+
+export interface WhatsAppGroupAdminOperation {
+  id: string;
+  operation: string;
+  status: 'PENDING' | 'CONFIRMED' | 'UNCERTAIN' | 'FAILED';
+  errorCode: string | null;
+  groupJid: string | null;
+  targetCount: number;
+  stateCheckCount: number;
+  lastStateCheckedAt: string | null;
+  createdAt: string;
+  confirmedAt: string | null;
+}
+
+export type WhatsAppGroupRetentionPolicy =
+  'REALTIME_ONLY' | 'HOURS_24' | 'DAYS_7' | 'DAYS_30' | 'FULL';
+export interface WhatsAppGroupMessageView {
+  id: string;
+  providerMessageId: string | null;
+  participantJid: string | null;
+  participantName: string | null;
+  direction: 'INBOUND' | 'OUTBOUND';
+  type: 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER' | 'UNKNOWN';
+  text: string | null;
+  mediaMimeType?: string | null;
+  mediaFileName?: string | null;
+  replyToProviderMessageId?: string | null;
+  quotedParticipantJid?: string | null;
+  quotedText?: string | null;
+  occurredAt: string;
+  expiresAt: string | null;
+  sendStatus?: 'PENDING' | 'SENT' | 'UNCERTAIN' | 'FAILED' | null;
+  sendErrorCode?: string | null;
+  mediaAvailable?: boolean;
+}
+export interface WhatsAppGroupMessagesPage {
+  items: WhatsAppGroupMessageView[];
+  nextCursor: string | null;
+  hasMore: boolean;
+  historyComplete: boolean;
+  gaps: Array<{ reason: string; startedAt?: string | null; endedAt?: string | null }>;
+  retention: WhatsAppGroupRetentionPolicy;
+  unreadCount: number;
+}
+
+export interface WhatsAppGroupView {
+  jid: string;
+  name: string;
+  ownerJid: string | null;
+  topic: string | null;
+  participants: Array<{ jid: string; isAdmin: boolean; isSuperAdmin: boolean }>;
+  participantCount: number;
+  selfRole: WhatsAppGroupSelfRole;
+  identityMatched: boolean;
+  isAnnounce: boolean;
+  isEphemeral: boolean;
+  isLocked: boolean;
+  disappearingTimer: number | null;
+}
+
 export interface MessageDispatch {
   id: string;
   clientId: string | null;
@@ -4269,6 +4353,135 @@ export function reconcileRecovery() {
 
 export function getWhatsAppProviderHealth() {
   return apiFetch<WhatsAppProviderHealth>('/whatsapp/provider/health');
+}
+
+export function getWhatsAppGroupsCapabilities() {
+  return apiFetch<WhatsAppGroupsCapabilities>('/whatsapp-groups/capabilities');
+}
+
+export function listWhatsAppGroupConnections() {
+  return apiFetch<{ items: Array<{ id: string; name: string; phone: string | null }> }>(
+    '/whatsapp-groups/connections',
+  );
+}
+
+export function listWhatsAppGroups(connectionId: string, refresh = false) {
+  const params = new URLSearchParams({ connectionId });
+  if (refresh) params.set('refresh', 'true');
+  return apiFetch<{ items: WhatsAppGroupView[]; total: number; synchronizedAt: string }>(
+    `/whatsapp-groups?${params}`,
+  );
+}
+
+export function getWhatsAppGroup(connectionId: string, groupJid: string) {
+  const params = new URLSearchParams({ connectionId });
+  return apiFetch<WhatsAppGroupView>(`/whatsapp-groups/${encodeURIComponent(groupJid)}?${params}`);
+}
+
+export function listWhatsAppGroupMessages(connectionId: string, groupJid: string, cursor?: string) {
+  const params = new URLSearchParams({ connectionId, limit: '50' });
+  if (cursor) params.set('cursor', cursor);
+  return apiFetch<WhatsAppGroupMessagesPage>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages?${params}`,
+  );
+}
+
+export function updateWhatsAppGroupRetention(
+  connectionId: string,
+  groupJid: string,
+  policy: WhatsAppGroupRetentionPolicy,
+) {
+  return apiFetch<{ policy: WhatsAppGroupRetentionPolicy }>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/retention`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ connectionId, policy, mediaRetentionEnabled: false }),
+    },
+  );
+}
+
+export function markWhatsAppGroupRead(connectionId: string, groupJid: string, messageId?: string) {
+  return apiFetch<{ updated: boolean }>(`/whatsapp-groups/${encodeURIComponent(groupJid)}/read`, {
+    method: 'POST',
+    body: JSON.stringify({ connectionId, ...(messageId ? { messageId } : {}) }),
+  });
+}
+
+export type SendWhatsAppGroupMessageInput = {
+  connectionId: string;
+  requestId: string;
+  type: 'TEXT' | 'IMAGE' | 'AUDIO' | 'VIDEO' | 'DOCUMENT' | 'STICKER';
+  text?: string;
+  mediaDataUrl?: string;
+  mimeType?: string;
+  fileName?: string;
+  ptt?: boolean;
+  durationSeconds?: number;
+  replyToMessageId?: string;
+};
+
+export function sendWhatsAppGroupMessage(groupJid: string, input: SendWhatsAppGroupMessageInput) {
+  return apiFetch<{ message: WhatsAppGroupMessageView; deduplicated: boolean; resent: false }>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages`,
+    { method: 'POST', body: JSON.stringify(input) },
+  );
+}
+
+type WhatsAppGroupAdminResult = {
+  operation: WhatsAppGroupAdminOperation;
+  group?: WhatsAppGroupView | WhatsAppGroupView[] | null;
+  deduplicated?: boolean;
+  repeated?: false;
+};
+
+export function createWhatsAppGroup(input: {
+  connectionId: string;
+  requestId: string;
+  name: string;
+  participants: string[];
+}) {
+  return apiFetch<WhatsAppGroupAdminResult>('/whatsapp-groups/admin/groups', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function administerWhatsAppGroup(
+  groupJid: string,
+  action: 'participants' | 'name' | 'photo' | 'description' | 'leave',
+  input: Record<string, unknown>,
+) {
+  return apiFetch<WhatsAppGroupAdminResult>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/admin/${action}`,
+    { method: 'POST', body: JSON.stringify(input) },
+  );
+}
+
+export function reconcileWhatsAppGroupAdminOperation(connectionId: string, operationId: string) {
+  return apiFetch<{
+    operation: WhatsAppGroupAdminOperation;
+    group?: WhatsAppGroupView | null;
+    stateMatched: boolean;
+    reason?: string;
+  }>(`/whatsapp-groups/admin/operations/${encodeURIComponent(operationId)}/reconcile`, {
+    method: 'POST',
+    body: JSON.stringify({ connectionId }),
+  });
+}
+
+export function getWhatsAppGroupMediaUrl(
+  connectionId: string,
+  groupJid: string,
+  messageId: string,
+) {
+  const params = new URLSearchParams({ connectionId });
+  return buildApiUrl(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages/${encodeURIComponent(messageId)}/media?${params}`,
+  );
+}
+
+export function createWhatsAppGroupsRealtimeEventSource() {
+  return new EventSource(buildApiUrl('/whatsapp-groups/events'), { withCredentials: true });
 }
 
 export function listWhatsAppPendingContacts(

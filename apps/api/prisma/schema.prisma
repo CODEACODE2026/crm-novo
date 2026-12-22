@@ -422,6 +422,49 @@ enum LegacyImportRecordStatus {
   FAILED
 }
 
+enum WhatsAppGroupRetentionPolicy {
+  REALTIME_ONLY
+  HOURS_24
+  DAYS_7
+  DAYS_30
+  FULL
+}
+
+enum WhatsAppGroupMessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum WhatsAppGroupMessageType {
+  TEXT
+  IMAGE
+  AUDIO
+  VIDEO
+  DOCUMENT
+  STICKER
+  UNKNOWN
+}
+
+enum WhatsAppGroupSendStatus {
+  PENDING
+  SENT
+  UNCERTAIN
+  FAILED
+}
+
+enum WhatsAppGroupAdminOperationStatus {
+  PENDING
+  CONFIRMED
+  UNCERTAIN
+  FAILED
+}
+
+enum WhatsAppGroupHistoryGapReason {
+  CAPTURE_STARTED
+  CONNECTION_OFFLINE
+  INSTANCE_REPLACED
+}
+
 model User {
   id                                    String                                     @id @default(uuid()) @db.Uuid
   name                                  String
@@ -460,6 +503,7 @@ model User {
   createdConversationPreparations       WhatsAppConversationSuccessorPreparation[] @relation("WhatsAppConversationPreparationCreatedBy")
   createdPixRecoveryReviews             PaymentIntentRecoveryReview[]              @relation("PixRecoveryReviewCreatedBy")
   confirmedPixRecoveryReviews           PaymentIntentRecoveryReview[]              @relation("PixRecoveryReviewConfirmedBy")
+  whatsappGroupReadStates               WhatsAppGroupReadState[]
 
   @@map("users")
 }
@@ -640,12 +684,157 @@ model WhatsAppConnection {
   attendanceCategories   WhatsAppAttendanceCategory[]
   attendances            WhatsAppAttendance[]
   successorPreparations  WhatsAppConversationSuccessorPreparation[]
+  groups                 WhatsAppGroup[]
+  groupMessages          WhatsAppGroupMessage[]
+  groupAdminOperations   WhatsAppGroupAdminOperation[]
 
   @@index([provider])
   @@index([providerInstanceName])
   @@index([status])
   @@index([createdAt])
   @@map("whatsapp_connections")
+}
+
+model WhatsAppGroup {
+  id                       String                        @id @default(uuid()) @db.Uuid
+  whatsAppConnectionId     String                        @db.Uuid
+  jid                      String                        @db.VarChar(160)
+  name                     String?                       @db.VarChar(255)
+  ownerJid                 String?                       @db.VarChar(160)
+  topic                    String?
+  retentionPolicy          WhatsAppGroupRetentionPolicy  @default(DAYS_7)
+  fullHistoryQuotaMessages Int                           @default(100000)
+  mediaRetentionEnabled    Boolean                       @default(false)
+  historyComplete          Boolean                       @default(false)
+  captureStartedAt         DateTime?
+  lastMessageAt            DateTime?
+  createdAt                DateTime                      @default(now())
+  updatedAt                DateTime                      @updatedAt
+  connection               WhatsAppConnection            @relation(fields: [whatsAppConnectionId], references: [id], onDelete: Restrict)
+  memberships              WhatsAppGroupMembership[]
+  messages                 WhatsAppGroupMessage[]
+  readStates               WhatsAppGroupReadState[]
+  historyGaps              WhatsAppGroupHistoryGap[]
+  adminOperations          WhatsAppGroupAdminOperation[]
+
+  @@unique([whatsAppConnectionId, jid])
+  @@index([whatsAppConnectionId, lastMessageAt])
+  @@map("whatsapp_groups")
+}
+
+model WhatsAppGroupAdminOperation {
+  id                   String                            @id @default(uuid()) @db.Uuid
+  whatsAppConnectionId String                            @db.Uuid
+  groupId              String?                           @db.Uuid
+  groupJid             String?                           @db.VarChar(160)
+  requestId            String                            @db.VarChar(64)
+  scopeKey             String                            @db.VarChar(255)
+  operation            String                            @db.VarChar(32)
+  payloadFingerprint   String                            @db.Char(64)
+  stateValueDigest     String?                           @db.Char(64)
+  targetDigests        Json?
+  targetCount          Int                               @default(0)
+  status               WhatsAppGroupAdminOperationStatus @default(PENDING)
+  errorCode            String?                           @db.VarChar(64)
+  resultGroupJid       String?                           @db.VarChar(160)
+  actorUserId          String?                           @db.Uuid
+  confirmedAt          DateTime?
+  lastStateCheckedAt   DateTime?
+  stateCheckCount      Int                               @default(0)
+  createdAt            DateTime                          @default(now())
+  updatedAt            DateTime                          @updatedAt
+  connection           WhatsAppConnection                @relation(fields: [whatsAppConnectionId], references: [id], onDelete: Restrict)
+  group                WhatsAppGroup?                    @relation(fields: [groupId], references: [id], onDelete: SetNull)
+
+  @@unique([whatsAppConnectionId, requestId])
+  @@index([scopeKey, status, createdAt])
+  @@index([groupId, createdAt])
+  @@index([actorUserId, createdAt])
+  @@map("whatsapp_group_admin_operations")
+}
+
+model WhatsAppGroupMembership {
+  id             String        @id @default(uuid()) @db.Uuid
+  groupId        String        @db.Uuid
+  participantJid String        @db.VarChar(160)
+  displayName    String?       @db.VarChar(255)
+  isAdmin        Boolean       @default(false)
+  isSuperAdmin   Boolean       @default(false)
+  lastSeenAt     DateTime?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+  group          WhatsAppGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, participantJid])
+  @@index([groupId, lastSeenAt])
+  @@map("whatsapp_group_memberships")
+}
+
+model WhatsAppGroupMessage {
+  id                       String                        @id @default(uuid()) @db.Uuid
+  groupId                  String                        @db.Uuid
+  whatsAppConnectionId     String                        @db.Uuid
+  providerMessageId        String?                       @db.VarChar(255)
+  eventIdentity            String                        @db.Char(64)
+  participantJid           String?                       @db.VarChar(160)
+  participantName          String?                       @db.VarChar(255)
+  direction                WhatsAppGroupMessageDirection
+  type                     WhatsAppGroupMessageType
+  text                     String?
+  mediaMimeType            String?                       @db.VarChar(255)
+  mediaFileName            String?                       @db.VarChar(255)
+  mediaSizeBytes           BigInt?
+  mediaDurationSeconds     Int?
+  replyToProviderMessageId String?                       @db.VarChar(255)
+  quotedParticipantJid     String?                       @db.VarChar(160)
+  quotedText               String?
+  occurredAt               DateTime
+  expiresAt                DateTime?
+  ephemeralExpiresAt       DateTime?
+  sendRequestId            String?                       @db.VarChar(64)
+  sendPayloadFingerprint   String?                       @db.Char(64)
+  sendStatus               WhatsAppGroupSendStatus?
+  sendErrorCode            String?                       @db.VarChar(64)
+  createdAt                DateTime                      @default(now())
+  group                    WhatsAppGroup                 @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  connection               WhatsAppConnection            @relation(fields: [whatsAppConnectionId], references: [id], onDelete: Restrict)
+
+  @@unique([whatsAppConnectionId, groupId, eventIdentity])
+  @@unique([whatsAppConnectionId, groupId, sendRequestId])
+  @@index([groupId, occurredAt, id])
+  @@index([groupId, sendStatus, occurredAt])
+  @@index([expiresAt, id])
+  @@index([whatsAppConnectionId, groupId, providerMessageId])
+  @@map("whatsapp_group_messages")
+}
+
+model WhatsAppGroupReadState {
+  id                String        @id @default(uuid()) @db.Uuid
+  groupId           String        @db.Uuid
+  userId            String        @db.Uuid
+  lastReadAt        DateTime
+  lastReadMessageId String?       @db.Uuid
+  createdAt         DateTime      @default(now())
+  updatedAt         DateTime      @updatedAt
+  group             WhatsAppGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([groupId, userId])
+  @@index([userId, updatedAt])
+  @@map("whatsapp_group_read_states")
+}
+
+model WhatsAppGroupHistoryGap {
+  id        String                        @id @default(uuid()) @db.Uuid
+  groupId   String                        @db.Uuid
+  reason    WhatsAppGroupHistoryGapReason
+  startedAt DateTime?
+  endedAt   DateTime?
+  createdAt DateTime                      @default(now())
+  group     WhatsAppGroup                 @relation(fields: [groupId], references: [id], onDelete: Cascade)
+
+  @@index([groupId, createdAt])
+  @@map("whatsapp_group_history_gaps")
 }
 
 model WhatsAppQuickReply {

@@ -119,6 +119,16 @@ describe('WhatsAppGroupsService', () => {
     );
   });
 
+  it('requires a remotely confirmed admin role for mutations while allowing a member to leave', async () => {
+    info.mockResolvedValue({ success: true, data: groups[1] });
+    await expect(service.authorizeAdministration(connection.id, groups[1]!.JID)).rejects.toThrow(
+      'Somente administradores confirmados podem alterar o grupo.',
+    );
+    await expect(
+      service.authorizeAdministration(connection.id, groups[1]!.JID, true),
+    ).resolves.toMatchObject({ group: { selfRole: 'MEMBER', identityMatched: true } });
+  });
+
   it('fails closed when the feature flag is absent or disabled', async () => {
     const disabled = new WhatsAppGroupsService(
       { get: () => undefined } as never,

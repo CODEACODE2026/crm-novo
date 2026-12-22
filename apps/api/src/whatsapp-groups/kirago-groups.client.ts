@@ -5,6 +5,7 @@ import type {
   KiragoGroupAvatarUnverifiedResponse,
   KiragoGroupIdentityData,
   KiragoGroupListData,
+  KiragoGroupMutationData,
   KiragoGroupsEnvelope,
 } from './kirago-groups.contracts';
 
@@ -45,6 +46,68 @@ export class KiragoGroupsClient {
     });
     return this.http.request<KiragoGroupAvatarUnverifiedResponse>(`/group/avatar?${query}`, {
       headers: { token: instanceToken },
+      authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+    });
+  }
+
+  create(instanceToken: string, name: string, participants: string[]) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroup>>('/group/create', {
+      method: 'POST',
+      headers: { token: instanceToken },
+      body: { Name: name, Participants: participants },
+      authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+    });
+  }
+
+  updateParticipants(
+    instanceToken: string,
+    groupJid: string,
+    phones: string[],
+    action: 'add' | 'remove' | 'promote' | 'demote',
+  ) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroupMutationData>>(
+      '/group/updateparticipants',
+      {
+        method: 'POST',
+        headers: { token: instanceToken },
+        body: { GroupJID: groupJid, Phone: phones, Action: action },
+        authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+      },
+    );
+  }
+
+  updateName(instanceToken: string, groupJid: string, name: string) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroupMutationData>>('/group/name', {
+      method: 'POST',
+      headers: { token: instanceToken },
+      body: { GroupJID: groupJid, Name: name },
+      authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+    });
+  }
+
+  updatePhoto(instanceToken: string, groupJid: string, image: string) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroupMutationData>>('/group/photo', {
+      method: 'POST',
+      headers: { token: instanceToken },
+      body: { GroupJID: groupJid, Image: image },
+      authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+    });
+  }
+
+  updateDescription(instanceToken: string, groupJid: string, description: string) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroupMutationData>>('/group/description', {
+      method: 'POST',
+      headers: { token: instanceToken },
+      body: { groupjid: groupJid, description },
+      authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
+    });
+  }
+
+  leave(instanceToken: string, groupJid: string) {
+    return this.http.request<KiragoGroupsEnvelope<KiragoGroupMutationData>>('/group/leave', {
+      method: 'POST',
+      headers: { token: instanceToken },
+      body: { GroupJID: groupJid },
       authFailureCode: 'KIRAGO_INSTANCE_AUTH_FAILED',
     });
   }

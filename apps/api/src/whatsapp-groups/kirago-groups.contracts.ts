@@ -28,6 +28,11 @@ export type KiragoGroupsEnvelope<T> = {
 
 export type KiragoGroupListData = { Groups?: KiragoGroup[] };
 
+export type KiragoGroupMutationData = {
+  Details?: unknown;
+  PictureID?: string;
+};
+
 export type KiragoGroupIdentityData = {
   jid?: string;
   JID?: string;

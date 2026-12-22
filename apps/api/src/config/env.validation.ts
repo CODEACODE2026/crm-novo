@@ -46,6 +46,10 @@ export function validateEnv(config: EnvConfig) {
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_SEND_MEDIA_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_SEND_STICKER_ENABLED');
   validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ADMIN_CREATE_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ADMIN_PARTICIPANTS_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ADMIN_EDIT_ENABLED');
+  validateOptionalBooleanFlag(config, 'WHATSAPP_GROUPS_ADMIN_LEAVE_ENABLED');
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CACHE_TTL_SECONDS', 5, 300);
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_CLEANUP_INTERVAL_MS', 60_000, 3_600_000);
   validateOptionalIntegerRange(config, 'WHATSAPP_GROUPS_MEDIA_CACHE_TTL_SECONDS', 30, 3_600);

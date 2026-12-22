@@ -61,6 +61,10 @@
 .wg-toolbar {
   justify-content: space-between;
 }
+.wg-toolbar-actions {
+  display: flex;
+  gap: 8px;
+}
 .wg-toolbar strong,
 .wg-toolbar small,
 .wg-group-row strong,
@@ -273,6 +277,120 @@
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 12px;
+}
+.wg-admin-open {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  justify-content: center;
+  margin: 14px 0 4px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.wg-admin-backdrop {
+  position: fixed;
+  z-index: 1000;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgb(0 0 0 / 68%);
+}
+.wg-admin-dialog {
+  display: grid;
+  width: min(100%, 560px);
+  max-height: calc(100dvh - 40px);
+  gap: 14px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  background: var(--surface);
+  box-shadow: 0 24px 80px rgb(0 0 0 / 45%);
+}
+.wg-admin-dialog header,
+.wg-admin-dialog footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.wg-admin-dialog header small,
+.wg-admin-uncertain small {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-muted);
+}
+.wg-admin-dialog header button,
+.wg-admin-dialog footer button,
+.wg-admin-uncertain button {
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 9px 12px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+.wg-admin-dialog label {
+  display: grid;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 700;
+}
+.wg-admin-dialog input:not([type='checkbox']),
+.wg-admin-dialog textarea,
+.wg-admin-dialog select {
+  width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 10px;
+  background: var(--surface-muted);
+  color: var(--text-primary);
+  font: inherit;
+}
+.wg-admin-file {
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 12px;
+}
+.wg-admin-confirm {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  border: 1px solid #8b6b2a;
+  border-radius: 10px;
+  padding: 10px;
+  color: #f3ca74;
+}
+.wg-admin-danger,
+.wg-admin-uncertain {
+  border-radius: 10px;
+  padding: 11px;
+  background: rgb(169 44 56 / 18%);
+  color: #ffb0b8;
+}
+.wg-admin-danger {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.wg-admin-uncertain {
+  display: grid;
+  gap: 7px;
+}
+.wg-admin-dialog footer .wg-admin-primary {
+  border-color: #128c7e;
+  background: #128c7e;
+  color: white;
+}
+.wg-admin-dialog button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 .wg-placeholder {
   display: grid;
@@ -558,6 +676,16 @@
     width: 32px;
     height: 32px;
     flex-basis: 32px;
+  }
+  .wg-admin-backdrop {
+    align-items: end;
+    padding: 0;
+  }
+  .wg-admin-dialog {
+    width: 100%;
+    max-height: 92dvh;
+    border-radius: 18px 18px 0 0;
+    padding: 16px;
   }
 }
 

@@ -27,6 +27,16 @@ import {
   WhatsAppGroupMediaQueryDto,
 } from './dto/whatsapp-group-messages.dto';
 import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
+import { WhatsAppGroupAdminService } from './whatsapp-group-admin.service';
+import {
+  CreateWhatsAppGroupDto,
+  LeaveWhatsAppGroupDto,
+  UpdateWhatsAppGroupDescriptionDto,
+  UpdateWhatsAppGroupNameDto,
+  UpdateWhatsAppGroupParticipantsDto,
+  UpdateWhatsAppGroupPhotoDto,
+  WhatsAppGroupAdminOperationConnectionDto,
+} from './dto/whatsapp-group-admin.dto';
 
 type AuthenticatedRequest = Request & { user: AuthenticatedUser };
 
@@ -38,6 +48,7 @@ export class WhatsAppGroupsController {
     @Inject(WhatsAppGroupMessagesService) private readonly messages: WhatsAppGroupMessagesService,
     @Inject(WhatsAppGroupsRealtimeService) private readonly realtime: WhatsAppGroupsRealtimeService,
     @Inject(WhatsAppGroupSendService) private readonly sendService: WhatsAppGroupSendService,
+    @Inject(WhatsAppGroupAdminService) private readonly adminService: WhatsAppGroupAdminService,
   ) {}
 
   @Get('capabilities')
@@ -58,6 +69,72 @@ export class WhatsAppGroupsController {
   @Get('events')
   events(@Req() request: AuthenticatedRequest, @Res() response: Response) {
     this.realtime.subscribe(request, response, request.user);
+  }
+
+  @Post('admin/groups')
+  createGroup(@Body() dto: CreateWhatsAppGroupDto, @Req() request: AuthenticatedRequest) {
+    return this.adminService.create(dto, request.user.id);
+  }
+
+  @Get('admin/operations/:operationId')
+  adminOperation(
+    @Param('operationId') operationId: string,
+    @Query() query: WhatsAppGroupAdminOperationConnectionDto,
+  ) {
+    return this.adminService.operation(query.connectionId, operationId);
+  }
+
+  @Post('admin/operations/:operationId/reconcile')
+  reconcileAdminOperation(
+    @Param('operationId') operationId: string,
+    @Body() dto: WhatsAppGroupAdminOperationConnectionDto,
+  ) {
+    return this.adminService.reconcile(dto.connectionId, operationId);
+  }
+
+  @Post(':groupJid/admin/participants')
+  updateParticipants(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: UpdateWhatsAppGroupParticipantsDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.adminService.participants(groupJid, dto, request.user.id);
+  }
+
+  @Post(':groupJid/admin/name')
+  updateName(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: UpdateWhatsAppGroupNameDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.adminService.name(groupJid, dto, request.user.id);
+  }
+
+  @Post(':groupJid/admin/photo')
+  updatePhoto(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: UpdateWhatsAppGroupPhotoDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.adminService.photo(groupJid, dto, request.user.id);
+  }
+
+  @Post(':groupJid/admin/description')
+  updateDescription(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: UpdateWhatsAppGroupDescriptionDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.adminService.description(groupJid, dto, request.user.id);
+  }
+
+  @Post(':groupJid/admin/leave')
+  leaveGroup(
+    @Param('groupJid') groupJid: string,
+    @Body() dto: LeaveWhatsAppGroupDto,
+    @Req() request: AuthenticatedRequest,
+  ) {
+    return this.adminService.leave(groupJid, dto, request.user.id);
   }
 
   @Get(':groupJid/messages')

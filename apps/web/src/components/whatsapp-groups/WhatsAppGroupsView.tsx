@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   FileText,
   Image,
   Mic,
@@ -15,10 +16,16 @@ import {
   Smile,
   Square,
   UsersRound,
+  UserPlus,
+  Settings,
+  LogOut,
   X,
 } from 'lucide-react';
 import {
   createWhatsAppGroupsRealtimeEventSource,
+  createWhatsAppGroup,
+  administerWhatsAppGroup,
+  reconcileWhatsAppGroupAdminOperation,
   getWhatsAppGroup,
   getWhatsAppGroupMediaUrl,
   getWhatsAppGroupsCapabilities,
@@ -34,6 +41,8 @@ import {
   type WhatsAppGroupSelfRole,
   type WhatsAppGroupView,
   type WhatsAppGroupsCapabilities,
+  type WhatsAppGroupAdminOperation,
+  ApiError,
 } from '../../lib/crm-api';
 
 type PendingAttachment = {
@@ -111,6 +120,24 @@ export function WhatsAppGroupsView() {
   const recordingStream = useRef<MediaStream | null>(null);
   const recordingChunks = useRef<Blob[]>([]);
   const requestId = useRef<string | null>(null);
+  const adminRequestId = useRef<string | null>(null);
+  const [adminDialog, setAdminDialog] = useState<'create' | 'manage' | null>(null);
+  const [adminTask, setAdminTask] = useState<
+    'name' | 'description' | 'photo' | 'participants' | 'leave'
+  >('name');
+  const [adminName, setAdminName] = useState('');
+  const [adminDescription, setAdminDescription] = useState('');
+  const [adminPhones, setAdminPhones] = useState('');
+  const [adminParticipantAction, setAdminParticipantAction] = useState<
+    'add' | 'remove' | 'promote' | 'demote'
+  >('add');
+  const [adminPhoto, setAdminPhoto] = useState('');
+  const [adminConfirmed, setAdminConfirmed] = useState(false);
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminError, setAdminError] = useState('');
+  const [uncertainOperation, setUncertainOperation] = useState<WhatsAppGroupAdminOperation | null>(
+    null,
+  );
 
   useEffect(() => {
     let active = true;
@@ -309,9 +336,138 @@ export function WhatsAppGroupsView() {
     }
   }
 
+  function changeAdminField(update: () => void) {
+    adminRequestId.current = null;
+    setUncertainOperation(null);
+    setAdminError('');
+    update();
+  }
+
+  function openCreate() {
+    setAdminDialog('create');
+    setAdminName('');
+    setAdminPhones('');
+    setAdminConfirmed(false);
+    setAdminError('');
+    setUncertainOperation(null);
+    adminRequestId.current = null;
+  }
+
+  function openManage() {
+    if (!selected) return;
+    const canAdminister = ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(selected.selfRole);
+    setAdminDialog('manage');
+    setAdminTask(
+      canAdminister && capabilities?.administration.edit
+        ? 'name'
+        : canAdminister && capabilities?.administration.participants
+          ? 'participants'
+          : 'leave',
+    );
+    setAdminName(selected.name);
+    setAdminDescription(selected.topic ?? '');
+    setAdminPhones('');
+    setAdminPhoto('');
+    setAdminConfirmed(false);
+    setAdminError('');
+    setUncertainOperation(null);
+    adminRequestId.current = null;
+  }
+
+  async function submitAdministration() {
+    if (!connectionId || adminBusy) return;
+    const nextRequestId = adminRequestId.current ?? crypto.randomUUID();
+    adminRequestId.current = nextRequestId;
+    const phones = adminPhones
+      .split(/[\s,;]+/)
+      .map((phone) => phone.trim())
+      .filter(Boolean);
+    setAdminBusy(true);
+    setAdminError('');
+    try {
+      if (adminDialog === 'create') {
+        await createWhatsAppGroup({
+          connectionId,
+          requestId: nextRequestId,
+          name: adminName,
+          participants: phones,
+        });
+      } else if (selected) {
+        const common = { connectionId, requestId: nextRequestId };
+        if (adminTask === 'name') {
+          await administerWhatsAppGroup(selected.jid, 'name', { ...common, name: adminName });
+        } else if (adminTask === 'description') {
+          await administerWhatsAppGroup(selected.jid, 'description', {
+            ...common,
+            description: adminDescription,
+          });
+        } else if (adminTask === 'photo') {
+          await administerWhatsAppGroup(selected.jid, 'photo', { ...common, image: adminPhoto });
+        } else if (adminTask === 'participants') {
+          await administerWhatsAppGroup(selected.jid, 'participants', {
+            ...common,
+            phones,
+            action: adminParticipantAction,
+            ...(['remove', 'demote'].includes(adminParticipantAction)
+              ? { confirmed: adminConfirmed }
+              : {}),
+          });
+        } else {
+          await administerWhatsAppGroup(selected.jid, 'leave', {
+            ...common,
+            confirmed: adminConfirmed,
+          });
+        }
+      }
+      adminRequestId.current = null;
+      setAdminDialog(null);
+      await loadGroups(true);
+    } catch (requestError) {
+      if (
+        requestError instanceof ApiError &&
+        requestError.payload &&
+        typeof requestError.payload === 'object'
+      ) {
+        const operation = (requestError.payload as { operation?: WhatsAppGroupAdminOperation })
+          .operation;
+        if (operation) setUncertainOperation(operation);
+      }
+      setAdminError(requestError instanceof Error ? requestError.message : 'Falha administrativa.');
+    } finally {
+      setAdminBusy(false);
+    }
+  }
+
+  async function consultUncertainState() {
+    if (!uncertainOperation) return;
+    setAdminBusy(true);
+    try {
+      const result = await reconcileWhatsAppGroupAdminOperation(
+        connectionId,
+        uncertainOperation.id,
+      );
+      setUncertainOperation(result.operation);
+      setAdminError(
+        result.stateMatched
+          ? 'Estado remoto confirmou a operação. As informações foram atualizadas.'
+          : 'Estado consultado, mas o resultado continua incerto. Não repita a operação.',
+      );
+      if (result.stateMatched) await loadGroups(true);
+    } catch (requestError) {
+      setAdminError(
+        requestError instanceof Error ? requestError.message : 'Falha ao consultar estado.',
+      );
+    } finally {
+      setAdminBusy(false);
+    }
+  }
+
   const visibleGroups = useMemo(
     () => filterWhatsAppGroups(groups, filter, search),
     [filter, groups, search],
+  );
+  const selectedCanAdminister = Boolean(
+    selected && ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(selected.selfRole),
   );
 
   return (
@@ -328,14 +484,26 @@ export function WhatsAppGroupsView() {
               manual
             </small>
           </div>
-          <button
-            className="wg-icon-button"
-            type="button"
-            onClick={() => void loadGroups(true)}
-            aria-label="Atualizar grupos"
-          >
-            <RefreshCw size={18} />
-          </button>
+          <div className="wg-toolbar-actions">
+            {capabilities?.administration.create ? (
+              <button
+                className="wg-icon-button"
+                type="button"
+                onClick={openCreate}
+                aria-label="Criar grupo"
+              >
+                <UserPlus size={18} />
+              </button>
+            ) : null}
+            <button
+              className="wg-icon-button"
+              type="button"
+              onClick={() => void loadGroups(true)}
+              aria-label="Atualizar grupos"
+            >
+              <RefreshCw size={18} />
+            </button>
+          </div>
         </div>
         <label className="wg-connection-label">
           Conexão
@@ -587,6 +755,13 @@ export function WhatsAppGroupsView() {
                 <small>
                   {roleLabels[selected.selfRole]} · {selected.participantCount} participantes
                 </small>
+                {(selectedCanAdminister && capabilities?.administration.edit) ||
+                (selectedCanAdminister && capabilities?.administration.participants) ||
+                capabilities?.administration.leave ? (
+                  <button className="wg-admin-open" type="button" onClick={openManage}>
+                    <Settings size={16} /> Administrar grupo
+                  </button>
+                ) : null}
                 <h3>
                   <UsersRound size={18} /> Participantes
                 </h3>
@@ -616,6 +791,193 @@ export function WhatsAppGroupsView() {
           </div>
         )}
       </main>
+      {adminDialog ? (
+        <div className="wg-admin-backdrop" role="presentation">
+          <section
+            className="wg-admin-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label={adminDialog === 'create' ? 'Criar grupo' : 'Administrar grupo'}
+          >
+            <header>
+              <div>
+                <strong>
+                  {adminDialog === 'create' ? 'Criar grupo' : `Administrar ${selected?.name ?? ''}`}
+                </strong>
+                <small>Operações remotas são auditadas e nunca repetidas automaticamente.</small>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAdminDialog(null)}
+                aria-label="Fechar administração"
+              >
+                <X size={18} />
+              </button>
+            </header>
+            {adminDialog === 'manage' ? (
+              <label>
+                Operação
+                <select
+                  value={adminTask}
+                  onChange={(event) =>
+                    changeAdminField(() => {
+                      setAdminTask(event.target.value as typeof adminTask);
+                      setAdminConfirmed(false);
+                    })
+                  }
+                >
+                  {selectedCanAdminister && capabilities?.administration.edit ? (
+                    <>
+                      <option value="name">Alterar nome</option>
+                      <option value="description">Alterar descrição</option>
+                      <option value="photo">Alterar foto JPEG</option>
+                    </>
+                  ) : null}
+                  {selectedCanAdminister && capabilities?.administration.participants ? (
+                    <option value="participants">Gerenciar participantes/admins</option>
+                  ) : null}
+                  {capabilities?.administration.leave ? (
+                    <option value="leave">Sair do grupo</option>
+                  ) : null}
+                </select>
+              </label>
+            ) : null}
+            {adminDialog === 'create' || adminTask === 'name' ? (
+              <label>
+                Nome
+                <input
+                  value={adminName}
+                  maxLength={100}
+                  onChange={(event) => changeAdminField(() => setAdminName(event.target.value))}
+                />
+              </label>
+            ) : null}
+            {adminTask === 'description' && adminDialog === 'manage' ? (
+              <label>
+                Descrição
+                <textarea
+                  value={adminDescription}
+                  maxLength={2048}
+                  rows={4}
+                  onChange={(event) =>
+                    changeAdminField(() => setAdminDescription(event.target.value))
+                  }
+                />
+              </label>
+            ) : null}
+            {adminTask === 'photo' && adminDialog === 'manage' ? (
+              <label className="wg-admin-file">
+                <Camera size={18} /> Foto JPEG
+                <input
+                  type="file"
+                  accept="image/jpeg"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (!file) return;
+                    void fileDataUrl(file).then((dataUrl) =>
+                      changeAdminField(() => setAdminPhoto(dataUrl)),
+                    );
+                  }}
+                />
+                <small>
+                  {adminPhoto
+                    ? 'JPEG preparado para envio.'
+                    : 'Selecione uma imagem JPEG de até 5 MB.'}
+                </small>
+              </label>
+            ) : null}
+            {adminDialog === 'create' || adminTask === 'participants' ? (
+              <label>
+                {adminDialog === 'create' ? 'Participantes' : 'Telefones alvo'}
+                <textarea
+                  value={adminPhones}
+                  rows={3}
+                  placeholder="Um telefone por linha"
+                  onChange={(event) => changeAdminField(() => setAdminPhones(event.target.value))}
+                />
+              </label>
+            ) : null}
+            {adminTask === 'participants' && adminDialog === 'manage' ? (
+              <label>
+                Ação
+                <select
+                  value={adminParticipantAction}
+                  onChange={(event) =>
+                    changeAdminField(() => {
+                      setAdminParticipantAction(
+                        event.target.value as typeof adminParticipantAction,
+                      );
+                      setAdminConfirmed(false);
+                    })
+                  }
+                >
+                  <option value="add">Adicionar</option>
+                  <option value="remove">Remover</option>
+                  <option value="promote">Promover a admin</option>
+                  <option value="demote">Rebaixar admin</option>
+                </select>
+              </label>
+            ) : null}
+            {adminDialog === 'manage' &&
+            ((adminTask === 'participants' &&
+              ['remove', 'demote'].includes(adminParticipantAction)) ||
+              adminTask === 'leave') ? (
+              <label className="wg-admin-confirm">
+                <input
+                  type="checkbox"
+                  checked={adminConfirmed}
+                  onChange={(event) => setAdminConfirmed(event.target.checked)}
+                />
+                Confirmo explicitamente esta ação destrutiva e revisei o grupo e os alvos.
+              </label>
+            ) : null}
+            {adminTask === 'leave' && adminDialog === 'manage' ? (
+              <p className="wg-admin-danger">
+                <LogOut size={17} /> A conexão deixará de participar deste grupo.
+              </p>
+            ) : null}
+            {adminError ? <p className="wg-composer-error">{adminError}</p> : null}
+            {uncertainOperation ? (
+              <div className="wg-admin-uncertain">
+                <strong>Resultado incerto · não repetir</strong>
+                <small>Operação {uncertainOperation.id}</small>
+                <button
+                  type="button"
+                  disabled={adminBusy}
+                  onClick={() => void consultUncertainState()}
+                >
+                  Consultar estado remoto
+                </button>
+              </div>
+            ) : null}
+            <footer>
+              <button type="button" onClick={() => setAdminDialog(null)}>
+                Cancelar
+              </button>
+              <button
+                type="button"
+                className="wg-admin-primary"
+                disabled={
+                  adminBusy ||
+                  Boolean(uncertainOperation) ||
+                  (adminDialog === 'manage' && adminTask === 'leave' && !adminConfirmed) ||
+                  (adminDialog === 'manage' &&
+                    adminTask === 'participants' &&
+                    ['remove', 'demote'].includes(adminParticipantAction) &&
+                    !adminConfirmed)
+                }
+                onClick={() => void submitAdministration()}
+              >
+                {adminBusy
+                  ? 'Processando…'
+                  : adminDialog === 'create'
+                    ? 'Criar grupo'
+                    : 'Confirmar operação'}
+              </button>
+            </footer>
+          </section>
+        </div>
+      ) : null}
     </section>
   );
 }

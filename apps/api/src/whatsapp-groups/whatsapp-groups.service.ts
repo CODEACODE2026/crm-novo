@@ -84,11 +84,41 @@ export class WhatsAppGroupsService {
         reason: downloads ? null : 'DISABLED_BY_DEFAULT',
         transientCache: true,
       },
-      administration: false,
+      administration: {
+        create: this.flag('WHATSAPP_GROUPS_ADMIN_CREATE_ENABLED'),
+        participants: this.flag('WHATSAPP_GROUPS_ADMIN_PARTICIPANTS_ENABLED'),
+        edit: this.flag('WHATSAPP_GROUPS_ADMIN_EDIT_ENABLED'),
+        leave: this.flag('WHATSAPP_GROUPS_ADMIN_LEAVE_ENABLED'),
+      },
     } as const;
   }
 
   async authorizeMessaging(connectionId: string, groupJid: string) {
+    const { instanceToken, group } = await this.groupAuthorization(connectionId, groupJid);
+    if (group.isAnnounce && !['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole)) {
+      throw new ForbiddenException('Somente administradores podem enviar neste grupo de anuncios.');
+    }
+    return { instanceToken, group };
+  }
+
+  async authorizeConnection(connectionId: string) {
+    this.assertEnabled();
+    const connection = await this.connection(connectionId);
+    return {
+      instanceToken: this.encryption.decrypt(connection.providerTokenEncrypted),
+      connection,
+    };
+  }
+
+  async authorizeAdministration(connectionId: string, groupJid: string, allowMember = false) {
+    const authorization = await this.groupAuthorization(connectionId, groupJid);
+    if (!allowMember && !['OWNER', 'SUPERADMIN', 'ADMIN'].includes(authorization.group.selfRole)) {
+      throw new ForbiddenException('Somente administradores confirmados podem alterar o grupo.');
+    }
+    return authorization;
+  }
+
+  private async groupAuthorization(connectionId: string, groupJid: string) {
     this.assertEnabled();
     this.assertGroupJid(groupJid);
     const connection = await this.connection(connectionId);
@@ -107,10 +137,13 @@ export class WhatsAppGroupsService {
     if (!group.identityMatched) {
       throw new ForbiddenException('Identidade da conexao nao confirmada como participante.');
     }
-    if (group.isAnnounce && !['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole)) {
-      throw new ForbiddenException('Somente administradores podem enviar neste grupo de anuncios.');
-    }
     return { instanceToken, group };
+  }
+
+  async refreshAfterAdministration(connectionId: string, groupJid?: string) {
+    this.cache.delete(connectionId);
+    const groups = await this.groupsForConnection(connectionId, true);
+    return groupJid ? (groups.find((group) => group.jid === groupJid) ?? null) : groups;
   }
 
   async connections() {
@@ -243,6 +276,14 @@ export class WhatsAppGroupsService {
             update: { isAdmin: participant.isAdmin, isSuperAdmin: participant.isSuperAdmin },
           });
         }
+        await tx.whatsAppGroupMembership.deleteMany({
+          where: {
+            groupId: stored.id,
+            ...(group.participants.length
+              ? { participantJid: { notIn: group.participants.map((item) => item.jid) } }
+              : {}),
+          },
+        });
       }
     });
   }

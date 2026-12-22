@@ -918,7 +918,20 @@ export interface WhatsAppGroupsCapabilities {
     replies: { text: boolean; sticker: boolean; media: false };
   };
   mediaOnDemand: { enabled: boolean; reason: string | null; transientCache: true };
-  administration: false;
+  administration: { create: boolean; participants: boolean; edit: boolean; leave: boolean };
+}
+
+export interface WhatsAppGroupAdminOperation {
+  id: string;
+  operation: string;
+  status: 'PENDING' | 'CONFIRMED' | 'UNCERTAIN' | 'FAILED';
+  errorCode: string | null;
+  groupJid: string | null;
+  targetCount: number;
+  stateCheckCount: number;
+  lastStateCheckedAt: string | null;
+  createdAt: string;
+  confirmedAt: string | null;
 }
 
 export type WhatsAppGroupRetentionPolicy =
@@ -4412,6 +4425,48 @@ export function sendWhatsAppGroupMessage(groupJid: string, input: SendWhatsAppGr
     `/whatsapp-groups/${encodeURIComponent(groupJid)}/messages`,
     { method: 'POST', body: JSON.stringify(input) },
   );
+}
+
+type WhatsAppGroupAdminResult = {
+  operation: WhatsAppGroupAdminOperation;
+  group?: WhatsAppGroupView | WhatsAppGroupView[] | null;
+  deduplicated?: boolean;
+  repeated?: false;
+};
+
+export function createWhatsAppGroup(input: {
+  connectionId: string;
+  requestId: string;
+  name: string;
+  participants: string[];
+}) {
+  return apiFetch<WhatsAppGroupAdminResult>('/whatsapp-groups/admin/groups', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function administerWhatsAppGroup(
+  groupJid: string,
+  action: 'participants' | 'name' | 'photo' | 'description' | 'leave',
+  input: Record<string, unknown>,
+) {
+  return apiFetch<WhatsAppGroupAdminResult>(
+    `/whatsapp-groups/${encodeURIComponent(groupJid)}/admin/${action}`,
+    { method: 'POST', body: JSON.stringify(input) },
+  );
+}
+
+export function reconcileWhatsAppGroupAdminOperation(connectionId: string, operationId: string) {
+  return apiFetch<{
+    operation: WhatsAppGroupAdminOperation;
+    group?: WhatsAppGroupView | null;
+    stateMatched: boolean;
+    reason?: string;
+  }>(`/whatsapp-groups/admin/operations/${encodeURIComponent(operationId)}/reconcile`, {
+    method: 'POST',
+    body: JSON.stringify({ connectionId }),
+  });
 }
 
 export function getWhatsAppGroupMediaUrl(

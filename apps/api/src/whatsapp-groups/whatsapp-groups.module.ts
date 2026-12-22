@@ -12,6 +12,7 @@ import { WhatsAppGroupsRealtimeService } from './whatsapp-groups-realtime.servic
 import { WhatsAppGroupsCleanupService } from './whatsapp-groups-cleanup.service';
 import { WhatsAppGroupMediaCacheService } from './whatsapp-group-media-cache.service';
 import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
+import { WhatsAppGroupAdminService } from './whatsapp-group-admin.service';
 
 @Module({
   imports: [AuthModule, PrismaModule],
@@ -27,6 +28,7 @@ import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
     WhatsAppGroupsCleanupService,
     WhatsAppGroupMediaCacheService,
     WhatsAppGroupSendService,
+    WhatsAppGroupAdminService,
   ],
   exports: [WhatsAppGroupMessagesService],
 })

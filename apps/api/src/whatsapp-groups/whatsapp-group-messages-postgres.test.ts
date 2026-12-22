@@ -45,9 +45,44 @@ describePg('WhatsApp group retention on disposable PostgreSQL', () => {
   });
 
   afterAll(async () => {
+    await prisma.whatsAppGroupAdminOperation.deleteMany({
+      where: { whatsAppConnectionId: connectionId },
+    });
     await prisma.whatsAppGroup.deleteMany({ where: { whatsAppConnectionId: connectionId } });
     await prisma.whatsAppConnection.deleteMany({ where: { id: connectionId } });
     await prisma.$disconnect();
+  });
+
+  it('serializes unresolved administrative scopes and permits a new operation after confirmation', async () => {
+    const scopeKey = `${connectionId}:120363000074@g.us:PARTICIPANTS`;
+    const create = (id: string, requestId: string) =>
+      prisma.whatsAppGroupAdminOperation.create({
+        data: {
+          id,
+          whatsAppConnectionId: connectionId,
+          groupJid: '120363000074@g.us',
+          requestId,
+          scopeKey,
+          operation: 'PARTICIPANTS_ADD',
+          payloadFingerprint: id.replaceAll('-', '').padEnd(64, 'a').slice(0, 64),
+          status: 'UNCERTAIN',
+        },
+      });
+    const concurrent = await Promise.allSettled([
+      create('74444444-4444-4444-8444-444444444441', '74444444-4444-4444-8444-444444444451'),
+      create('74444444-4444-4444-8444-444444444442', '74444444-4444-4444-8444-444444444452'),
+    ]);
+    expect(concurrent.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const stored = await prisma.whatsAppGroupAdminOperation.findFirstOrThrow({
+      where: { scopeKey },
+    });
+    await prisma.whatsAppGroupAdminOperation.update({
+      where: { id: stored.id },
+      data: { status: 'CONFIRMED', confirmedAt: new Date() },
+    });
+    await expect(
+      create('74444444-4444-4444-8444-444444444443', '74444444-4444-4444-8444-444444444453'),
+    ).resolves.toMatchObject({ status: 'UNCERTAIN' });
   });
 
   it('deduplicates atomically, caps retention by proven ephemeral expiry and cleans in a bounded batch', async () => {

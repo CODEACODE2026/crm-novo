@@ -45,6 +45,12 @@ describe('WhatsAppGroupsView', () => {
     expect(source).toContain('Gravar áudio');
     expect(source).toContain('O histórico pode conter lacunas');
     expect(source).toContain('sendWhatsAppGroupMessage');
+    expect(source).toContain('Criar grupo');
+    expect(source).toContain('Administrar grupo');
+    expect(source).toContain('Gerenciar participantes/admins');
+    expect(source).toContain('Confirmo explicitamente esta ação destrutiva');
+    expect(source).toContain('Consultar estado remoto');
+    expect(source).toContain('Resultado incerto · não repetir');
     expect(source).not.toContain('sendWhatsAppMessage');
     expect(source).not.toContain('createClient');
     expect(source).not.toContain('PaymentIntent');
@@ -57,5 +63,7 @@ describe('WhatsAppGroupsView', () => {
     expect(css).toContain('.wg-shell.wg-has-selection .wg-detail-panel');
     expect(css).toContain('.wg-shell * {\n  box-sizing: border-box;');
     expect(css).toContain('grid-template-columns: 32px 32px minmax(0, 1fr) 32px 32px;');
+    expect(css).toContain('.wg-admin-dialog');
+    expect(css).toContain('max-height: 92dvh;');
   });
 });

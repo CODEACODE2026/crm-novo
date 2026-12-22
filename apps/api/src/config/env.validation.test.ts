@@ -25,6 +25,10 @@ describe('validateEnv', () => {
     'WHATSAPP_GROUPS_SEND_MEDIA_ENABLED',
     'WHATSAPP_GROUPS_SEND_STICKER_ENABLED',
     'WHATSAPP_GROUPS_MEDIA_DOWNLOAD_ENABLED',
+    'WHATSAPP_GROUPS_ADMIN_CREATE_ENABLED',
+    'WHATSAPP_GROUPS_ADMIN_PARTICIPANTS_ENABLED',
+    'WHATSAPP_GROUPS_ADMIN_EDIT_ENABLED',
+    'WHATSAPP_GROUPS_ADMIN_LEAVE_ENABLED',
   ])('keeps %s disabled by default and validates the kill switch', (key) => {
     expect(validateEnv({ NODE_ENV: 'test' })[key]).toBeUndefined();
     expect(validateEnv({ [key]: 'false' })).toMatchObject({ [key]: 'false' });

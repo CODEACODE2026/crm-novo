@@ -371,14 +371,50 @@ export class WhatsAppGroupSendService {
   }
 
   private decodeBase64(value: string, expectedMime: string) {
-    const dataUrl = /^data:([^;,]+);base64,([A-Za-z0-9+/=]+)$/.exec(value);
-    const encoded = dataUrl ? dataUrl[2]! : value;
-    if (dataUrl && dataUrl[1]!.toLowerCase() !== expectedMime.toLowerCase()) {
-      throw new BadRequestException('MIME do arquivo divergente.');
+    const dataUrlPrefix = 'data:';
+    const base64Marker = ';base64,';
+    let encoded = value;
+
+    if (value.startsWith(dataUrlPrefix)) {
+      const markerIndex = value.indexOf(base64Marker, dataUrlPrefix.length);
+      if (markerIndex < 0) throw new BadRequestException('Base64 invalido.');
+      const mimeType = value.slice(dataUrlPrefix.length, markerIndex);
+      if (!mimeType || mimeType.toLowerCase() !== expectedMime.toLowerCase()) {
+        throw new BadRequestException('MIME do arquivo divergente.');
+      }
+      encoded = value.slice(markerIndex + base64Marker.length);
     }
-    if (!encoded || encoded.length % 4 !== 0) throw new BadRequestException('Base64 invalido.');
+
+    const maximumBytes = this.maxFileBytes();
+    const maximumEncodedLength = Math.ceil(maximumBytes / 3) * 4;
+    if (!encoded || encoded.length > maximumEncodedLength || encoded.length % 4 !== 0) {
+      throw new BadRequestException('Base64 invalido.');
+    }
+
+    let padding = 0;
+    for (let index = 0; index < encoded.length; index += 1) {
+      const code = encoded.charCodeAt(index);
+      const base64Character =
+        (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) ||
+        (code >= 48 && code <= 57) ||
+        code === 43 ||
+        code === 47;
+      if (base64Character && padding === 0) continue;
+      if (code === 61 && index >= encoded.length - 2) {
+        padding += 1;
+        continue;
+      }
+      throw new BadRequestException('Base64 invalido.');
+    }
+    if (padding > 2) throw new BadRequestException('Base64 invalido.');
+
+    const decodedLength = (encoded.length / 4) * 3 - padding;
+    if (decodedLength <= 0 || decodedLength > maximumBytes) {
+      throw new BadRequestException('Base64 invalido.');
+    }
     const buffer = Buffer.from(encoded, 'base64');
-    if (buffer.toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '')) {
+    if (buffer.length !== decodedLength || buffer.toString('base64') !== encoded) {
       throw new BadRequestException('Base64 invalido.');
     }
     return buffer;
@@ -447,14 +483,16 @@ export class WhatsAppGroupSendService {
   }
 
   private matchesSha256(buffer: Buffer, expected: string) {
-    const normalized = expected.trim().replace(/=+$/, '').toLowerCase();
-    const base64 = createHash('sha256')
-      .update(buffer)
-      .digest('base64')
-      .replace(/=+$/, '')
-      .toLowerCase();
+    const normalized = this.stripBase64Padding(expected.trim()).toLowerCase();
+    const base64 = this.stripBase64Padding(createHash('sha256').update(buffer).digest('base64'));
     const hex = createHash('sha256').update(buffer).digest('hex').toLowerCase();
-    return normalized === base64 || normalized === hex;
+    return normalized === base64.toLowerCase() || normalized === hex;
+  }
+
+  private stripBase64Padding(value: string) {
+    let end = value.length;
+    while (end > 0 && value.charCodeAt(end - 1) === 61) end -= 1;
+    return value.slice(0, end);
   }
 
   private isUncertain(error: unknown) {

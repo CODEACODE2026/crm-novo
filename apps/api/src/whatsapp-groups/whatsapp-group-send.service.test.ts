@@ -79,6 +79,26 @@ function harness(sendText: ReturnType<typeof vi.fn>) {
   return { service, prisma, groups };
 }
 
+function base64Decoder(maximumBytes = 16_777_216) {
+  const service = new WhatsAppGroupSendService(
+    {
+      get: (key: string) =>
+        key === 'WHATSAPP_GROUPS_MEDIA_MAX_FILE_BYTES' ? String(maximumBytes) : undefined,
+    } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+  );
+  return (value: string, mimeType = 'image/webp') =>
+    (
+      service as unknown as {
+        decodeBase64(input: string, expectedMime: string): Buffer;
+      }
+    ).decodeBase64(value, mimeType);
+}
+
 describe('WhatsAppGroupSendService', () => {
   it('sends text to the exact group JID once and deduplicates the same request id', async () => {
     const sendText = vi.fn().mockResolvedValue({
@@ -136,6 +156,43 @@ describe('WhatsAppGroupSendService', () => {
       service.send(groupJid, { connectionId, requestId, type: 'TEXT', text: 'bloqueado' }),
     ).rejects.toThrow('Capability de envio desabilitada.');
     expect(authorizeMessaging).not.toHaveBeenCalled();
+  });
+
+  it('accepts canonical raw Base64 and data URIs without changing the media content', () => {
+    const decode = base64Decoder();
+    const content = Buffer.from('private-sticker');
+    const encoded = content.toString('base64');
+
+    expect(decode(encoded)).toEqual(content);
+    expect(decode(`data:IMAGE/WEBP;base64,${encoded}`)).toEqual(content);
+  });
+
+  it.each([
+    ['', 'image/webp'],
+    ['YQ=', 'image/webp'],
+    ['YQ======', 'image/webp'],
+    ['Y=Q=', 'image/webp'],
+    ['YQ==AAAA', 'image/webp'],
+    ['YQ!@', 'image/webp'],
+    ['data:image/webp,YQ==', 'image/webp'],
+    ['data:image/png;base64,YQ==', 'image/webp'],
+    ['data:image/webp;base64,YQ===', 'image/webp'],
+  ])('rejects malformed or mismatched Base64 input %#', (value, mimeType) => {
+    expect(() => base64Decoder()(value, mimeType)).toThrow();
+  });
+
+  it('rejects encoded content above the configured byte limit before decoding', () => {
+    const decode = base64Decoder(3);
+    expect(() => decode(Buffer.from('four').toString('base64'))).toThrow('Base64 invalido.');
+  });
+
+  it('scans a large hostile Base64 input in bounded linear time', () => {
+    const decode = base64Decoder();
+    const hostile = `${'A'.repeat(999_996)}====`;
+    const startedAt = performance.now();
+
+    expect(() => decode(hostile)).toThrow('Base64 invalido.');
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
   });
 
   it('downloads a sticker only from the private cached reference and verifies integrity', async () => {

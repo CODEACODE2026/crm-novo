@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { filterWhatsAppGroups } from './WhatsAppGroupsView';
+import { countWhatsAppGroups, filterWhatsAppGroups } from './WhatsAppGroupsView';
 import type { WhatsAppGroupView } from '../../lib/crm-api';
 
 const fixture = (overrides: Partial<WhatsAppGroupView>): WhatsAppGroupView => ({
@@ -29,7 +29,14 @@ describe('WhatsAppGroupsView', () => {
 
     expect(filterWhatsAppGroups(groups, 'ADMINISTERED', '')).toHaveLength(1);
     expect(filterWhatsAppGroups(groups, 'PARTICIPATING', '')[0]?.name).toBe('Parceiros');
+    expect(filterWhatsAppGroups(groups, 'UNKNOWN', '')[0]?.name).toBe('Sem identidade');
     expect(filterWhatsAppGroups(groups, 'ALL', 'campo')[0]?.name).toBe('Operação');
+    expect(countWhatsAppGroups(groups)).toEqual({
+      ALL: 3,
+      ADMINISTERED: 1,
+      PARTICIPATING: 1,
+      UNKNOWN: 1,
+    });
   });
 
   it('keeps messaging isolated and exposes guarded send, media and retention controls', () => {
@@ -54,11 +61,16 @@ describe('WhatsAppGroupsView', () => {
     expect(source).not.toContain('sendWhatsAppMessage');
     expect(source).not.toContain('createClient');
     expect(source).not.toContain('PaymentIntent');
+    expect(source).toContain('Participante não identificado');
+    expect(source).toContain('Copiar identificador técnico completo');
+    expect(source).toContain('Identidade pendente');
   });
 
   it('has a dedicated mobile list/detail transition', () => {
     const css = readFileSync(new URL('../../app/globals.css', import.meta.url), 'utf8');
     expect(css).toContain('@media (max-width: 760px)');
+    expect(css).toContain('@container (min-width: 1200px)');
+    expect(css).toContain('@container (max-width: 1199px)');
     expect(css).toContain('.wg-shell.wg-has-selection .wg-list-panel');
     expect(css).toContain('.wg-shell.wg-has-selection .wg-detail-panel');
     expect(css).toContain('.wg-shell * {\n  box-sizing: border-box;');

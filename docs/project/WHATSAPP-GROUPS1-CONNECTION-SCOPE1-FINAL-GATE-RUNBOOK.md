@@ -6,7 +6,7 @@ chamadas KiraGo.
 
 ## 1. Invariantes
 
-- Node obrigatório: `v22.16.0`; pnpm `12.3.4`; Prisma Client/CLI `6.19.3`.
+- Node obrigatório: `v22.16.0`; pnpm `12.10.0`; Prisma Client/CLI `6.19.3`.
 - PostgreSQL alvo: `12.22`, com `pgcrypto` disponível.
 - O candidato deve declarar schema 75 e incluir os inspetores compilados de Auth 68, PIX 71,
   Grupos 71–74 e Grupos 74–75.

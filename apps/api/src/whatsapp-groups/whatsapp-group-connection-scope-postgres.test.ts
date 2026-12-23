@@ -79,6 +79,22 @@ describePg('WhatsApp group connection scope on disposable PostgreSQL', () => {
       data: { status: 'CONNECTED', connected: true, loggedIn: true },
     });
     await expect(service.isAuthorized(connectionId)).resolves.toBe(true);
+
+    const reconnectLease = await service.captureAuthorized(connectionId);
+    await expect(service.assertCurrent(reconnectLease)).resolves.toBeUndefined();
+    await prisma.whatsAppConnection.update({
+      where: { id: connectionId },
+      data: { providerTokenEncrypted: 'replacement-session-token' },
+    });
+    await expect(service.assertCurrent(reconnectLease)).rejects.toThrow(
+      'Autorizacao ou identidade da conexao mudou durante a operacao de grupos.',
+    );
+    await prisma.whatsAppConnection.update({
+      where: { id: connectionId },
+      data: { providerTokenEncrypted: 'not-used' },
+    });
+
+    const authorizationLease = await service.captureAuthorized(connectionId);
     await prisma.whatsAppGroup.create({
       data: { whatsAppConnectionId: connectionId, jid: `${randomUUID()}@g.us`, name: 'Preservado' },
     });
@@ -86,6 +102,9 @@ describePg('WhatsApp group connection scope on disposable PostgreSQL', () => {
       connectionId,
       { authorized: false, requestId: randomUUID(), expectedVersion: 1 },
       actorUserId,
+    );
+    await expect(service.assertCurrent(authorizationLease)).rejects.toThrow(
+      'Grupos nao autorizados para esta conexao WhatsApp.',
     );
     await expect(
       prisma.whatsAppGroup.count({ where: { whatsAppConnectionId: connectionId } }),

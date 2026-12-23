@@ -32,7 +32,7 @@ Na raiz do projeto:
 
 ```bash
 corepack enable
-corepack prepare pnpm@12.3.4 --activate
+corepack prepare pnpm@12.10.0 --activate
 pnpm install
 ```
 

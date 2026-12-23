@@ -5,6 +5,7 @@ export enum WhatsAppGroupRoleFilter {
   ALL = 'ALL',
   ADMINISTERED = 'ADMINISTERED',
   PARTICIPATING = 'PARTICIPATING',
+  UNKNOWN = 'UNKNOWN',
 }
 
 export class ListWhatsAppGroupsDto {

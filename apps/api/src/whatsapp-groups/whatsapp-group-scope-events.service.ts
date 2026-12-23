@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 
-export type WhatsAppGroupScopeChange = { connectionId: string; authorized: boolean };
+export type WhatsAppGroupScopeChange = {
+  connectionId: string;
+  authorized: boolean;
+  authorizationVersion?: number;
+};
 
 @Injectable()
 export class WhatsAppGroupScopeEventsService {

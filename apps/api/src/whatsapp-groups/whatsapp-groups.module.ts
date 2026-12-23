@@ -15,6 +15,7 @@ import { WhatsAppGroupSendService } from './whatsapp-group-send.service';
 import { WhatsAppGroupAdminService } from './whatsapp-group-admin.service';
 import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
 import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
+import { WhatsAppGroupIdentityResolverService } from './whatsapp-group-identity-resolver.service';
 
 @Module({
   imports: [AuthModule, PrismaModule],
@@ -33,6 +34,7 @@ import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.s
     WhatsAppGroupAdminService,
     WhatsAppGroupConnectionScopeService,
     WhatsAppGroupScopeEventsService,
+    WhatsAppGroupIdentityResolverService,
   ],
   exports: [WhatsAppGroupMessagesService, WhatsAppGroupConnectionScopeService],
 })

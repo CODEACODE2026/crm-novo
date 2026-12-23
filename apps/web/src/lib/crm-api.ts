@@ -973,7 +973,13 @@ export interface WhatsAppGroupView {
   name: string;
   ownerJid: string | null;
   topic: string | null;
-  participants: Array<{ jid: string; isAdmin: boolean; isSuperAdmin: boolean }>;
+  participants: Array<{
+    jid: string;
+    displayName: string | null;
+    identityStatus: 'LOCAL_EXACT' | 'UNRESOLVED';
+    isAdmin: boolean;
+    isSuperAdmin: boolean;
+  }>;
   participantCount: number;
   selfRole: WhatsAppGroupSelfRole;
   identityMatched: boolean;

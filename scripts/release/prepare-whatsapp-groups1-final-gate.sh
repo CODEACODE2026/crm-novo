@@ -19,8 +19,8 @@ artifact_prefix="WHATSAPP-GROUPS1-CONNECTION-SCOPE1"
   echo "Node v22.16.0 is required; found $node_version" >&2
   exit 1
 }
-[[ "$pnpm_version" == "12.3.4" ]] || {
-  echo "pnpm 12.3.4 is required; found $pnpm_version" >&2
+[[ "$pnpm_version" == "12.10.0" ]] || {
+  echo "pnpm 12.10.0 is required; found $pnpm_version" >&2
   exit 1
 }
 [[ -n "$branch" ]] || { echo "candidate must be on a named branch" >&2; exit 1; }
@@ -171,7 +171,7 @@ GIT_COMMIT=$commit
 GIT_TREE=$tree
 GIT_BRANCH=$branch
 NODE_VERSION=22.16.0
-PNPM_VERSION=12.3.4
+PNPM_VERSION=12.10.0
 PRISMA_VERSION=6.19.3
 SCHEMA_COMPATIBILITY=74-75
 AUTH_SCHEMA=68_PRESERVED

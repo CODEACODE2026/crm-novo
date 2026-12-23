@@ -68,7 +68,33 @@ describe('WhatsAppGroupConnectionScopeService', () => {
     expect(emit).toHaveBeenCalledWith({
       connectionId: '11111111-1111-4111-8111-111111111111',
       authorized: false,
+      authorizationVersion: 5,
     });
+  });
+
+  it('detects authorization and session identity changes for the same UUID and phone', async () => {
+    const record = {
+      id: '11111111-1111-4111-8111-111111111111',
+      provider: 'KIRAGO',
+      providerUserId: 'provider-user',
+      providerInstanceName: 'principal',
+      providerTokenEncrypted: 'encrypted-session-a',
+      phone: '5544999999999',
+      groupsAuthorized: true,
+      groupsAuthorizationVersion: 4,
+    };
+    const findUnique = vi.fn().mockResolvedValue({ ...record });
+    const service = new WhatsAppGroupConnectionScopeService(
+      { whatsAppConnection: { findUnique } } as never,
+      { emit: vi.fn() } as never,
+    );
+    const lease = await service.captureAuthorized(record.id);
+
+    findUnique.mockResolvedValueOnce({ ...record, providerTokenEncrypted: 'encrypted-session-b' });
+    await expect(service.assertCurrent(lease)).rejects.toBeInstanceOf(ForbiddenException);
+
+    findUnique.mockResolvedValueOnce({ ...record, groupsAuthorizationVersion: 5 });
+    await expect(service.assertCurrent(lease)).rejects.toBeInstanceOf(ForbiddenException);
   });
 
   it('rejects a stale concurrent version without writing an audit', async () => {

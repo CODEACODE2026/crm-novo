@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  Check,
   Camera,
   FileText,
   Image,
@@ -19,6 +20,8 @@ import {
   UserPlus,
   Settings,
   LogOut,
+  Copy,
+  Info,
   X,
 } from 'lucide-react';
 import {
@@ -53,11 +56,12 @@ type PendingAttachment = {
   ptt?: boolean;
 };
 
-type GroupFilter = 'ALL' | 'ADMINISTERED' | 'PARTICIPATING';
+type GroupFilter = 'ALL' | 'ADMINISTERED' | 'PARTICIPATING' | 'UNKNOWN';
 const filters: Array<{ id: GroupFilter; label: string }> = [
   { id: 'ALL', label: 'Todos' },
   { id: 'ADMINISTERED', label: 'Administro' },
   { id: 'PARTICIPATING', label: 'Participo' },
+  { id: 'UNKNOWN', label: 'Não identificados' },
 ];
 const roleLabels: Record<WhatsAppGroupSelfRole, string> = {
   OWNER: 'Proprietário',
@@ -82,8 +86,27 @@ export function filterWhatsAppGroups(
     if (!searchMatch) return false;
     if (filter === 'ADMINISTERED') return ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole);
     if (filter === 'PARTICIPATING') return group.selfRole === 'MEMBER';
+    if (filter === 'UNKNOWN') return group.selfRole === 'UNKNOWN';
     return true;
   });
+}
+
+export function countWhatsAppGroups(groups: WhatsAppGroupView[]) {
+  return {
+    ALL: groups.length,
+    ADMINISTERED: groups.filter((group) =>
+      ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole),
+    ).length,
+    PARTICIPATING: groups.filter((group) => group.selfRole === 'MEMBER').length,
+    UNKNOWN: groups.filter((group) => group.selfRole === 'UNKNOWN').length,
+  } satisfies Record<GroupFilter, number>;
+}
+
+function maskedTechnicalId(jid: string) {
+  const [local = '', domain = ''] = jid.split('@', 2);
+  const masked =
+    local.length > 8 ? `${local.slice(0, 4)}…${local.slice(-4)}` : `${local.slice(0, 2)}…`;
+  return domain ? `${masked}@${domain}` : masked;
 }
 
 function GroupAvatar({ name }: { name: string }) {
@@ -138,6 +161,11 @@ export function WhatsAppGroupsView() {
   const [uncertainOperation, setUncertainOperation] = useState<WhatsAppGroupAdminOperation | null>(
     null,
   );
+  const [infoOpen, setInfoOpen] = useState(false);
+  const [copiedParticipant, setCopiedParticipant] = useState('');
+  const infoTrigger = useRef<HTMLButtonElement>(null);
+  const infoClose = useRef<HTMLButtonElement>(null);
+  const infoPanel = useRef<HTMLElement>(null);
 
   useEffect(() => {
     let active = true;
@@ -172,6 +200,36 @@ export function WhatsAppGroupsView() {
     [],
   );
 
+  useEffect(() => {
+    if (!infoOpen) return;
+    infoClose.current?.focus();
+    const close = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setInfoOpen(false);
+        infoTrigger.current?.focus();
+        return;
+      }
+      if (event.key !== 'Tab') return;
+      const focusable = [
+        ...(infoPanel.current?.querySelectorAll<HTMLElement>(
+          'button, a, input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        ) ?? []),
+      ].filter((element) => !element.hasAttribute('disabled'));
+      if (!focusable.length) return;
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', close);
+    return () => document.removeEventListener('keydown', close);
+  }, [infoOpen]);
+
   async function loadGroups(refresh = false) {
     if (!connectionId) return;
     setLoading(true);
@@ -195,6 +253,7 @@ export function WhatsAppGroupsView() {
 
   async function selectGroup(group: WhatsAppGroupView) {
     setSelected(group);
+    setInfoOpen(false);
     setTimelineLoading(true);
     try {
       const [detail, page] = await Promise.all([
@@ -466,13 +525,14 @@ export function WhatsAppGroupsView() {
     () => filterWhatsAppGroups(groups, filter, search),
     [filter, groups, search],
   );
+  const groupCounts = useMemo(() => countWhatsAppGroups(groups), [groups]);
   const selectedCanAdminister = Boolean(
     selected && ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(selected.selfRole),
   );
 
   return (
     <section
-      className={`wg-shell${selected ? ' wg-has-selection' : ''}`}
+      className={`wg-shell${selected ? ' wg-has-selection' : ''}${infoOpen ? ' wg-info-open' : ''}`}
       aria-label="Grupos WhatsApp"
     >
       <aside className="wg-list-panel">
@@ -532,7 +592,8 @@ export function WhatsAppGroupsView() {
               className={filter === item.id ? 'is-active' : ''}
               onClick={() => setFilter(item.id)}
             >
-              {item.label}
+              <span>{item.label}</span>
+              <small>{groupCounts[item.id]}</small>
             </button>
           ))}
         </div>
@@ -573,6 +634,17 @@ export function WhatsAppGroupsView() {
                 <h2>{selected.name}</h2>
                 <p>{selected.jid}</p>
               </div>
+              <button
+                ref={infoTrigger}
+                className="wg-icon-button wg-info-trigger"
+                type="button"
+                onClick={() => setInfoOpen(true)}
+                aria-controls="wg-group-info"
+                aria-expanded={infoOpen}
+                aria-label="Abrir informações e participantes"
+              >
+                <Info size={19} />
+              </button>
             </header>
             <div className="wg-detail-body wg-timeline-layout">
               <section className="wg-overview wg-timeline" aria-label="Mensagens do grupo">
@@ -749,9 +821,43 @@ export function WhatsAppGroupsView() {
                   </small>
                 </label>
               </section>
-              <aside className="wg-participants">
-                <h3>Informações</h3>
+              <button
+                className="wg-info-backdrop"
+                type="button"
+                tabIndex={infoOpen ? 0 : -1}
+                aria-label="Fechar informações"
+                onClick={() => {
+                  setInfoOpen(false);
+                  infoTrigger.current?.focus();
+                }}
+              />
+              <aside
+                ref={infoPanel}
+                id="wg-group-info"
+                className="wg-participants"
+                aria-label="Informações e participantes do grupo"
+              >
+                <div className="wg-info-heading">
+                  <h3>Informações</h3>
+                  <button
+                    ref={infoClose}
+                    className="wg-info-close"
+                    type="button"
+                    onClick={() => {
+                      setInfoOpen(false);
+                      infoTrigger.current?.focus();
+                    }}
+                    aria-label="Fechar informações"
+                  >
+                    <X size={18} />
+                  </button>
+                </div>
                 <p>{selected.topic ?? 'Sem descrição'}</p>
+                {selected.selfRole === 'UNKNOWN' ? (
+                  <p className="wg-identity-pending" role="status">
+                    Identidade pendente: nenhuma permissão administrativa foi concedida.
+                  </p>
+                ) : null}
                 <small>
                   {roleLabels[selected.selfRole]} · {selected.participantCount} participantes
                 </small>
@@ -767,9 +873,11 @@ export function WhatsAppGroupsView() {
                 </h3>
                 {selected.participants.map((participant) => (
                   <div key={participant.jid} className="wg-participant">
-                    <span className="wg-avatar wg-avatar-small">{participant.jid.slice(0, 1)}</span>
-                    <span>
-                      <strong>{participant.jid}</strong>
+                    <span className="wg-avatar wg-avatar-small">
+                      {(participant.displayName ?? '?').slice(0, 1).toUpperCase()}
+                    </span>
+                    <span className="wg-participant-copy">
+                      <strong>{participant.displayName ?? 'Participante não identificado'}</strong>
                       <small>
                         {participant.isSuperAdmin
                           ? 'Superadmin'
@@ -777,7 +885,30 @@ export function WhatsAppGroupsView() {
                             ? 'Administrador'
                             : 'Participante'}
                       </small>
+                      <small className="wg-technical-id">
+                        {maskedTechnicalId(participant.jid)}
+                      </small>
                     </span>
+                    <button
+                      type="button"
+                      className="wg-copy-id"
+                      onClick={() => {
+                        void navigator.clipboard
+                          .writeText(participant.jid)
+                          .then(() => {
+                            setCopiedParticipant(participant.jid);
+                            window.setTimeout(() => setCopiedParticipant(''), 1500);
+                          })
+                          .catch(() => undefined);
+                      }}
+                      aria-label="Copiar identificador técnico completo"
+                    >
+                      {copiedParticipant === participant.jid ? (
+                        <Check size={15} />
+                      ) : (
+                        <Copy size={15} />
+                      )}
+                    </button>
                   </div>
                 ))}
               </aside>

@@ -17,8 +17,8 @@ pnpm_version="$(pnpm --version)"
   echo "Node v22.16.0 is required; found $node_version" >&2
   exit 1
 }
-[[ "$pnpm_version" == "12.3.4" ]] || {
-  echo "pnpm 12.3.4 is required; found $pnpm_version" >&2
+[[ "$pnpm_version" == "12.10.0" ]] || {
+  echo "pnpm 12.10.0 is required; found $pnpm_version" >&2
   exit 1
 }
 [[ -z "$(git -C "$repo_root" status --short)" ]] || {
@@ -92,7 +92,7 @@ create_profile() {
     "GIT_TREE=$tree" \
     "ENTRYPOINT=$entrypoint" \
     "NODE_VERSION=22.16.0" \
-    "PNPM_VERSION=12.3.4" \
+    "PNPM_VERSION=12.10.0" \
     "SCHEMA_COMPATIBILITY=68" \
     "AUTH_SESSION_MODE=REVOCABLE_SCHEMA68" \
     "REFERRAL_RUNTIME_MODE=$referral_mode" \

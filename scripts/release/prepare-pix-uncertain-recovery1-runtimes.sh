@@ -7,7 +7,7 @@ output_dir="$1"
 commit="$(git -C "$repo_root" rev-parse HEAD^{commit})"
 tree="$(git -C "$repo_root" rev-parse HEAD^{tree})"
 [[ "$(node --version)" == v22.16.0 ]] || { echo 'Node v22.16.0 required' >&2; exit 1; }
-[[ "$(pnpm --version)" == 12.3.4 ]] || { echo 'pnpm 12.3.4 required' >&2; exit 1; }
+[[ "$(pnpm --version)" == 12.10.0 ]] || { echo 'pnpm 12.10.0 required' >&2; exit 1; }
 [[ -z "$(git -C "$repo_root" status --short)" ]] || { echo 'worktree must be clean' >&2; exit 1; }
 [[ ! -e "$output_dir" ]] || { echo "output exists: $output_dir" >&2; exit 1; }
 stage_parent="${PIX_RELEASE_STAGE_PARENT:-/dev/shm}"
@@ -35,7 +35,7 @@ cp "$repo_root/docs/project/PIX-UNCERTAIN-RECOVERY1-RUNBOOK.md" "$stage_root/bas
 profile() {
   local name="$1" entry="$2" referral="$3" target="$stage_root/$1"
   cp -a "$stage_root/base" "$target"
-  printf '%s\n' "PIX_UNCERTAIN_RECOVERY1_RUNTIME_PROFILE=$name" "GIT_COMMIT=$commit" "GIT_TREE=$tree" "ENTRYPOINT=$entry" 'NODE_VERSION=22.16.0' 'PNPM_VERSION=12.3.4' 'SCHEMA_COMPATIBILITY=71' 'AUTH_SESSION_MODE=REVOCABLE_SCHEMA68' "REFERRAL_RUNTIME_MODE=$referral" 'PIX_UNCERTAIN_RECOVERY_WORKER_REQUIRED_INITIAL_VALUE=false' 'LEGACY_RUNTIME_ALLOWED=false' 'OPERATIONAL_CLIS=COMPILED_NODE_NO_PACKAGE_MANAGER' > "$target/RELEASE-IDENTITY"
+  printf '%s\n' "PIX_UNCERTAIN_RECOVERY1_RUNTIME_PROFILE=$name" "GIT_COMMIT=$commit" "GIT_TREE=$tree" "ENTRYPOINT=$entry" 'NODE_VERSION=22.16.0' 'PNPM_VERSION=12.10.0' 'SCHEMA_COMPATIBILITY=71' 'AUTH_SESSION_MODE=REVOCABLE_SCHEMA68' "REFERRAL_RUNTIME_MODE=$referral" 'PIX_UNCERTAIN_RECOVERY_WORKER_REQUIRED_INITIAL_VALUE=false' 'LEGACY_RUNTIME_ALLOWED=false' 'OPERATIONAL_CLIS=COMPILED_NODE_NO_PACKAGE_MANAGER' > "$target/RELEASE-IDENTITY"
   printf '%s\n' '#!/usr/bin/env bash' 'set -euo pipefail' 'runtime_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"' '[[ "$(node --version)" == "v22.16.0" ]] || { echo "Node v22.16.0 required" >&2; exit 1; }' '[[ "${PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED:-}" == "false" ]] || { echo "PIX_UNCERTAIN_RECOVERY_WORKER_ENABLED=false required for initial release" >&2; exit 1; }' 'export PRISMA_QUERY_ENGINE_LIBRARY="$runtime_dir/prisma-engines/libquery_engine-debian-openssl-1.1.x.so.node"' 'export PRISMA_SCHEMA_ENGINE_BINARY="$runtime_dir/prisma-engines/schema-engine-debian-openssl-1.1.x"' "exec node \"\$runtime_dir/$entry\"" > "$target/START.sh"
   find "$target" -type f -not -path '*/node_modules/.bin/*' -exec chmod u=rw,go=r {} +
   find "$target" -type d -exec chmod u=rwx,go=rx {} +

@@ -14,13 +14,19 @@ type CacheEntry = {
   lid: string | null;
 };
 
+type InFlightEntry = {
+  generation: number;
+  promise: Promise<CacheEntry>;
+};
+
 const identityCacheTtlMs = 5 * 60 * 1000;
 const identityCacheMaxEntries = 32;
 
 @Injectable()
 export class WhatsAppGroupIdentityResolverService {
   private readonly cache = new Map<string, CacheEntry>();
-  private readonly inFlight = new Map<string, Promise<CacheEntry>>();
+  private readonly inFlight = new Map<string, InFlightEntry>();
+  private readonly generations = new Map<string, number>();
 
   constructor(@Inject(KiragoInstanceClient) private readonly kirago: KiragoInstanceClient) {}
 
@@ -28,7 +34,9 @@ export class WhatsAppGroupIdentityResolverService {
     connection: ConnectionIdentity,
     instanceToken: string,
     identity?: KiragoGroupIdentityData,
+    validityKey = 'legacy',
   ) {
+    const generation = this.generation(connection.id);
     const expectedPhones = this.expectedPhones(connection, identity);
     // Conflicting PN evidence invalidates the complete resolution, including a reported LID.
     if (expectedPhones.size > 1) return new Set<string>();
@@ -39,7 +47,14 @@ export class WhatsAppGroupIdentityResolverService {
     const [phone] = expectedPhones;
     if (!phone) return candidates;
 
-    const resolved = await this.resolvePhone(connection.id, instanceToken, phone);
+    const resolved = await this.resolvePhone(
+      connection.id,
+      instanceToken,
+      phone,
+      validityKey,
+      generation,
+    );
+    if (this.generation(connection.id) !== generation) return candidates;
     if (!resolved.jid || !resolved.lid) return candidates;
 
     const resolvedPhone = this.phoneFromJid(resolved.jid);
@@ -51,6 +66,7 @@ export class WhatsAppGroupIdentityResolverService {
   }
 
   invalidate(connectionId: string) {
+    this.generations.set(connectionId, this.generation(connectionId) + 1);
     const prefix = `${connectionId}:`;
     for (const key of this.cache.keys()) {
       if (key.startsWith(prefix)) this.cache.delete(key);
@@ -94,15 +110,21 @@ export class WhatsAppGroupIdentityResolverService {
     return phones;
   }
 
-  private async resolvePhone(connectionId: string, instanceToken: string, phone: string) {
-    const cacheKey = `${connectionId}:${phone}`;
+  private async resolvePhone(
+    connectionId: string,
+    instanceToken: string,
+    phone: string,
+    validityKey: string,
+    generation: number,
+  ) {
+    const cacheKey = `${connectionId}:${validityKey}:${phone}`;
     const now = Date.now();
     const cached = this.cache.get(cacheKey);
     if (cached && cached.expiresAt > now) return cached;
     if (cached) this.cache.delete(cacheKey);
 
     const current = this.inFlight.get(cacheKey);
-    if (current) return current;
+    if (current?.generation === generation) return current.promise;
 
     const lookup = this.kirago
       .userLid(instanceToken, phone)
@@ -117,6 +139,7 @@ export class WhatsAppGroupIdentityResolverService {
       })
       .catch(() => ({ expiresAt: Date.now() + identityCacheTtlMs, jid: null, lid: null }))
       .then((entry) => {
+        if (this.generation(connectionId) !== generation) return entry;
         this.prune();
         this.cache.set(cacheKey, entry);
         if (this.cache.size > identityCacheMaxEntries) {
@@ -125,10 +148,17 @@ export class WhatsAppGroupIdentityResolverService {
         }
         return entry;
       })
-      .finally(() => this.inFlight.delete(cacheKey));
+      .finally(() => {
+        if (this.inFlight.get(cacheKey) === operation) this.inFlight.delete(cacheKey);
+      });
 
-    this.inFlight.set(cacheKey, lookup);
+    const operation: InFlightEntry = { generation, promise: lookup };
+    this.inFlight.set(cacheKey, operation);
     return lookup;
+  }
+
+  private generation(connectionId: string) {
+    return this.generations.get(connectionId) ?? 0;
   }
 
   private prune() {

@@ -7,6 +7,14 @@ const connection = (id: string, phone = '5544999999999') => ({
   providerUserId: null,
 });
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe('WhatsAppGroupIdentityResolverService', () => {
   it('uses an exact session LID without another provider call', async () => {
     const userLid = vi.fn();
@@ -115,5 +123,45 @@ describe('WhatsAppGroupIdentityResolverService', () => {
     await service.resolve(connection('connection-b'), 'token-b');
 
     expect(userLid).toHaveBeenCalledTimes(3);
+  });
+
+  it('discards a late generation and never lets its finally remove the replacement lookup', async () => {
+    const staleResponse = deferred<{
+      success: true;
+      data: { jid: string; lid: string };
+    }>();
+    const currentResponse = deferred<{
+      success: true;
+      data: { jid: string; lid: string };
+    }>();
+    const userLid = vi
+      .fn()
+      .mockImplementationOnce(() => staleResponse.promise)
+      .mockImplementationOnce(() => currentResponse.promise);
+    const service = new WhatsAppGroupIdentityResolverService({ userLid } as never);
+    const target = connection('connection-a');
+
+    const stale = service.resolve(target, 'old-token', undefined, '1:old-session');
+    service.invalidate(target.id);
+    const current = service.resolve(target, 'new-token', undefined, '2:new-session');
+    const duplicateCurrent = service.resolve(target, 'new-token', undefined, '2:new-session');
+
+    staleResponse.resolve({
+      success: true,
+      data: { jid: '5544999999999@s.whatsapp.net', lid: '111111111111111@lid' },
+    });
+    await expect(stale).resolves.toEqual(new Set(['5544999999999@s.whatsapp.net']));
+    expect(userLid).toHaveBeenCalledTimes(2);
+
+    currentResponse.resolve({
+      success: true,
+      data: { jid: '5544999999999@s.whatsapp.net', lid: '222222222222222@lid' },
+    });
+    await expect(current).resolves.toContain('222222222222222@lid');
+    await expect(duplicateCurrent).resolves.toContain('222222222222222@lid');
+    await expect(
+      service.resolve(target, 'new-token', undefined, '2:new-session'),
+    ).resolves.toContain('222222222222222@lid');
+    expect(userLid).toHaveBeenCalledTimes(2);
   });
 });

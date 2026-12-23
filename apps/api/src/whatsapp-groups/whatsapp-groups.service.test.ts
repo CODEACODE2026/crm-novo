@@ -1,4 +1,4 @@
-import { NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
 import { WhatsAppGroupsService } from './whatsapp-groups.service';
@@ -29,6 +29,14 @@ const groups = [
   },
 ];
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 describe('WhatsAppGroupsService', () => {
   let list: ReturnType<typeof vi.fn>;
   let info: ReturnType<typeof vi.fn>;
@@ -36,6 +44,14 @@ describe('WhatsAppGroupsService', () => {
   let avatar: ReturnType<typeof vi.fn>;
   let resolveIdentity: ReturnType<typeof vi.fn>;
   let findStoredGroups: ReturnType<typeof vi.fn>;
+  let scopeListener: ((event: { connectionId: string; authorized: boolean }) => void) | undefined;
+  let currentLease: {
+    connectionId: string;
+    authorizationVersion: number;
+    identityHash: string;
+  };
+  let captureAuthorized: ReturnType<typeof vi.fn>;
+  let assertCurrent: ReturnType<typeof vi.fn>;
   let service: WhatsAppGroupsService;
 
   beforeEach(() => {
@@ -48,6 +64,22 @@ describe('WhatsAppGroupsService', () => {
     avatar = vi.fn();
     resolveIdentity = vi.fn().mockResolvedValue(new Set(['5544999999999@s.whatsapp.net']));
     findStoredGroups = vi.fn().mockResolvedValue([]);
+    currentLease = {
+      connectionId: connection.id,
+      authorizationVersion: 1,
+      identityHash: 'session-a',
+    };
+    captureAuthorized = vi.fn(() => Promise.resolve({ ...currentLease }));
+    assertCurrent = vi.fn((lease: typeof currentLease) => {
+      if (
+        lease.authorizationVersion !== currentLease.authorizationVersion ||
+        lease.identityHash !== currentLease.identityHash
+      ) {
+        return Promise.reject(new ForbiddenException('stale scope'));
+      }
+      return Promise.resolve();
+    });
+    scopeListener = undefined;
     service = new WhatsAppGroupsService(
       {
         get: (key: string) =>
@@ -70,10 +102,22 @@ describe('WhatsAppGroupsService', () => {
       } as never,
       { decrypt: vi.fn().mockReturnValue('instance-token') } as never,
       { list, info, identity, avatar } as never,
-      { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
-      { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+      {
+        captureAuthorized,
+        assertCurrent,
+        assertRecordCurrent: vi.fn(),
+      } as never,
+      {
+        subscribe: vi.fn(
+          (listener: (event: { connectionId: string; authorized: boolean }) => void) => {
+            scopeListener = listener;
+            return () => undefined;
+          },
+        ),
+      } as never,
       { resolve: resolveIdentity, invalidate: vi.fn() } as never,
     );
+    service.onModuleInit();
   });
 
   it('classifies roles by exact JID and filters without one info call per group', async () => {
@@ -171,6 +215,76 @@ describe('WhatsAppGroupsService', () => {
     await expect(
       service.authorizeAdministration(connection.id, groups[1]!.JID, true),
     ).resolves.toMatchObject({ group: { selfRole: 'MEMBER', identityMatched: true } });
+  });
+
+  it.each(['list', 'identity'] as const)(
+    'rejects and does not cache when scope is revoked during remote %s',
+    async (stage) => {
+      const pending = deferred<never>();
+      if (stage === 'list') list.mockReturnValueOnce(pending.promise);
+      else identity.mockReturnValueOnce(pending.promise);
+
+      const operation = service.list({ connectionId: connection.id });
+      await vi.waitFor(() => {
+        expect(stage === 'list' ? list : identity).toHaveBeenCalledTimes(1);
+      });
+      currentLease = { ...currentLease, authorizationVersion: 2 };
+      scopeListener?.({ connectionId: connection.id, authorized: false });
+      pending.resolve(
+        (stage === 'list'
+          ? { success: true, data: { Groups: groups } }
+          : { success: true, data: { JID: '5544999999999@s.whatsapp.net' } }) as never,
+      );
+
+      await expect(operation).rejects.toBeInstanceOf(ForbiddenException);
+      currentLease = { ...currentLease, authorizationVersion: 3 };
+      scopeListener?.({ connectionId: connection.id, authorized: true });
+      await expect(service.list({ connectionId: connection.id })).resolves.toMatchObject({
+        total: 2,
+      });
+      expect(list).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rejects revocation while exact local names are resolving and never reuses the stale result', async () => {
+    const pendingNames = deferred<never>();
+    findStoredGroups.mockReturnValueOnce(pendingNames.promise);
+    const operation = service.list({ connectionId: connection.id });
+    await vi.waitFor(() => expect(findStoredGroups).toHaveBeenCalledTimes(1));
+
+    currentLease = { ...currentLease, authorizationVersion: 2 };
+    scopeListener?.({ connectionId: connection.id, authorized: false });
+    pendingNames.resolve([] as never);
+
+    await expect(operation).rejects.toBeInstanceOf(ForbiddenException);
+    currentLease = { ...currentLease, authorizationVersion: 3 };
+    scopeListener?.({ connectionId: connection.id, authorized: true });
+    await service.list({ connectionId: connection.id });
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(findStoredGroups).toHaveBeenCalledTimes(2);
+  });
+
+  it('allows a new authorized generation without letting the older list overwrite its cache', async () => {
+    const staleList = deferred<never>();
+    list.mockReturnValueOnce(staleList.promise);
+    const staleOperation = service.list({ connectionId: connection.id });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+
+    currentLease = { ...currentLease, authorizationVersion: 2 };
+    scopeListener?.({ connectionId: connection.id, authorized: false });
+    currentLease = { ...currentLease, authorizationVersion: 3, identityHash: 'session-b' };
+    scopeListener?.({ connectionId: connection.id, authorized: true });
+
+    await expect(service.list({ connectionId: connection.id })).resolves.toMatchObject({
+      total: 2,
+    });
+    staleList.resolve({ success: true, data: { Groups: groups } } as never);
+    await expect(staleOperation).rejects.toBeInstanceOf(ForbiddenException);
+
+    await expect(service.list({ connectionId: connection.id })).resolves.toMatchObject({
+      total: 2,
+    });
+    expect(list).toHaveBeenCalledTimes(2);
   });
 
   it('fails closed when the feature flag is absent or disabled', async () => {

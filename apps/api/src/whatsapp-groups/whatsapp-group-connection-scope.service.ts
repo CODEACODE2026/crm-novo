@@ -9,6 +9,23 @@ import { createHash } from 'node:crypto';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 
+export type WhatsAppGroupAuthorizationLease = {
+  connectionId: string;
+  authorizationVersion: number;
+  identityHash: string;
+};
+
+type RuntimeScopeRecord = {
+  id: string;
+  groupsAuthorized: boolean;
+  groupsAuthorizationVersion: number;
+  provider: string;
+  providerUserId: string | null;
+  providerInstanceName: string | null;
+  providerTokenEncrypted: string;
+  phone: string | null;
+};
+
 @Injectable()
 export class WhatsAppGroupConnectionScopeService {
   constructor(
@@ -26,9 +43,67 @@ export class WhatsAppGroupConnectionScopeService {
   }
 
   async assertAuthorized(connectionId: string) {
-    if (!(await this.isAuthorized(connectionId))) {
+    await this.captureAuthorized(connectionId);
+  }
+
+  async captureAuthorized(connectionId: string): Promise<WhatsAppGroupAuthorizationLease> {
+    const connection = await this.prisma.whatsAppConnection.findUnique({
+      where: { id: connectionId },
+      select: {
+        id: true,
+        groupsAuthorized: true,
+        groupsAuthorizationVersion: true,
+        provider: true,
+        providerUserId: true,
+        providerInstanceName: true,
+        providerTokenEncrypted: true,
+        phone: true,
+      },
+    });
+    return this.leaseFromRecord(connectionId, connection);
+  }
+
+  async assertCurrent(lease: WhatsAppGroupAuthorizationLease) {
+    const connection = await this.prisma.whatsAppConnection.findUnique({
+      where: { id: lease.connectionId },
+      select: {
+        id: true,
+        groupsAuthorized: true,
+        groupsAuthorizationVersion: true,
+        provider: true,
+        providerUserId: true,
+        providerInstanceName: true,
+        providerTokenEncrypted: true,
+        phone: true,
+      },
+    });
+    this.assertRecordCurrent(lease, connection);
+  }
+
+  assertRecordCurrent(
+    lease: WhatsAppGroupAuthorizationLease,
+    connection: RuntimeScopeRecord | null,
+  ) {
+    const current = this.leaseFromRecord(lease.connectionId, connection);
+    if (
+      current.authorizationVersion !== lease.authorizationVersion ||
+      current.identityHash !== lease.identityHash
+    ) {
+      throw new ForbiddenException(
+        'Autorizacao ou identidade da conexao mudou durante a operacao de grupos.',
+      );
+    }
+  }
+
+  private leaseFromRecord(connectionId: string, connection: RuntimeScopeRecord | null) {
+    if (!connection?.groupsAuthorized) {
       throw new ForbiddenException('Grupos nao autorizados para esta conexao WhatsApp.');
     }
+    return {
+      connectionId,
+      authorizationVersion: connection.groupsAuthorizationVersion,
+      identityHash: this.runtimeIdentityHash(connection),
+    };
   }
 
   async update(
@@ -116,7 +191,13 @@ export class WhatsAppGroupConnectionScopeService {
       };
     });
 
-    if (result.changed) this.events.emit({ connectionId, authorized: input.authorized });
+    if (result.changed) {
+      this.events.emit({
+        connectionId,
+        authorized: input.authorized,
+        authorizationVersion: result.groupsAuthorizationVersion,
+      });
+    }
     return result;
   }
 
@@ -133,6 +214,28 @@ export class WhatsAppGroupConnectionScopeService {
           connection.provider,
           connection.providerUserId ?? '',
           connection.providerInstanceName ?? '',
+        ].join('\u001f'),
+      )
+      .digest('hex');
+  }
+
+  private runtimeIdentityHash(connection: {
+    id: string;
+    provider: string;
+    providerUserId: string | null;
+    providerInstanceName: string | null;
+    providerTokenEncrypted: string;
+    phone: string | null;
+  }) {
+    return createHash('sha256')
+      .update(
+        [
+          connection.id,
+          connection.provider,
+          connection.providerUserId ?? '',
+          connection.providerInstanceName ?? '',
+          connection.providerTokenEncrypted,
+          connection.phone ?? '',
         ].join('\u001f'),
       )
       .digest('hex');

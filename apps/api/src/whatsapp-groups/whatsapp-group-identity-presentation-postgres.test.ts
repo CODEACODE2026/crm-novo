@@ -1,6 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
 import { WhatsAppGroupsService } from './whatsapp-groups.service';
 
 const databaseUrl = process.env.WHATSAPP_GROUPS_POSTGRES_DATABASE_URL;
@@ -40,7 +41,12 @@ describePg('WhatsApp group identity presentation on disposable PostgreSQL', () =
       },
     });
     service = new WhatsAppGroupsService(
-      { get: (key: string) => (key === 'WHATSAPP_GROUPS_ENABLED' ? 'true' : undefined) } as never,
+      {
+        get: (key: string) =>
+          ['WHATSAPP_GROUPS_ENABLED', 'WHATSAPP_GROUPS_PERSISTENCE_ENABLED'].includes(key)
+            ? 'true'
+            : undefined,
+      } as never,
       prisma as never,
       { decrypt: vi.fn().mockReturnValue('instance-token') } as never,
       {
@@ -58,7 +64,7 @@ describePg('WhatsApp group identity presentation on disposable PostgreSQL', () =
         }),
         identity: vi.fn().mockResolvedValue({ success: true, data: { LID: participantJid } }),
       } as never,
-      { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
+      new WhatsAppGroupConnectionScopeService(prisma as never, { emit: vi.fn() } as never),
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
       {
         resolve: vi.fn().mockResolvedValue(new Set([participantJid])),

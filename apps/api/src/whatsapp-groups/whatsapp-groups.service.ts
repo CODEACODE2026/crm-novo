@@ -8,13 +8,16 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { WhatsAppConnectionStatus, WhatsAppProvider } from '@prisma/client';
+import { Prisma, WhatsAppConnectionStatus, WhatsAppProvider } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { TokenEncryptionService } from '../whatsapp/security/token-encryption.service';
 import type { KiragoGroup } from './kirago-groups.contracts';
 import { KiragoGroupsClient } from './kirago-groups.client';
 import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
-import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
+import {
+  WhatsAppGroupConnectionScopeService,
+  type WhatsAppGroupAuthorizationLease,
+} from './whatsapp-group-connection-scope.service';
 import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
 import { WhatsAppGroupIdentityResolverService } from './whatsapp-group-identity-resolver.service';
 
@@ -53,11 +56,21 @@ export type WhatsAppGroupView = {
   announceVersionId: string | null;
 };
 
-type CacheEntry = { expiresAt: number; groups: WhatsAppGroupView[] };
+type OperationContext = {
+  lease: WhatsAppGroupAuthorizationLease;
+  generation: number;
+};
+
+type CacheEntry = {
+  expiresAt: number;
+  groups: WhatsAppGroupView[];
+  validityKey: string;
+};
 
 @Injectable()
 export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
   private readonly cache = new Map<string, CacheEntry>();
+  private readonly generations = new Map<string, number>();
   private unsubscribeScope: (() => void) | null = null;
 
   constructor(
@@ -75,10 +88,7 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit() {
     this.unsubscribeScope = this.scopeEvents.subscribe((event) => {
-      if (!event.authorized) {
-        this.cache.delete(event.connectionId);
-        this.identityResolver.invalidate(event.connectionId);
-      }
+      this.invalidateConnection(event.connectionId);
     });
   }
 
@@ -134,8 +144,9 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
 
   async authorizeConnection(connectionId: string) {
     this.assertEnabled();
-    await this.connectionScope.assertAuthorized(connectionId);
+    const context = await this.beginOperation(connectionId);
     const connection = await this.connection(connectionId);
+    await this.assertOperationCurrent(context);
     return {
       instanceToken: this.encryption.decrypt(connection.providerTokenEncrypted),
       connection,
@@ -152,7 +163,7 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
 
   private async groupAuthorization(connectionId: string, groupJid: string) {
     this.assertEnabled();
-    await this.connectionScope.assertAuthorized(connectionId);
+    const context = await this.beginOperation(connectionId);
     this.assertGroupJid(groupJid);
     const connection = await this.connection(connectionId);
     const instanceToken = this.encryption.decrypt(connection.providerTokenEncrypted);
@@ -167,17 +178,20 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       connection,
       instanceToken,
       identityEnvelope.data,
+      this.validityKey(context),
     );
     const group = this.toView(groupEnvelope.data, identities);
     if (!group.identityMatched) {
       throw new ForbiddenException('Identidade da conexao nao confirmada como participante.');
     }
+    await this.assertOperationCurrent(context);
     return { instanceToken, group };
   }
 
   async refreshAfterAdministration(connectionId: string, groupJid?: string) {
     this.cache.delete(connectionId);
-    const groups = await this.groupsForConnection(connectionId, true);
+    const context = await this.beginOperation(connectionId);
+    const groups = await this.groupsForConnection(connectionId, true, context);
     return groupJid ? (groups.find((group) => group.jid === groupJid) ?? null) : groups;
   }
 
@@ -204,8 +218,12 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     refresh?: boolean;
   }) {
     this.assertEnabled();
-    await this.connectionScope.assertAuthorized(input.connectionId);
-    const groups = await this.groupsForConnection(input.connectionId, Boolean(input.refresh));
+    const context = await this.beginOperation(input.connectionId);
+    const groups = await this.groupsForConnection(
+      input.connectionId,
+      Boolean(input.refresh),
+      context,
+    );
     const search = input.search?.trim().toLocaleLowerCase('pt-BR');
     const role = input.role ?? WhatsAppGroupRoleFilter.ALL;
     const filtered = groups.filter((group) => {
@@ -222,17 +240,21 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       if (role === WhatsAppGroupRoleFilter.UNKNOWN) return group.selfRole === 'UNKNOWN';
       return true;
     });
+    await this.assertOperationCurrent(context);
     return { items: filtered, total: filtered.length, synchronizedAt: new Date().toISOString() };
   }
 
   async detail(connectionId: string, groupJid: string, refresh = false) {
     this.assertEnabled();
-    await this.connectionScope.assertAuthorized(connectionId);
+    const context = await this.beginOperation(connectionId);
     this.assertGroupJid(groupJid);
     const cached = !refresh
-      ? this.getCached(connectionId)?.find((group) => group.jid === groupJid)
+      ? this.getCached(connectionId, context)?.find((group) => group.jid === groupJid)
       : undefined;
-    if (cached) return cached;
+    if (cached) {
+      await this.assertOperationCurrent(context);
+      return cached;
+    }
 
     const connection = await this.connection(connectionId);
     const token = this.encryption.decrypt(connection.providerTokenEncrypted);
@@ -247,10 +269,12 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       connection,
       token,
       identityEnvelope.data,
+      this.validityKey(context),
     );
     const [group] = await this.decorateParticipantNames(connectionId, [
       this.toView(groupEnvelope.data, identities),
     ]);
+    await this.assertOperationCurrent(context);
     return group!;
   }
 
@@ -264,10 +288,13 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     } as const;
   }
 
-  private async groupsForConnection(connectionId: string, refresh: boolean) {
-    await this.connectionScope.assertAuthorized(connectionId);
+  private async groupsForConnection(
+    connectionId: string,
+    refresh: boolean,
+    context: OperationContext,
+  ) {
     if (!refresh) {
-      const cached = this.getCached(connectionId);
+      const cached = this.getCached(connectionId, context);
       if (cached) return cached;
     }
     const connection = await this.connection(connectionId);
@@ -283,20 +310,53 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       connection,
       token,
       identityEnvelope.data,
+      this.validityKey(context),
     );
     const groups = groupsEnvelope.data.Groups.filter((group) => this.validGroup(group)).map(
       (group) => this.toView(group, identities),
     );
+    await this.assertOperationCurrent(context);
     if (this.config.get<string>('WHATSAPP_GROUPS_PERSISTENCE_ENABLED') === 'true') {
-      await this.persistMetadata(connectionId, groups);
+      await this.persistMetadata(connectionId, groups, context.lease);
     }
     const decorated = await this.decorateParticipantNames(connectionId, groups);
-    this.setCached(connectionId, decorated);
+    await this.assertOperationCurrent(context);
+    this.setCached(connectionId, decorated, context);
     return decorated;
   }
 
-  private async persistMetadata(connectionId: string, groups: WhatsAppGroupView[]) {
+  private async persistMetadata(
+    connectionId: string,
+    groups: WhatsAppGroupView[],
+    lease: WhatsAppGroupAuthorizationLease,
+  ) {
     await this.prisma.$transaction(async (tx) => {
+      const [lockedConnection] = await tx.$queryRaw<
+        Array<{
+          id: string;
+          groupsAuthorized: boolean;
+          groupsAuthorizationVersion: number;
+          provider: string;
+          providerUserId: string | null;
+          providerInstanceName: string | null;
+          providerTokenEncrypted: string;
+          phone: string | null;
+        }>
+      >(Prisma.sql`
+        SELECT
+          "id",
+          "groupsAuthorized",
+          "groupsAuthorizationVersion",
+          "provider"::text AS "provider",
+          "providerUserId",
+          "providerInstanceName",
+          "providerTokenEncrypted",
+          "phone"
+        FROM "whatsapp_connections"
+        WHERE "id" = ${connectionId}::uuid
+        FOR UPDATE
+      `);
+      this.connectionScope.assertRecordCurrent(lease, lockedConnection ?? null);
       for (const group of groups) {
         const stored = await tx.whatsAppGroup.upsert({
           where: {
@@ -461,21 +521,59 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     if (!this.enabled()) throw new NotFoundException('Modulo Grupos WhatsApp desabilitado.');
   }
 
-  private getCached(connectionId: string) {
+  private getCached(connectionId: string, context: OperationContext) {
     const entry = this.cache.get(connectionId);
-    if (!entry || entry.expiresAt <= Date.now()) {
+    if (
+      !entry ||
+      entry.expiresAt <= Date.now() ||
+      entry.validityKey !== this.validityKey(context)
+    ) {
       this.cache.delete(connectionId);
       return undefined;
     }
     return entry.groups;
   }
 
-  private setCached(connectionId: string, groups: WhatsAppGroupView[]) {
+  private setCached(connectionId: string, groups: WhatsAppGroupView[], context: OperationContext) {
+    if (this.generation(connectionId) !== context.generation) return;
     if (!this.cache.has(connectionId) && this.cache.size >= 32) {
       const oldest = this.cache.keys().next().value;
       if (oldest) this.cache.delete(oldest);
     }
     const ttl = Number(this.config.get<string>('WHATSAPP_GROUPS_CACHE_TTL_SECONDS') ?? '30');
-    this.cache.set(connectionId, { expiresAt: Date.now() + ttl * 1_000, groups });
+    this.cache.set(connectionId, {
+      expiresAt: Date.now() + ttl * 1_000,
+      groups,
+      validityKey: this.validityKey(context),
+    });
+  }
+
+  private async beginOperation(connectionId: string): Promise<OperationContext> {
+    const lease = await this.connectionScope.captureAuthorized(connectionId);
+    return { lease, generation: this.generation(connectionId) };
+  }
+
+  private async assertOperationCurrent(context: OperationContext) {
+    if (this.generation(context.lease.connectionId) !== context.generation) {
+      throw new ForbiddenException('Autorizacao de grupos mudou durante a operacao.');
+    }
+    await this.connectionScope.assertCurrent(context.lease);
+    if (this.generation(context.lease.connectionId) !== context.generation) {
+      throw new ForbiddenException('Autorizacao de grupos mudou durante a operacao.');
+    }
+  }
+
+  private invalidateConnection(connectionId: string) {
+    this.generations.set(connectionId, this.generation(connectionId) + 1);
+    this.cache.delete(connectionId);
+    this.identityResolver.invalidate(connectionId);
+  }
+
+  private generation(connectionId: string) {
+    return this.generations.get(connectionId) ?? 0;
+  }
+
+  private validityKey(context: OperationContext) {
+    return `${context.lease.authorizationVersion}:${context.lease.identityHash}`;
   }
 }

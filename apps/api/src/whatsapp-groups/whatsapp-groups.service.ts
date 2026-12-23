@@ -11,11 +11,12 @@ import { ConfigService } from '@nestjs/config';
 import { WhatsAppConnectionStatus, WhatsAppProvider } from '@prisma/client';
 import { PrismaService } from '../common/prisma/prisma.service';
 import { TokenEncryptionService } from '../whatsapp/security/token-encryption.service';
-import type { KiragoGroup, KiragoGroupIdentityData } from './kirago-groups.contracts';
+import type { KiragoGroup } from './kirago-groups.contracts';
 import { KiragoGroupsClient } from './kirago-groups.client';
 import { WhatsAppGroupRoleFilter } from './dto/list-whatsapp-groups.dto';
 import { WhatsAppGroupConnectionScopeService } from './whatsapp-group-connection-scope.service';
 import { WhatsAppGroupScopeEventsService } from './whatsapp-group-scope-events.service';
+import { WhatsAppGroupIdentityResolverService } from './whatsapp-group-identity-resolver.service';
 
 export type WhatsAppGroupSelfRole = 'OWNER' | 'SUPERADMIN' | 'ADMIN' | 'MEMBER' | 'UNKNOWN';
 
@@ -32,7 +33,13 @@ export type WhatsAppGroupView = {
   name: string;
   ownerJid: string | null;
   topic: string | null;
-  participants: Array<{ jid: string; isAdmin: boolean; isSuperAdmin: boolean }>;
+  participants: Array<{
+    jid: string;
+    displayName: string | null;
+    identityStatus: 'LOCAL_EXACT' | 'UNRESOLVED';
+    isAdmin: boolean;
+    isSuperAdmin: boolean;
+  }>;
   participantCount: number;
   selfRole: WhatsAppGroupSelfRole;
   identityMatched: boolean;
@@ -62,11 +69,16 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     private readonly connectionScope: WhatsAppGroupConnectionScopeService,
     @Inject(WhatsAppGroupScopeEventsService)
     private readonly scopeEvents: WhatsAppGroupScopeEventsService,
+    @Inject(WhatsAppGroupIdentityResolverService)
+    private readonly identityResolver: WhatsAppGroupIdentityResolverService,
   ) {}
 
   onModuleInit() {
     this.unsubscribeScope = this.scopeEvents.subscribe((event) => {
-      if (!event.authorized) this.cache.delete(event.connectionId);
+      if (!event.authorized) {
+        this.cache.delete(event.connectionId);
+        this.identityResolver.invalidate(event.connectionId);
+      }
     });
   }
 
@@ -151,10 +163,12 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     if (!groupEnvelope?.success || !groupEnvelope.data || groupEnvelope.data.JID !== groupJid) {
       throw new NotFoundException('Grupo ativo nao confirmado na conexao selecionada.');
     }
-    const group = this.toView(
-      groupEnvelope.data,
-      this.identityCandidates(connection, identityEnvelope.data),
+    const identities = await this.identityResolver.resolve(
+      connection,
+      instanceToken,
+      identityEnvelope.data,
     );
+    const group = this.toView(groupEnvelope.data, identities);
     if (!group.identityMatched) {
       throw new ForbiddenException('Identidade da conexao nao confirmada como participante.');
     }
@@ -205,6 +219,7 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
         return ['OWNER', 'SUPERADMIN', 'ADMIN'].includes(group.selfRole);
       }
       if (role === WhatsAppGroupRoleFilter.PARTICIPATING) return group.selfRole === 'MEMBER';
+      if (role === WhatsAppGroupRoleFilter.UNKNOWN) return group.selfRole === 'UNKNOWN';
       return true;
     });
     return { items: filtered, total: filtered.length, synchronizedAt: new Date().toISOString() };
@@ -228,10 +243,15 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     if (!groupEnvelope?.success || !groupEnvelope.data) {
       throw new ServiceUnavailableException('Kirago nao retornou detalhes validos do grupo.');
     }
-    return this.toView(
-      groupEnvelope.data,
-      this.identityCandidates(connection, identityEnvelope.data),
+    const identities = await this.identityResolver.resolve(
+      connection,
+      token,
+      identityEnvelope.data,
     );
+    const [group] = await this.decorateParticipantNames(connectionId, [
+      this.toView(groupEnvelope.data, identities),
+    ]);
+    return group!;
   }
 
   avatarCapability(groupJid: string) {
@@ -259,15 +279,20 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     if (!groupsEnvelope?.success || !Array.isArray(groupsEnvelope.data?.Groups)) {
       throw new ServiceUnavailableException('Kirago nao retornou uma lista de grupos valida.');
     }
-    const identities = this.identityCandidates(connection, identityEnvelope.data);
+    const identities = await this.identityResolver.resolve(
+      connection,
+      token,
+      identityEnvelope.data,
+    );
     const groups = groupsEnvelope.data.Groups.filter((group) => this.validGroup(group)).map(
       (group) => this.toView(group, identities),
     );
     if (this.config.get<string>('WHATSAPP_GROUPS_PERSISTENCE_ENABLED') === 'true') {
       await this.persistMetadata(connectionId, groups);
     }
-    this.setCached(connectionId, groups);
-    return groups;
+    const decorated = await this.decorateParticipantNames(connectionId, groups);
+    this.setCached(connectionId, decorated);
+    return decorated;
   }
 
   private async persistMetadata(connectionId: string, groups: WhatsAppGroupView[]) {
@@ -334,21 +359,6 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
     return connection;
   }
 
-  private identityCandidates(connection: ConnectionRecord, identity?: KiragoGroupIdentityData) {
-    const candidates = new Set<string>();
-    for (const value of [identity?.jid, identity?.JID, identity?.lid, identity?.LID]) {
-      if (value?.includes('@')) candidates.add(value.trim().toLowerCase());
-    }
-    for (const value of [identity?.phone, identity?.Phone, connection.phone]) {
-      const digits = value?.replace(/\D/g, '');
-      if (digits) candidates.add(`${digits}@s.whatsapp.net`);
-    }
-    if (connection.providerUserId?.includes('@')) {
-      candidates.add(connection.providerUserId.trim().toLowerCase());
-    }
-    return candidates;
-  }
-
   private toView(group: KiragoGroup, identities: Set<string>): WhatsAppGroupView {
     const participants = (group.Participants ?? [])
       .filter(
@@ -356,6 +366,8 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       )
       .map((participant) => ({
         jid: participant.JID,
+        displayName: null,
+        identityStatus: 'UNRESOLVED' as const,
         isAdmin: participant.IsAdmin === true,
         isSuperAdmin: participant.IsSuperAdmin === true,
       }));
@@ -389,6 +401,44 @@ export class WhatsAppGroupsService implements OnModuleInit, OnModuleDestroy {
       participantVersionId: group.ParticipantVersionID ?? null,
       announceVersionId: group.AnnounceVersionID ?? null,
     };
+  }
+
+  private async decorateParticipantNames(connectionId: string, groups: WhatsAppGroupView[]) {
+    if (!groups.length) return groups;
+    const stored = await this.prisma.whatsAppGroup.findMany({
+      where: { whatsAppConnectionId: connectionId, jid: { in: groups.map((group) => group.jid) } },
+      select: {
+        jid: true,
+        memberships: {
+          where: { displayName: { not: null } },
+          select: { participantJid: true, displayName: true },
+        },
+      },
+    });
+    const names = new Map(
+      stored.flatMap((group) =>
+        group.memberships
+          .filter((membership) => membership.displayName?.trim())
+          .map(
+            (membership) =>
+              [
+                `${group.jid}\u0000${membership.participantJid.toLowerCase()}`,
+                membership.displayName!.trim(),
+              ] as const,
+          ),
+      ),
+    );
+    return groups.map((group) => ({
+      ...group,
+      participants: group.participants.map((participant) => {
+        const displayName = names.get(`${group.jid}\u0000${participant.jid.toLowerCase()}`) ?? null;
+        return {
+          ...participant,
+          displayName,
+          identityStatus: displayName ? ('LOCAL_EXACT' as const) : ('UNRESOLVED' as const),
+        };
+      }),
+    }));
   }
 
   private validGroup(group: KiragoGroup) {

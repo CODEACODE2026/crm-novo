@@ -34,6 +34,8 @@ describe('WhatsAppGroupsService', () => {
   let info: ReturnType<typeof vi.fn>;
   let identity: ReturnType<typeof vi.fn>;
   let avatar: ReturnType<typeof vi.fn>;
+  let resolveIdentity: ReturnType<typeof vi.fn>;
+  let findStoredGroups: ReturnType<typeof vi.fn>;
   let service: WhatsAppGroupsService;
 
   beforeEach(() => {
@@ -44,6 +46,8 @@ describe('WhatsAppGroupsService', () => {
       data: { JID: '5544999999999@s.whatsapp.net' },
     });
     avatar = vi.fn();
+    resolveIdentity = vi.fn().mockResolvedValue(new Set(['5544999999999@s.whatsapp.net']));
+    findStoredGroups = vi.fn().mockResolvedValue([]);
     service = new WhatsAppGroupsService(
       {
         get: (key: string) =>
@@ -62,11 +66,13 @@ describe('WhatsAppGroupsService', () => {
               { id: connection.id, name: connection.name, phone: connection.phone },
             ]),
         },
+        whatsAppGroup: { findMany: findStoredGroups },
       } as never,
       { decrypt: vi.fn().mockReturnValue('instance-token') } as never,
       { list, info, identity, avatar } as never,
       { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+      { resolve: resolveIdentity, invalidate: vi.fn() } as never,
     );
   });
 
@@ -102,13 +108,49 @@ describe('WhatsAppGroupsService', () => {
     });
   });
 
+  it('uses only exact same-connection membership evidence for display names', async () => {
+    findStoredGroups.mockResolvedValueOnce([
+      {
+        jid: groups[0]!.JID,
+        memberships: [
+          {
+            participantJid: '5544888888888@s.whatsapp.net',
+            displayName: 'Operador local',
+          },
+        ],
+      },
+    ]);
+
+    const result = await service.list({ connectionId: connection.id });
+
+    expect(result.items[0]?.participants).toEqual([
+      expect.objectContaining({ displayName: null, identityStatus: 'UNRESOLVED' }),
+      expect.objectContaining({
+        displayName: 'Operador local',
+        identityStatus: 'LOCAL_EXACT',
+      }),
+    ]);
+    expect(JSON.stringify(findStoredGroups.mock.calls[0]?.[0])).toContain(connection.id);
+  });
+
+  it('keeps unresolved identity in its explicit fail-closed filter', async () => {
+    resolveIdentity.mockResolvedValueOnce(new Set());
+    const result = await service.list({
+      connectionId: connection.id,
+      role: WhatsAppGroupRoleFilter.UNKNOWN,
+    });
+
+    expect(result.items).toHaveLength(2);
+    expect(result.items.every((group) => group.selfRole === 'UNKNOWN')).toBe(true);
+  });
+
   it('authorizes the exact active group identity and blocks unknown membership', async () => {
     await expect(service.authorizeMessaging(connection.id, groups[0]!.JID)).resolves.toMatchObject({
       instanceToken: 'instance-token',
       group: { jid: groups[0]!.JID, selfRole: 'ADMIN', identityMatched: true },
     });
 
-    identity.mockResolvedValueOnce({ success: true, data: { JID: 'unknown@s.whatsapp.net' } });
+    resolveIdentity.mockResolvedValueOnce(new Set(['unknown@s.whatsapp.net']));
     info.mockResolvedValueOnce({
       success: true,
       data: {
@@ -137,6 +179,7 @@ describe('WhatsAppGroupsService', () => {
       {} as never,
       { assertAuthorized: vi.fn().mockResolvedValue(undefined) } as never,
       { subscribe: vi.fn().mockReturnValue(() => undefined) } as never,
+      {} as never,
       {} as never,
       {} as never,
     );
